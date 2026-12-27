@@ -1155,11 +1155,37 @@ fn make_kerr_cfg(opts: &CliOptions, max_steps: u32) -> KerrRenderConfig {
     }
 }
 
+fn render_kerr_tile_with_backend(
+    cfg: &KerrRenderConfig,
+    medium: &KerrDiskCorona,
+    opts: &CliOptions,
+    gpu_ctx: Option<&mut GpuCtx>,
+    row_start: usize,
+    tile_height: usize,
+) -> Result<FrameBuffer, String> {
+    #[cfg(feature = "cuda")]
+    if let Some(ctx) = gpu_ctx {
+        let exec = atome_astro_rt::gpu::GpuExecOptions {
+            steps_per_launch: opts.steps_per_launch,
+            chunk_spp_override: opts.chunk_spp,
+        };
+        return ctx
+            .renderer
+            .render_kerr_tile(cfg, medium, &ctx.rt, &exec, row_start, tile_height)
+            .map_err(|e| e.to_string());
+    }
+    let _ = (gpu_ctx, opts);
+    render_kerr_tile_cpu(cfg, medium, row_start, tile_height).map_err(|e| e.to_string())
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "CLI binary prints deterministic Kerr parity report to stdout"
 )]
-fn run_kerr_parity(opts: &CliOptions) -> Result<(), String> {
+fn run_kerr_parity(
+    opts: &CliOptions,
+    gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), String> {
     let medium = make_kerr_medium(opts)?;
     let max_steps = if opts.max_steps == 1024 {
         512
@@ -1193,6 +1219,26 @@ fn run_kerr_parity(opts: &CliOptions) -> Result<(), String> {
         cpu.boundary_events,
         cpu.horizon_absorptions
     );
+    if let Some(ctx) = gpu_ctx {
+        let gpu =
+            render_kerr_tile_with_backend(&cfg, &medium, opts, Some(ctx), 0, cfg.height)?;
+        let gpu_report = compare_frames_ulp(&cpu, &gpu).map_err(|e| e.to_string())?;
+        let gpu_ppm = encode_ppm_p6(&gpu);
+        let gpu_sha = sha256_hex(&gpu_ppm);
+        let gpu_red_bits = gpu.red_channel_sum.to_bits();
+        println!("KERR_GPU_PPM_SHA256={gpu_sha}");
+        println!("KERR_GPU_RED_BITS=0x{gpu_red_bits:016x}");
+        println!(
+            "KERR_GPU_PARITY_ULP={} max_abs_diff={:.3e}",
+            gpu_report.max_ulp_diff, gpu_report.max_abs_diff
+        );
+        if gpu_report.max_abs_diff > 1.0e-9 {
+            return Err(format!(
+                "Kerr live GPU parity failed: max_abs_diff={:.3e}",
+                gpu_report.max_abs_diff
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1200,7 +1246,16 @@ fn run_kerr_parity(opts: &CliOptions) -> Result<(), String> {
     clippy::print_stdout,
     reason = "CLI binary reports Kerr render progress and SHA-256 to stdout"
 )]
-fn run_kerr_still(opts: &CliOptions, label: &str, out_name: &str) -> Result<(), String> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "resumable tiled Kerr still runner mirrors run_tiled_still"
+)]
+fn run_kerr_still(
+    opts: &CliOptions,
+    mut gpu_ctx: Option<&mut GpuCtx>,
+    label: &str,
+    out_name: &str,
+) -> Result<(), String> {
     let medium = make_kerr_medium(opts)?;
     let max_steps = opts.max_steps.max(1536);
     let cfg = make_kerr_cfg(opts, max_steps);
@@ -1210,31 +1265,93 @@ fn run_kerr_still(opts: &CliOptions, label: &str, out_name: &str) -> Result<(), 
         .min(cfg.height)
         .max(1);
     let n_tiles = cfg.height.div_ceil(tile_h);
+    let has_gpu = gpu_ctx.is_some();
     let mut img = HdrImage::zeros(cfg.width, cfg.height);
     let t_total = Instant::now();
+    let mut rendered_rows = 0_usize;
+    let mut rendered_s = 0.0_f64;
 
     for t_idx in 0..n_tiles {
         let row_start = t_idx * tile_h;
         let th = tile_h.min(cfg.height - row_start);
+        let row_end = row_start + th;
         let px_start = row_start * cfg.width;
-        let px_end = (row_start + th) * cfg.width;
+        let px_end = row_end * cfg.width;
+        let hdr =
+            encode_tile_header(cfg.width, cfg.height, row_start, th, cfg.spp, cfg.seed);
+        let ckpt_path = opts.out_dir.as_ref().map(|d| {
+            d.join("tiles")
+                .join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"))
+        });
+
+        let mut loaded = false;
+        if opts.resume
+            && let Some(p) = &ckpt_path
+            && let Some(dst) = img.rgb_f32.get_mut(px_start..px_end)
+            && load_tile_checkpoint(p, &hdr, dst)
+        {
+            println!(
+                "{label} tile={:02}/{n_tiles:02} rows={row_start}..{row_end} \
+                 SKIP(resume)",
+                t_idx + 1
+            );
+            loaded = true;
+        }
+        if loaded {
+            continue;
+        }
+
         let t0 = Instant::now();
-        let tile = render_kerr_tile_cpu(&cfg, &medium, row_start, th)
-            .map_err(|e| e.to_string())?;
+        let tile = render_kerr_tile_with_backend(
+            &cfg,
+            &medium,
+            opts,
+            gpu_ctx.as_deref_mut(),
+            row_start,
+            th,
+        )?;
         let dt = t0.elapsed().as_secs_f64();
         if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
             for (d, &src) in dst.iter_mut().zip(&tile.rgb) {
                 *d = [f64_to_f32(src[0]), f64_to_f32(src[1]), f64_to_f32(src[2])];
             }
+            if let Some(p) = &ckpt_path {
+                save_tile_checkpoint(p, &hdr, dst)?;
+            }
         }
+        rendered_rows += th;
+        rendered_s += dt;
+        let tile_rays = f64::from(u32::try_from(cfg.width).unwrap_or(1))
+            * f64::from(u32::try_from(th).unwrap_or(1))
+            * f64::from(cfg.spp);
+        let mrays_s = if dt > 0.0 {
+            (tile_rays / 1.0e6) / dt
+        } else {
+            0.0
+        };
+        let rem_rows = cfg.height.saturating_sub(row_end);
+        let eta_s = if rendered_rows > 0 {
+            (rendered_s / f64::from(u32::try_from(rendered_rows).unwrap_or(1)))
+                * f64::from(u32::try_from(rem_rows).unwrap_or(0))
+        } else {
+            0.0
+        };
         println!(
-            "{label} tile={:02}/{n_tiles:02} rows={row_start}..{} dt={dt:.2}s",
-            t_idx + 1,
-            row_start + th
+            "{label} tile={:02}/{n_tiles:02} rows={row_start}..{row_end} \
+             dt={dt:.2}s mrays_s={mrays_s:.2} eta={eta_s:.0}s",
+            t_idx + 1
         );
     }
 
     let elapsed_s = t_total.elapsed().as_secs_f64();
+    let total_rays = f64::from(u32::try_from(cfg.width).unwrap_or(1))
+        * f64::from(u32::try_from(cfg.height).unwrap_or(1))
+        * f64::from(cfg.spp);
+    let mrays_s = if elapsed_s > 0.0 {
+        (total_rays / 1.0e6) / elapsed_s
+    } else {
+        0.0
+    };
     let mut red_sum = 0.0_f64;
     for px in &img.rgb_f32 {
         red_sum += f64::from(px[0]);
@@ -1256,20 +1373,53 @@ fn run_kerr_still(opts: &CliOptions, label: &str, out_name: &str) -> Result<(), 
         .map_err(|e| e.to_string())?;
         println!(
             "{label} dims={}x{} spp={} spin={:.3} t_peak={:.0}K bloom={} \
-             elapsed_s={elapsed_s:.2} red_bits=0x{red_bits:016x} sha256={sha}",
+             elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
+             red_bits=0x{red_bits:016x} sha256={sha}",
             cfg.width, cfg.height, cfg.spp, medium.spin, medium.t_peak_k, opts.bloom
         );
-        let entries = vec![ManifestEntry {
+        let mut entries = vec![ManifestEntry {
             filename: out_name.into(),
-            mode: label.to_ascii_lowercase(),
+            mode: if has_gpu {
+                format!("{}-gpu", label.to_ascii_lowercase())
+            } else {
+                label.to_ascii_lowercase()
+            },
             dims: (cfg.width, cfg.height),
             spp: cfg.spp,
             seed: cfg.seed,
             ppm_sha256: sha,
             red_bits,
         }];
+        if cfg.width > 4096 {
+            let prev_name = "kerr_imax_preview_4k.ppm";
+            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+                &dir.join(prev_name),
+                &img,
+                bloom_strength,
+                4096,
+                tm,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}");
+            entries.push(ManifestEntry {
+                filename: prev_name.into(),
+                mode: format!("{}-preview", label.to_ascii_lowercase()),
+                dims: (pw, ph),
+                spp: cfg.spp,
+                seed: cfg.seed,
+                ppm_sha256: psha,
+                red_bits,
+            });
+        }
         write_results_manifest(&dir.join("manifest.txt"), &entries)
             .map_err(|e| e.to_string())?;
+    } else {
+        println!(
+            "{label} dims={}x{} spp={} spin={:.3} t_peak={:.0}K bloom={} \
+             elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
+             red_bits=0x{red_bits:016x}",
+            cfg.width, cfg.height, cfg.spp, medium.spin, medium.t_peak_k, opts.bloom
+        );
     }
     Ok(())
 }
@@ -1291,10 +1441,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if matches!(opts.mode, Mode::Kerr | Mode::KerrImax | Mode::KerrParity) && opts.gpu {
-        eprintln!("error: Kerr live --gpu dispatch is pending CUDA runner integration");
-        return ExitCode::FAILURE;
-    }
     let mut gpu_ctx = match init_gpu_ctx(opts.gpu) {
         Ok(ctx) => ctx,
         Err(msg) => {
@@ -1311,9 +1457,11 @@ fn main() -> ExitCode {
         Mode::Parity => run_parity(&opts, &medium, gpu_ctx.as_mut()),
         Mode::Orbit => run_orbit(&opts, &medium, gpu_ctx.as_mut()),
         Mode::Convergence => run_convergence(&opts, &medium, gpu_ctx.as_mut()),
-        Mode::Kerr => run_kerr_still(&opts, "KERR", "kerr.ppm"),
-        Mode::KerrImax => run_kerr_still(&opts, "KERR_IMAX", "kerr_imax_18k.ppm"),
-        Mode::KerrParity => run_kerr_parity(&opts),
+        Mode::Kerr => run_kerr_still(&opts, gpu_ctx.as_mut(), "KERR", "kerr.ppm"),
+        Mode::KerrImax => {
+            run_kerr_still(&opts, gpu_ctx.as_mut(), "KERR_IMAX", "kerr_imax_18k.ppm")
+        }
+        Mode::KerrParity => run_kerr_parity(&opts, gpu_ctx.as_mut()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

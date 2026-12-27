@@ -202,7 +202,12 @@ pub fn auto_chunk_spp(n_pixels: usize, total_spp: u32, total_vram_bytes: usize) 
 mod live {
     use super::{
         GRRT_ACCUMULATE_CHUNK_DESCRIPTOR, GRRT_INIT_RAYS_DESCRIPTOR,
-        GRRT_WOODCOCK_DESCRIPTOR, GRRT_WOODCOCK_SRC, GpuExecOptions, auto_chunk_spp,
+        GRRT_KERR_ACCUMULATE_CHUNK_DESCRIPTOR, GRRT_KERR_INIT_RAYS_DESCRIPTOR,
+        GRRT_KERR_SRC, GRRT_KERR_STEP_DESCRIPTOR, GRRT_WOODCOCK_DESCRIPTOR,
+        GRRT_WOODCOCK_SRC, GpuExecOptions, auto_chunk_spp,
+    };
+    use crate::kerr::{
+        KerrDiskCorona, KerrRenderConfig, build_kerr_camera, validate_kerr_config,
     };
     use crate::medium::SchwarzschildDiskCorona;
     use crate::render::{FrameBuffer, RenderConfig, build_camera, validate_config};
@@ -256,6 +261,9 @@ mod live {
         init_rays: CudaFunction,
         step: CudaFunction,
         accum: CudaFunction,
+        kerr_init: CudaFunction,
+        kerr_step: CudaFunction,
+        kerr_accum: CudaFunction,
         block_scan: CudaFunction,
         scan_blocks: CudaFunction,
         compact: CudaFunction,
@@ -268,6 +276,8 @@ mod live {
     ) -> Result<LoadedKernels, McError> {
         let step_mod =
             rt.compile_and_load_module(cache, "grrt_woodcock", GRRT_WOODCOCK_SRC, &[])?;
+        let kerr_mod =
+            rt.compile_and_load_module(cache, "grrt_kerr", GRRT_KERR_SRC, &[])?;
         let cmp_src = embedded_kernel_source("compact_queue")
             .ok_or_else(|| McError::Launch("missing compact_queue.cu".into()))?;
         let cmp_mod = rt.compile_and_load_module(cache, "compact_queue", cmp_src, &[])?;
@@ -279,6 +289,12 @@ mod live {
             init_rays: CudaRuntime::load_function(&step_mod, "grrt_init_rays")?,
             step: CudaRuntime::load_function(&step_mod, "grrt_woodcock_step")?,
             accum: CudaRuntime::load_function(&step_mod, "grrt_accumulate_chunk")?,
+            kerr_init: CudaRuntime::load_function(&kerr_mod, "grrt_kerr_init_rays")?,
+            kerr_step: CudaRuntime::load_function(&kerr_mod, "grrt_kerr_step")?,
+            kerr_accum: CudaRuntime::load_function(
+                &kerr_mod,
+                "grrt_kerr_accumulate_chunk",
+            )?,
             block_scan: CudaRuntime::load_function(&cmp_mod, "compact_queue_block_scan")?,
             scan_blocks: CudaRuntime::load_function(
                 &cmp_mod,
@@ -337,6 +353,25 @@ mod live {
 
     struct StepChunkArgs<'a> {
         medium: &'a SchwarzschildDiskCorona,
+        chunk_rays: usize,
+        n_active: u32,
+        sub_steps: u32,
+        stride: u64,
+    }
+
+    struct KerrInitChunkArgs<'a> {
+        cfg: &'a KerrRenderConfig,
+        medium: &'a KerrDiskCorona,
+        row_start: usize,
+        tile_height: usize,
+        sample_offset: u32,
+        chunk_spp: u32,
+        stride: u64,
+    }
+
+    struct KerrStepChunkArgs<'a> {
+        medium: &'a KerrDiskCorona,
+        r_cam: f64,
         chunk_rays: usize,
         n_active: u32,
         sub_steps: u32,
@@ -818,6 +853,343 @@ mod live {
 
             self.finalize_gpu_frame(rt, cfg.width, tile_height, cfg.spp, n_pixels)
         }
+
+        fn launch_kerr_init_chunk(
+            &mut self,
+            args: &KerrInitChunkArgs<'_>,
+            n_pixels: usize,
+            chunk_rays: usize,
+        ) -> Result<(), McError> {
+            let ws = self
+                .ws
+                .as_mut()
+                .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+            let cam = build_kerr_camera(args.cfg)?;
+            let width_u32 = u32::try_from(args.cfg.width)
+                .map_err(|_| McError::Launch("width overflows u32".into()))?;
+            let height_u32 = u32::try_from(args.cfg.height)
+                .map_err(|_| McError::Launch("height overflows u32".into()))?;
+            let row_start_u32 = u32::try_from(args.row_start)
+                .map_err(|_| McError::Launch("row_start overflows u32".into()))?;
+            let tile_h_u32 = u32::try_from(args.tile_height)
+                .map_err(|_| McError::Launch("tile_height overflows u32".into()))?;
+            let rays_u32 = u32::try_from(chunk_rays)
+                .map_err(|_| McError::Launch("chunk_rays overflows u32".into()))?;
+            let grid = rays_u32.div_ceil(DEFAULT_BLOCK_DIM);
+            let _ = n_pixels;
+            let m = args.medium;
+
+            GpuLaunch::new(
+                &self.stream,
+                &self.kernels.kerr_init,
+                &GRRT_KERR_INIT_RAYS_DESCRIPTOR,
+            )
+            .u32(&width_u32)
+            .u32(&height_u32)
+            .u32(&row_start_u32)
+            .u32(&tile_h_u32)
+            .u32(&args.cfg.spp)
+            .u32(&args.sample_offset)
+            .u32(&args.chunk_spp)
+            .u64(&args.cfg.seed)
+            .u64(&args.cfg.frame_index)
+            .u64(&args.stride)
+            .f64(&m.mass)
+            .f64(&m.spin)
+            .f64(&cam.eye.x)
+            .f64(&cam.eye.y)
+            .f64(&cam.eye.z)
+            .f64(&cam.fwd.u)
+            .f64(&cam.fwd.v)
+            .f64(&cam.fwd.w)
+            .f64(&cam.right.u)
+            .f64(&cam.right.v)
+            .f64(&cam.right.w)
+            .f64(&cam.up.u)
+            .f64(&cam.up.v)
+            .f64(&cam.up.w)
+            .f64(&cam.half_w)
+            .f64(&cam.half_h)
+            .mut_f64(&mut ws.rays.pos_x, chunk_rays)
+            .mut_f64(&mut ws.rays.pos_y, chunk_rays)
+            .mut_f64(&mut ws.rays.pos_z, chunk_rays)
+            .mut_f64(&mut ws.rays.dir_u, chunk_rays)
+            .mut_f64(&mut ws.rays.dir_v, chunk_rays)
+            .mut_f64(&mut ws.rays.dir_w, chunk_rays)
+            .mut_f64(&mut ws.rays.th_r, chunk_rays)
+            .mut_f64(&mut ws.rays.th_g, chunk_rays)
+            .mut_f64(&mut ws.rays.th_b, chunk_rays)
+            .mut_f64(&mut ws.rays.rad_r, chunk_rays)
+            .mut_f64(&mut ws.rays.rad_g, chunk_rays)
+            .mut_f64(&mut ws.rays.rad_b, chunk_rays)
+            .mut_u64(&mut ws.rays.rng_origin, chunk_rays)
+            .mut_u64(&mut ws.rays.rng_counter, chunk_rays)
+            .mut_u32(&mut ws.sc.active_in, chunk_rays)
+            .mut_u32(&mut ws.sc.ray_err, chunk_rays)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
+        }
+
+        fn launch_kerr_step_and_compact(
+            &mut self,
+            rt: &CudaRuntime,
+            p: &KerrStepChunkArgs<'_>,
+        ) -> Result<u32, McError> {
+            let ws = self
+                .ws
+                .as_mut()
+                .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+            let n_act_usize = usize::try_from(p.n_active)
+                .map_err(|_| McError::Launch("n_active conversion overflow".into()))?;
+            let n_blocks = p.n_active.div_ceil(DEFAULT_BLOCK_DIM);
+            let n_blk_usize = usize::try_from(n_blocks)
+                .map_err(|_| McError::Launch("n_blocks conversion overflow".into()))?;
+            let desc_bscan = kernel_descriptor("compact_queue_block_scan")
+                .ok_or_else(|| McError::Launch("missing block_scan descriptor".into()))?;
+            let desc_sblk =
+                kernel_descriptor("compact_queue_scan_blocks").ok_or_else(|| {
+                    McError::Launch("missing scan_blocks descriptor".into())
+                })?;
+            let desc_cmp = kernel_descriptor("compact_queue").ok_or_else(|| {
+                McError::Launch("missing compact_queue descriptor".into())
+            })?;
+            let m = p.medium;
+
+            GpuLaunch::new(
+                &self.stream,
+                &self.kernels.kerr_step,
+                &GRRT_KERR_STEP_DESCRIPTOR,
+            )
+            .const_u32(&ws.sc.active_in, n_act_usize)
+            .mut_f64(&mut ws.rays.pos_x, p.chunk_rays)
+            .mut_f64(&mut ws.rays.pos_y, p.chunk_rays)
+            .mut_f64(&mut ws.rays.pos_z, p.chunk_rays)
+            .mut_f64(&mut ws.rays.dir_u, p.chunk_rays)
+            .mut_f64(&mut ws.rays.dir_v, p.chunk_rays)
+            .mut_f64(&mut ws.rays.dir_w, p.chunk_rays)
+            .mut_f64(&mut ws.rays.th_r, p.chunk_rays)
+            .mut_f64(&mut ws.rays.th_g, p.chunk_rays)
+            .mut_f64(&mut ws.rays.th_b, p.chunk_rays)
+            .mut_f64(&mut ws.rays.rad_r, p.chunk_rays)
+            .mut_f64(&mut ws.rays.rad_g, p.chunk_rays)
+            .mut_f64(&mut ws.rays.rad_b, p.chunk_rays)
+            .const_u64(&ws.rays.rng_origin, p.chunk_rays)
+            .mut_u64(&mut ws.rays.rng_counter, p.chunk_rays)
+            .u64(&p.stride)
+            .mut_u8(&mut ws.sc.keep_flags, n_act_usize)
+            .mut_u32(&mut ws.sc.ray_err, p.chunk_rays)
+            .f64(&m.mass)
+            .f64(&m.spin)
+            .f64(&m.r_outer)
+            .f64(&m.rho_in)
+            .f64(&m.rho_out)
+            .f64(&m.disk_sigma0)
+            .f64(&m.corona_sigma0)
+            .f64(&m.albedo)
+            .f64(&m.hg_asymmetry)
+            .f64(&m.t_peak_k)
+            .f64(&p.r_cam)
+            .u32(&p.sub_steps)
+            .u32(&p.n_active)
+            .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
+
+            GpuLaunch::new(&self.stream, &self.kernels.block_scan, desc_bscan)
+                .const_u8(&ws.sc.keep_flags, n_act_usize)
+                .mut_u32(&mut ws.sc.local_offsets, n_act_usize)
+                .mut_u32(&mut ws.sc.block_totals, n_blk_usize)
+                .mut_u32(&mut ws.sc.compact_status, n_act_usize)
+                .u32(&p.n_active)
+                .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
+
+            GpuLaunch::new(&self.stream, &self.kernels.scan_blocks, desc_sblk)
+                .const_u32(&ws.sc.block_totals, n_blk_usize)
+                .mut_u32(&mut ws.sc.block_offsets, n_blk_usize)
+                .mut_u32(&mut ws.sc.kept, 1)
+                .mut_u32(&mut ws.sc.scan_status, 1)
+                .u32(&n_blocks)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
+
+            GpuLaunch::new(&self.stream, &self.kernels.compact, desc_cmp)
+                .const_u32(&ws.sc.active_in, n_act_usize)
+                .const_u8(&ws.sc.keep_flags, n_act_usize)
+                .const_u32(&ws.sc.local_offsets, n_act_usize)
+                .const_u32(&ws.sc.block_offsets, n_blk_usize)
+                .const_u32(&ws.sc.kept, 1)
+                .mut_u32(&mut ws.sc.active_out, n_act_usize)
+                .mut_u32(&mut ws.sc.global_offsets, n_act_usize + 1)
+                .mut_u32(&mut ws.sc.compact_status, n_act_usize)
+                .u32(&p.n_active)
+                .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
+
+            rt.dtoh_into(&self.stream, &ws.sc.scan_status, &mut ws.host_scan_st)?;
+            check_status(&ws.host_scan_st, "compact_queue_scan_blocks")?;
+            rt.dtoh_into(&self.stream, &ws.sc.kept, &mut ws.host_kept)?;
+            std::mem::swap(&mut ws.sc.active_in, &mut ws.sc.active_out);
+            Ok(ws.host_kept[0])
+        }
+
+        fn accumulate_kerr_and_check(
+            &mut self,
+            rt: &CudaRuntime,
+            n_pixels: usize,
+            chunk_rays: usize,
+            chunk_spp: u32,
+        ) -> Result<(), McError> {
+            let ws = self
+                .ws
+                .as_mut()
+                .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+            let err_slice = ws
+                .host_ray_err
+                .get_mut(..chunk_rays)
+                .ok_or_else(|| McError::Launch("short host_ray_err buffer".into()))?;
+            rt.dtoh_into(&self.stream, &ws.sc.ray_err, err_slice)?;
+            check_status(err_slice, "grrt_kerr_step")?;
+            rt.dtoh_into(&self.stream, &ws.sc.compact_status, err_slice)?;
+            check_status(err_slice, "compact_queue")?;
+
+            let n_px_u32 = u32::try_from(n_pixels)
+                .map_err(|_| McError::Launch("n_pixels overflows u32".into()))?;
+            let grid = n_px_u32.div_ceil(DEFAULT_BLOCK_DIM);
+            GpuLaunch::new(
+                &self.stream,
+                &self.kernels.kerr_accum,
+                &GRRT_KERR_ACCUMULATE_CHUNK_DESCRIPTOR,
+            )
+            .const_f64(&ws.rays.rad_r, chunk_rays)
+            .const_f64(&ws.rays.rad_g, chunk_rays)
+            .const_f64(&ws.rays.rad_b, chunk_rays)
+            .mut_f64(&mut ws.accum.r, n_pixels)
+            .mut_f64(&mut ws.accum.g, n_pixels)
+            .mut_f64(&mut ws.accum.b, n_pixels)
+            .u32(&n_px_u32)
+            .u32(&chunk_spp)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
+        }
+
+        /// Renders one rotating Kerr frame on the live GPU using VRAM-bounded
+        /// sample chunking and batched inner-loop stepping.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid configuration, driver errors, or
+        /// non-zero device status codes.
+        pub fn render_kerr_frame(
+            &mut self,
+            cfg: &KerrRenderConfig,
+            medium: &KerrDiskCorona,
+            rt: &CudaRuntime,
+            exec: &GpuExecOptions,
+        ) -> Result<FrameBuffer, McError> {
+            self.render_kerr_tile(cfg, medium, rt, exec, 0, cfg.height)
+        }
+
+        /// Renders rotating Kerr strip `[row_start, row_start + tile_height)`
+        /// on the live GPU with exact global RNG indexing (`0`-ULP identical to
+        /// [`Self::render_kerr_frame`]).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid strip bounds, driver errors, or
+        /// non-zero device status codes.
+        pub fn render_kerr_tile(
+            &mut self,
+            cfg: &KerrRenderConfig,
+            medium: &KerrDiskCorona,
+            rt: &CudaRuntime,
+            exec: &GpuExecOptions,
+            row_start: usize,
+            tile_height: usize,
+        ) -> Result<FrameBuffer, McError> {
+            let _ = validate_kerr_config(cfg)?;
+            if tile_height == 0 || row_start.saturating_add(tile_height) > cfg.height {
+                return Err(McError::Launch(
+                    "Kerr tile strip out of bounds for frame height".into(),
+                ));
+            }
+            let n_pixels = cfg
+                .width
+                .checked_mul(tile_height)
+                .ok_or_else(|| McError::Launch("tile pixel count overflow".into()))?;
+            let stride = u64::from(cfg.max_steps) * 4 + 16;
+            let steps_per_launch = exec.steps_per_launch.max(1);
+            let max_chunk_spp = exec.chunk_spp_override.map_or_else(
+                || auto_chunk_spp(n_pixels, cfg.spp, rt.info.total_vram_bytes),
+                |s| s.max(1).min(cfg.spp),
+            );
+            let max_chunk_rays = n_pixels
+                .checked_mul(usize::try_from(max_chunk_spp).unwrap_or(1))
+                .ok_or_else(|| McError::Launch("max_chunk_rays overflow".into()))?;
+            self.ensure_workspace(rt, n_pixels, max_chunk_rays)?;
+
+            {
+                let ws = self
+                    .ws
+                    .as_mut()
+                    .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.r)?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.g)?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.b)?;
+            }
+
+            let mut sample_offset = 0_u32;
+            while sample_offset < cfg.spp {
+                let chunk_spp = max_chunk_spp.min(cfg.spp - sample_offset);
+                let chunk_rays = n_pixels
+                    .checked_mul(usize::try_from(chunk_spp).unwrap_or(1))
+                    .ok_or_else(|| McError::Launch("chunk_rays overflow".into()))?;
+                let init_args = KerrInitChunkArgs {
+                    cfg,
+                    medium,
+                    row_start,
+                    tile_height,
+                    sample_offset,
+                    chunk_spp,
+                    stride,
+                };
+                self.launch_kerr_init_chunk(&init_args, n_pixels, chunk_rays)?;
+                if let Some(ws) = self.ws.as_mut() {
+                    rt.memset_zeros(&self.stream, &mut ws.sc.compact_status)?;
+                }
+
+                let mut n_active = u32::try_from(chunk_rays)
+                    .map_err(|_| McError::Launch("chunk_rays overflows u32".into()))?;
+                let mut done_steps = 0_u32;
+                while done_steps < cfg.max_steps && n_active > 0 {
+                    let sub_steps = steps_per_launch.min(cfg.max_steps - done_steps);
+                    let step_args = KerrStepChunkArgs {
+                        medium,
+                        r_cam: cfg.camera_radius,
+                        chunk_rays,
+                        n_active,
+                        sub_steps,
+                        stride,
+                    };
+                    n_active = self.launch_kerr_step_and_compact(rt, &step_args)?;
+                    done_steps = done_steps.saturating_add(sub_steps);
+                }
+
+                self.accumulate_kerr_and_check(rt, n_pixels, chunk_rays, chunk_spp)?;
+                sample_offset = sample_offset.saturating_add(chunk_spp);
+            }
+
+            self.finalize_gpu_frame(rt, cfg.width, tile_height, cfg.spp, n_pixels)
+        }
+    }
+
+    /// Convenience wrapper rendering one Kerr frame with default options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McError`] on invalid dimensions, `NVRTC` compilation failure,
+    /// device execution error, or non-zero kernel status codes.
+    pub fn render_kerr_frame_cuda_gpu(
+        cfg: &KerrRenderConfig,
+        medium: &KerrDiskCorona,
+        rt: &CudaRuntime,
+        cache: &PtxDiskCache,
+    ) -> Result<FrameBuffer, McError> {
+        let mut renderer = GpuRenderer::new(rt, cache)?;
+        renderer.render_kerr_frame(cfg, medium, rt, &GpuExecOptions::default())
     }
 
     /// Convenience wrapper rendering one frame with default [`GpuExecOptions`].
@@ -838,7 +1210,7 @@ mod live {
 }
 
 #[cfg(feature = "cuda")]
-pub use live::{GpuRenderer, render_frame_cuda_gpu};
+pub use live::{GpuRenderer, render_frame_cuda_gpu, render_kerr_frame_cuda_gpu};
 
 // - tests section                                                                    - //
 
@@ -1089,6 +1461,121 @@ mod tests {
             ..g_chunk.clone()
         };
         let tile_cmp = compare_frames_ulp(&g_chunk, &tiled)?;
+        assert_eq!(tile_cmp.max_ulp_diff, 0);
+        assert_eq!(tile_cmp.mismatched_channels, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test logs graceful skips and Kerr CPU vs GPU parity"
+    )]
+    #[test]
+    fn gpu_grrt_kerr_matches_cpu_parity() -> Result<(), McError> {
+        use crate::kerr::{KerrDiskCorona, KerrRenderConfig, render_kerr_frame_cpu};
+        use crate::ppm::{encode_ppm_p6, sha256_hex};
+        use crate::render::{FrameBuffer, compare_frames_ulp};
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_grrt_kerr_matches_cpu_parity: GPU required but absent"
+            );
+            eprintln!("[gpu-test] gpu_grrt_kerr_matches_cpu_parity: skipped");
+            return Ok(());
+        }
+        let rt = match CudaRuntime::try_init(0) {
+            Ok(rt) => rt,
+            Err(e) => {
+                assert!(
+                    !require,
+                    "gpu_grrt_kerr_matches_cpu_parity: init failed: {e}"
+                );
+                eprintln!("[gpu-test] gpu_grrt_kerr_matches_cpu_parity: skipped");
+                return Ok(());
+            }
+        };
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_gpu_tests");
+        let medium = KerrDiskCorona::default();
+        let cfg = KerrRenderConfig {
+            width: 12,
+            height: 8,
+            spp: 4,
+            max_steps: 512,
+            ..KerrRenderConfig::default()
+        };
+        let cpu = render_kerr_frame_cpu(&cfg, &medium)?;
+        let mut renderer = GpuRenderer::new(&rt, &cache)?;
+        let g_full = renderer.render_kerr_frame(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+        )?;
+        let g_rep = renderer.render_kerr_frame(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+        )?;
+        let det = compare_frames_ulp(&g_full, &g_rep)?;
+        assert_eq!(det.max_ulp_diff, 0);
+        assert_eq!(det.mismatched_channels, 0);
+
+        let cmp = compare_frames_ulp(&cpu, &g_full)?;
+        eprintln!("KERR_CPU_PPM_SHA256={}", sha256_hex(&encode_ppm_p6(&cpu)));
+        eprintln!(
+            "KERR_GPU_PPM_SHA256={}",
+            sha256_hex(&encode_ppm_p6(&g_full))
+        );
+        eprintln!(
+            "KERR_GPU_PARITY max_ulp={} max_abs_diff={:.3e}",
+            cmp.max_ulp_diff, cmp.max_abs_diff
+        );
+        for px in &g_full.rgb {
+            assert!(px[0].is_finite() && px[1].is_finite() && px[2].is_finite());
+        }
+        assert!(cmp.max_abs_diff <= 1.0e-9);
+
+        let top = renderer.render_kerr_tile(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+            0,
+            4,
+        )?;
+        let bot = renderer.render_kerr_tile(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+            4,
+            4,
+        )?;
+        let mut tiled_rgb = Vec::with_capacity(cfg.width * cfg.height);
+        tiled_rgb.extend_from_slice(&top.rgb);
+        tiled_rgb.extend_from_slice(&bot.rgb);
+        let tiled = FrameBuffer {
+            rgb: tiled_rgb,
+            ..g_full.clone()
+        };
+        let tile_cmp = compare_frames_ulp(&g_full, &tiled)?;
         assert_eq!(tile_cmp.max_ulp_diff, 0);
         assert_eq!(tile_cmp.mismatched_channels, 0);
         Ok(())
