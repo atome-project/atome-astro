@@ -29,7 +29,7 @@
 // - re-exports section                                                               - //
 
 pub use atome_astro_galaxy as galaxy;
-pub use atome_astro_rt::{gpu, medium, metric, ppm, reduce, render};
+pub use atome_astro_rt::{gpu, kerr, medium, metric, ppm, reduce, render};
 
 // - tests section                                                                    - //
 

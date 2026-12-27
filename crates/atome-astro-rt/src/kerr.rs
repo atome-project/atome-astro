@@ -1,0 +1,1197 @@
+// SPDX-License-Identifier: MIT
+
+//! # Rotating Kerr black hole engine (outgoing Kerr-Schild coordinates)
+//!
+//! Integrates exact 6D Hamiltonian null geodesics with 4th-order Runge-Kutta
+//! in horizon-penetrating outgoing Kerr-Schild coordinates (`spin` axis `+y`,
+//! equatorial accretion disk in `x-z`, approaching prograde plasma on the
+//! left when viewed from `+z`). Pairs with `kernels/grrt_kerr.cu` for exact
+//! `0`-ULP CPU <-> CUDA parity.
+//!
+//! Emission uses exact Liouville-invariant unclamped Planck spectral radiance
+//! [`planck_blackbody_rgb`] evaluated at observed temperature `g * T_emit`
+//! where `g` is the exact covariant redshift/Doppler factor.
+
+use crate::medium::{disk_texture, planck_blackbody_rgb};
+use crate::metric::{background_sky_rgb, sample_henyey_greenstein};
+use crate::reduce::{REDUCTION_BLOCK_SIZE, canonical_reduce_f64, scheduled_reduce_f64};
+use crate::render::{CameraBasis, FrameBuffer};
+use atome_mc_kernel::compact::{Compact, Compactor};
+use atome_mc_kernel::error::McError;
+use atome_mc_kernel::estimator::{
+    Estimator, EstimatorKind, TallyId, TallyKey, TallyStore,
+};
+use atome_mc_kernel::geometry::{Direction, Point};
+use atome_mc_kernel::rng::{Allocate, CounterRng, SplitMix64, StreamAllocator};
+use atome_mc_kernel::woodcock::{DeltaStep, DeltaTracker, TotalXs};
+use std::f64::consts::FRAC_PI_2;
+
+// - constants section                                                                - //
+
+/// Peak value of the Novikov-Thorne dimensionless flux `(1 - x^{-1/2}) / x^3`.
+const NOVIKOV_THORNE_PEAK: f64 = 0.056_652_765_4;
+
+/// Safety margin applied to analytic majorants for IEEE-754 rounding headroom.
+const MAJORANT_SAFETY: f64 = 1.000_001;
+
+/// Strict positive floor on every local majorant so Woodcock steps stay finite.
+const MAJORANT_FLOOR: f64 = 1.0e-4;
+
+/// Minimum denominator guard for outgoing Kerr-Schild discriminant / radius.
+const KS_EPS: f64 = 1.0e-12;
+
+// - metric section                                                                   - //
+
+/// Rotating Kerr spacetime parameterized by mass `M` and dimensionless spin
+/// `a* = a / M in [0.0, 1.0)`.
+#[derive(Debug, Clone, Copy)]
+pub struct KerrMetric {
+    /// Geometric mass `M` (`G = c = 1`, Schwarzschild radius `r_s = 2M`).
+    pub mass: f64,
+    /// Dimensionless spin parameter `a* in [0.0, 1.0)`.
+    pub spin: f64,
+}
+
+impl KerrMetric {
+    /// Constructs a validated Kerr metric with `mass > 0` and `0 <= spin < 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McError::Geometry`] on non-finite or out-of-range inputs.
+    pub fn new(mass: f64, spin: f64) -> Result<Self, McError> {
+        if !mass.is_finite() || mass <= 0.0 {
+            return Err(McError::Geometry(
+                "Kerr mass must be finite and positive".into(),
+            ));
+        }
+        if !spin.is_finite() || !(0.0..1.0).contains(&spin) {
+            return Err(McError::Geometry(
+                "Kerr dimensionless spin must lie in [0.0, 1.0)".into(),
+            ));
+        }
+        Ok(Self { mass, spin })
+    }
+
+    /// Extremal astrophysical Kerr preset (`M = 1.0, a* = 0.998`, Thorne limit).
+    #[must_use]
+    pub fn extremal() -> Self {
+        Self {
+            mass: 1.0,
+            spin: 0.998,
+        }
+    }
+
+    /// *Interstellar* Gargantua film-preset spin (`M = 1.0, a* = 0.6`).
+    #[must_use]
+    pub fn gargantua_movie() -> Self {
+        Self {
+            mass: 1.0,
+            spin: 0.6,
+        }
+    }
+
+    /// Spin length parameter `a = spin * mass`.
+    #[inline]
+    #[must_use]
+    pub fn a(&self) -> f64 {
+        self.spin * self.mass
+    }
+
+    /// Outer event-horizon radius `r_+ = M + sqrt(M^2 - a^2)`.
+    #[inline]
+    #[must_use]
+    pub fn horizon_radius(&self) -> f64 {
+        let a = self.a();
+        self.mass + (self.mass * self.mass - a * a).max(0.0).sqrt()
+    }
+
+    /// Equatorial static-limit (ergosphere) radius `2M`.
+    #[inline]
+    #[must_use]
+    pub fn ergosphere_equator(&self) -> f64 {
+        2.0 * self.mass
+    }
+
+    /// Prograde equatorial ISCO radius in Boyer-Lindquist coordinates using
+    /// the exact Bardeen-Press-Teukolsky (1972) expression.
+    #[must_use]
+    pub fn isco_prograde(&self) -> f64 {
+        let s = self.spin.clamp(0.0, 0.999_999);
+        let one_minus_s2 = (1.0 - s * s).max(0.0);
+        let cbrt_1ms2 = one_minus_s2.cbrt();
+        let z1 = 1.0 + cbrt_1ms2 * ((1.0 + s).cbrt() + (1.0 - s).cbrt());
+        let z2 = (3.0 * s * s + z1 * z1).sqrt();
+        let term = ((3.0 - z1) * (3.0 + z1 + 2.0 * z2)).max(0.0).sqrt();
+        self.mass * (3.0 + z2 - term)
+    }
+
+    /// Evaluates the outgoing Kerr-Schild Boyer-Lindquist radius `r`.
+    #[inline]
+    #[must_use]
+    pub fn kerr_schild_radius(&self, x: f64, y: f64, z: f64) -> f64 {
+        kerr_fields(x, y, z, self.mass, self.a()).0
+    }
+}
+
+/// Evaluates outgoing Kerr-Schild fields `(r, H, lx, ly, lz)` with spin along
+/// `+y` (`l_mu = (-1, lx, ly, lz)`).
+#[inline]
+#[must_use]
+#[allow(
+    clippy::manual_midpoint,
+    reason = "matches CUDA 0.5 * (r2_shift + disc) bit-for-bit for 0-ULP parity"
+)]
+pub(crate) fn kerr_fields(
+    x: f64,
+    y: f64,
+    z: f64,
+    mass: f64,
+    a: f64,
+) -> (f64, f64, f64, f64, f64) {
+    let a2 = a * a;
+    let r2_shift = x * x + y * y + z * z - a2;
+    let disc_raw = (r2_shift * r2_shift + 4.0 * a2 * y * y).sqrt();
+    let disc = if disc_raw > KS_EPS { disc_raw } else { KS_EPS };
+    let r2_raw = 0.5 * (r2_shift + disc);
+    let r2 = if r2_raw > KS_EPS { r2_raw } else { KS_EPS };
+    let r = r2.sqrt();
+    let inv_den_r = 1.0 / (r2 + a2);
+    let lx = (r * x + a * z) * inv_den_r;
+    let ly = y / r;
+    let lz = (r * z - a * x) * inv_den_r;
+    let h = mass * r2 * r / (r2 * r2 + a2 * y * y);
+    (r, h, lx, ly, lz)
+}
+
+/// Initializes future-directed covariant null momentum `p_i` (with `p_t = -1`)
+/// for a photon arriving at `pos` from past-directed camera ray `dir_past`.
+#[inline]
+#[must_use]
+pub fn kerr_init_null_momentum(
+    pos: [f64; 3],
+    dir_past: [f64; 3],
+    mass: f64,
+    a: f64,
+) -> [f64; 3] {
+    let (_, h, lx, ly, lz) = kerr_fields(pos[0], pos[1], pos[2], mass, a);
+    let kx = -dir_past[0];
+    let ky = -dir_past[1];
+    let kz = -dir_past[2];
+    let lk = lx * kx + ly * ky + lz * kz;
+    let ca = -1.0 + 2.0 * h;
+    let cb = -4.0 * h * lk;
+    let cc = (kx * kx + ky * ky + kz * kz) + 2.0 * h * lk * lk;
+    let disc = (cb * cb - 4.0 * ca * cc).max(0.0).sqrt();
+    let kt = (-cb - disc) / (2.0 * ca);
+    let l_dot_k = -kt + lk;
+    let pt = -kt - 2.0 * h * l_dot_k;
+    let px = kx + 2.0 * h * l_dot_k * lx;
+    let py = ky + 2.0 * h * l_dot_k * ly;
+    let pz = kz + 2.0 * h * l_dot_k * lz;
+    let inv_e = 1.0 / (-pt);
+    [px * inv_e, py * inv_e, pz * inv_e]
+}
+
+/// Evaluates the exact null Hamiltonian `H = 0.5 * g^{mu nu} p_mu p_nu` with
+/// `p_t = -1` (identically `0` along exact null geodesics).
+#[inline]
+#[must_use]
+pub fn kerr_hamiltonian(pos: [f64; 3], p: [f64; 3], mass: f64, a: f64) -> f64 {
+    let (_, h, lx, ly, lz) = kerr_fields(pos[0], pos[1], pos[2], mass, a);
+    let lp = -1.0 + lx * p[0] + ly * p[1] + lz * p[2];
+    0.5 * (-1.0 + p[0] * p[0] + p[1] * p[1] + p[2] * p[2] - 2.0 * h * lp * lp)
+}
+
+/// Exact past-directed Hamiltonian derivatives `(dx/ds, dp/ds)` in outgoing
+/// Kerr-Schild coordinates with spin along `+y` (matches `grrt_kerr.cu`).
+#[inline]
+#[must_use]
+#[allow(
+    clippy::manual_midpoint,
+    reason = "matches CUDA 0.5 * (r2_shift + disc) bit-for-bit for 0-ULP parity"
+)]
+pub fn kerr_derivs(
+    pos: [f64; 3],
+    p: [f64; 3],
+    mass: f64,
+    a: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let (x, y, z) = (pos[0], pos[1], pos[2]);
+    let (px, py, pz) = (p[0], p[1], p[2]);
+    let a2 = a * a;
+    let r2_shift = x * x + y * y + z * z - a2;
+    let disc_raw = (r2_shift * r2_shift + 4.0 * a2 * y * y).sqrt();
+    let disc = if disc_raw > KS_EPS { disc_raw } else { KS_EPS };
+    let r2_raw = 0.5 * (r2_shift + disc);
+    let r2 = if r2_raw > KS_EPS { r2_raw } else { KS_EPS };
+    let r = r2.sqrt();
+    let den_r = r2 + a2;
+    let inv_den_r = 1.0 / den_r;
+    let lx = (r * x + a * z) * inv_den_r;
+    let ly = y / r;
+    let lz = (r * z - a * x) * inv_den_r;
+    let denom_h = r2 * r2 + a2 * y * y;
+    let inv_dh = 1.0 / denom_h;
+    let h = mass * r2 * r * inv_dh;
+
+    let inv_disc = 1.0 / disc;
+    let dr_dx = r * x * inv_disc;
+    let dr_dy = den_r * y / (r * disc);
+    let dr_dz = r * z * inv_disc;
+
+    let dh_dr = mass * r2 * (3.0 * a2 * y * y - r2 * r2) * inv_dh * inv_dh;
+    let dh_dx = dh_dr * dr_dx;
+    let dh_dy = dh_dr * dr_dy - 2.0 * mass * r2 * r * a2 * y * inv_dh * inv_dh;
+    let dh_dz = dh_dr * dr_dz;
+
+    let dlx_dr = (x - 2.0 * r * lx) * inv_den_r;
+    let dly_dr = -ly / r;
+    let dlz_dr = (z - 2.0 * r * lz) * inv_den_r;
+
+    let p_dl_dr = px * dlx_dr + py * dly_dr + pz * dlz_dr;
+    let p_dl_dx = p_dl_dr * dr_dx + (px * r - pz * a) * inv_den_r;
+    let p_dl_dy = p_dl_dr * dr_dy + py / r;
+    let p_dl_dz = p_dl_dr * dr_dz + (px * a + pz * r) * inv_den_r;
+
+    let lp = -1.0 + lx * px + ly * py + lz * pz;
+    let vx = px - 2.0 * h * lp * lx;
+    let vy = py - 2.0 * h * lp * ly;
+    let vz = pz - 2.0 * h * lp * lz;
+    let fpx = lp * lp * dh_dx + 2.0 * h * lp * p_dl_dx;
+    let fpy = lp * lp * dh_dy + 2.0 * h * lp * p_dl_dy;
+    let fpz = lp * lp * dh_dz + 2.0 * h * lp * p_dl_dz;
+    ([-vx, -vy, -vz], [-fpx, -fpy, -fpz])
+}
+
+/// Advances one exact 4th-order Runge-Kutta step along a Kerr null geodesic.
+#[inline]
+#[must_use]
+pub fn kerr_rk4_step(
+    pos: [f64; 3],
+    p: [f64; 3],
+    mass: f64,
+    a: f64,
+    ds: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let (v1, f1) = kerr_derivs(pos, p, mass, a);
+    let h = 0.5 * ds;
+    let p2 = [pos[0] + h * v1[0], pos[1] + h * v1[1], pos[2] + h * v1[2]];
+    let m2 = [p[0] + h * f1[0], p[1] + h * f1[1], p[2] + h * f1[2]];
+    let (v2, f2) = kerr_derivs(p2, m2, mass, a);
+    let p3 = [pos[0] + h * v2[0], pos[1] + h * v2[1], pos[2] + h * v2[2]];
+    let m3 = [p[0] + h * f2[0], p[1] + h * f2[1], p[2] + h * f2[2]];
+    let (v3, f3) = kerr_derivs(p3, m3, mass, a);
+    let p4 = [
+        pos[0] + ds * v3[0],
+        pos[1] + ds * v3[1],
+        pos[2] + ds * v3[2],
+    ];
+    let m4 = [p[0] + ds * f3[0], p[1] + ds * f3[1], p[2] + ds * f3[2]];
+    let (v4, f4) = kerr_derivs(p4, m4, mass, a);
+    let s6 = ds / 6.0;
+    (
+        [
+            pos[0] + s6 * (v1[0] + 2.0 * v2[0] + 2.0 * v3[0] + v4[0]),
+            pos[1] + s6 * (v1[1] + 2.0 * v2[1] + 2.0 * v3[1] + v4[1]),
+            pos[2] + s6 * (v1[2] + 2.0 * v2[2] + 2.0 * v3[2] + v4[2]),
+        ],
+        [
+            p[0] + s6 * (f1[0] + 2.0 * f2[0] + 2.0 * f3[0] + f4[0]),
+            p[1] + s6 * (f1[1] + 2.0 * f2[1] + 2.0 * f3[1] + f4[1]),
+            p[2] + s6 * (f1[2] + 2.0 * f2[2] + 2.0 * f3[2] + f4[2]),
+        ],
+    )
+}
+
+/// Adaptive geodesic step length tightening smoothly toward the outer horizon.
+#[inline]
+#[must_use]
+pub fn kerr_adaptive_substep(r_ks: f64, r_plus: f64, mass: f64) -> f64 {
+    let raw = 0.035 * (r_ks - r_plus);
+    let lo = 0.008 * mass;
+    let hi = 0.75 * mass;
+    if raw < lo {
+        lo
+    } else if raw > hi {
+        hi
+    } else {
+        raw
+    }
+}
+
+/// Exact covariant redshift/Doppler factor `g = E_obs / E_emit` for a prograde
+/// Keplerian equatorial emitter in outgoing Kerr-Schild coordinates.
+///
+/// With spin along `+y`, `v_x = +Omega_K * z`, `v_z = -Omega_K * x`, so the
+/// left side of the screen (`x < 0` viewed from `+z`) approaches the observer.
+#[inline]
+#[must_use]
+pub fn kerr_redshift_factor(
+    pos: [f64; 3],
+    p: [f64; 3],
+    mass: f64,
+    a: f64,
+    r_cam: f64,
+) -> f64 {
+    let (r, h, lx, ly, lz) = kerr_fields(pos[0], pos[1], pos[2], mass, a);
+    let sqrt_m = mass.sqrt();
+    let omega = sqrt_m / (r * r.sqrt() + a * sqrt_m);
+    let vx = omega * pos[2];
+    let vz = -omega * pos[0];
+    let l_dot_v = -1.0 + lx * vx + lz * vz;
+    let g_uu = -1.0 + vx * vx + vz * vz + 2.0 * h * l_dot_v * l_dot_v;
+    let u_t = if g_uu < -1.0e-6 {
+        1.0 / (-g_uu).sqrt()
+    } else {
+        // Inside the plunging/sub-ISCO region fall back to a static-like cap.
+        let _ = ly;
+        return 0.05;
+    };
+    let e_emit = u_t * (1.0 - vx * p[0] - vz * p[2]);
+    let obs_rad = if r_cam > 2.05 * mass {
+        r_cam
+    } else {
+        2.05 * mass
+    };
+    let e_obs = 1.0 / (1.0 - 2.0 * mass / obs_rad).sqrt();
+    if e_emit > 1.0e-4 {
+        let g = e_obs / e_emit;
+        if g < 0.01 { 0.01 } else { g }
+    } else {
+        0.01
+    }
+}
+
+// - disk-corona medium section                                                       - //
+
+/// 3D heterogeneous relativistic accretion disk and hot corona around a
+/// rotating Kerr black hole with exact triangle-inequality majorant bounds.
+#[derive(Debug, Clone)]
+pub struct KerrDiskCorona {
+    /// Geometric mass `M` (`G = c = 1`).
+    pub mass: f64,
+    /// Dimensionless spin `a* in [0.0, 1.0)`.
+    pub spin: f64,
+    /// Outer spherical escape boundary radius.
+    pub r_outer: f64,
+    /// Inner disk Euclidean cylindrical radius `rho_in = sqrt(r_isco^2 + a^2)`.
+    pub rho_in: f64,
+    /// Outer disk Euclidean cylindrical radius `rho_out = sqrt(r_out^2 + a^2)`.
+    pub rho_out: f64,
+    /// Peak disk extinction coefficient.
+    pub disk_sigma0: f64,
+    /// Peak coronal extinction coefficient.
+    pub corona_sigma0: f64,
+    /// Single-scattering albedo in `[0, 1)`.
+    pub albedo: f64,
+    /// Henyey-Greenstein scattering asymmetry parameter `g`.
+    pub hg_asymmetry: f64,
+    /// Peak rest-frame Novikov-Thorne disk temperature (Kelvin).
+    pub t_peak_k: f64,
+}
+
+impl Default for KerrDiskCorona {
+    fn default() -> Self {
+        Self::from_metric(&KerrMetric::extremal())
+    }
+}
+
+impl KerrDiskCorona {
+    /// Builds a physically scaled Kerr accretion disk anchored at the prograde
+    /// ISCO of `metric`.
+    #[must_use]
+    #[allow(
+        clippy::imprecise_flops,
+        reason = "matches C++20 std::sqrt(r^2 + a^2) bit-for-bit for 0-ULP parity"
+    )]
+    pub fn from_metric(metric: &KerrMetric) -> Self {
+        let m = metric.mass;
+        let a = metric.a();
+        let r_isco = metric.isco_prograde();
+        let r_out_bl = 24.0 * m;
+        let rho_in = (r_isco * r_isco + a * a).sqrt();
+        let rho_out = (r_out_bl * r_out_bl + a * a).sqrt();
+        let t_peak_k = 6_500.0 + 4_000.0 * metric.spin;
+        Self {
+            mass: m,
+            spin: metric.spin,
+            r_outer: 60.0 * m,
+            rho_in,
+            rho_out,
+            disk_sigma0: 14.0,
+            corona_sigma0: 0.0014,
+            albedo: 0.08,
+            hg_asymmetry: 0.48,
+            t_peak_k,
+        }
+    }
+
+    /// Spin length `a = spin * mass`.
+    #[inline]
+    #[must_use]
+    pub fn a(&self) -> f64 {
+        self.spin * self.mass
+    }
+
+    /// Outer event-horizon radius `r_+ = M + sqrt(M^2 - a^2)`.
+    #[inline]
+    #[must_use]
+    pub fn horizon_radius(&self) -> f64 {
+        let a = self.a();
+        self.mass + (self.mass * self.mass - a * a).max(0.0).sqrt()
+    }
+
+    /// Evaluates `(sigma_disk, sigma_corona)` at Euclidean coordinate `pos`.
+    #[inline]
+    #[must_use]
+    pub fn extinction_components(&self, pos: [f64; 3]) -> (f64, f64) {
+        let r_s = 2.0 * self.mass;
+        let rho2 = pos[0] * pos[0] + pos[2] * pos[2];
+        let rho = rho2.sqrt();
+        let r_eucl = (rho2 + pos[1] * pos[1]).sqrt();
+
+        let sigma_disk = if rho > self.rho_in && rho < self.rho_out && rho2 > 0.0 {
+            let h = 0.010 * rho + 0.009 * r_s;
+            let v_ratio = pos[1] / h;
+            let v_prof = (-0.5 * v_ratio * v_ratio).exp();
+            let t_in = ((rho - self.rho_in) / (0.65 * r_s)).clamp(0.0, 1.0);
+            let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
+            let t_out = ((self.rho_out - rho) / (2.0 * r_s)).clamp(0.0, 1.0);
+            let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
+            let inv_rho = self.rho_in / rho;
+            let inv_rho_s = inv_rho.sqrt();
+            let r_decay = inv_rho_s * inv_rho_s.sqrt();
+            let (d_tex, _, _) = disk_texture(pos[0], pos[2], rho, r_s);
+            self.disk_sigma0 * s_in * s_out * r_decay * v_prof * d_tex
+        } else {
+            0.0
+        };
+
+        let sigma_corona = if r_eucl > 1.05 * self.mass && r_eucl < 6.0 * self.mass {
+            let rc = r_eucl / (2.5 * self.mass);
+            let rc2 = rc * rc;
+            self.corona_sigma0 / (1.0 + rc2 * rc2)
+        } else {
+            0.0
+        };
+        (sigma_disk, sigma_corona)
+    }
+
+    /// Analytic local majorant over any Euclidean chord of length `seg_len`
+    /// starting at `pos` (provably `>= total(q)` everywhere on the chord).
+    #[inline]
+    #[must_use]
+    pub fn segment_majorant(&self, pos: [f64; 3], seg_len: f64) -> f64 {
+        let r_s = 2.0 * self.mass;
+        let rho2 = pos[0] * pos[0] + pos[2] * pos[2];
+        let rho = rho2.sqrt();
+        let r_eucl = (rho2 + pos[1] * pos[1]).sqrt();
+
+        let r_min_raw = r_eucl - seg_len;
+        let c_in = 1.05 * self.mass;
+        let r_min = if r_min_raw > c_in { r_min_raw } else { c_in };
+        let maj_corona = if r_min < 6.0 * self.mass {
+            let rc = r_min / (2.5 * self.mass);
+            let rc2 = rc * rc;
+            self.corona_sigma0 / (1.0 + rc2 * rc2)
+        } else {
+            0.0
+        };
+
+        let rho_lo = if rho > seg_len { rho - seg_len } else { 0.0 };
+        let rho_hi = rho + seg_len;
+        let maj_disk = if rho_hi <= self.rho_in || rho_lo >= self.rho_out {
+            0.0
+        } else {
+            let rho_eff = if rho_lo > self.rho_in {
+                rho_lo
+            } else {
+                self.rho_in
+            };
+            let inv_rho = self.rho_in / rho_eff;
+            let inv_rho_s = inv_rho.sqrt();
+            let r_decay_max = inv_rho_s * inv_rho_s.sqrt();
+            let rho_cap = if rho_hi < self.rho_out {
+                rho_hi
+            } else {
+                self.rho_out
+            };
+            let h_max = 0.010 * rho_cap + 0.009 * r_s;
+            let abs_y = pos[1].abs();
+            let y_min = if abs_y > seg_len {
+                abs_y - seg_len
+            } else {
+                0.0
+            };
+            let v_ratio = y_min / h_max;
+            let v_max = (-0.5 * v_ratio * v_ratio).exp();
+            self.disk_sigma0 * r_decay_max * v_max
+        };
+
+        let raw = (maj_disk + maj_corona) * MAJORANT_SAFETY;
+        if raw > MAJORANT_FLOOR {
+            raw
+        } else {
+            MAJORANT_FLOOR
+        }
+    }
+
+    /// Evaluates unclamped Liouville-invariant Planck RGB emission at `pos`
+    /// along photon covariant momentum `p` for observer radius `r_cam`.
+    #[inline]
+    #[must_use]
+    #[allow(
+        clippy::imprecise_flops,
+        reason = "matches CUDA astro_sqrt(px*px + pz*pz) bit-for-bit for 0-ULP parity"
+    )]
+    pub fn local_emission_rgb(&self, pos: [f64; 3], p: [f64; 3], r_cam: f64) -> [f64; 3] {
+        let (sigma_disk, sigma_corona) = self.extinction_components(pos);
+        let sigma_tot = sigma_disk + sigma_corona;
+        if sigma_tot <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let disk_frac = sigma_disk / sigma_tot;
+        let corona_frac = sigma_corona / sigma_tot;
+        let r_s = 2.0 * self.mass;
+        let rho = (pos[0] * pos[0] + pos[2] * pos[2]).sqrt();
+
+        let disk_rgb = if disk_frac > 0.0 && rho > self.rho_in {
+            let x_r = rho / self.rho_in;
+            let f_nt_raw = (1.0 - (1.0 / x_r).sqrt()) / (x_r * x_r * x_r);
+            let f_nt = if f_nt_raw > 0.0 { f_nt_raw } else { 0.0 };
+            let t_norm = (f_nt / NOVIKOV_THORNE_PEAK).clamp(0.0, 1.0).sqrt().sqrt();
+            let g = kerr_redshift_factor(pos, p, self.mass, self.a(), r_cam);
+            let (_, emit_tex, fbm) = disk_texture(pos[0], pos[2], rho, r_s);
+            let t_emit = self.t_peak_k * (0.20 + 0.80 * t_norm) * (0.76 + 0.34 * fbm);
+            let t_obs = t_emit * g;
+            let bb = planck_blackbody_rgb(t_obs);
+            let t_in = ((rho - self.rho_in) / (0.65 * r_s)).clamp(0.0, 1.0);
+            let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
+            let t_out = ((self.rho_out - rho) / (2.0 * r_s)).clamp(0.0, 1.0);
+            let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
+            let scale = 0.72 * emit_tex * (s_in * s_out);
+            [scale * bb[0], scale * bb[1], scale * bb[2]]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        let corona_rgb = [0.18, 0.16, 0.12];
+        [
+            disk_frac * disk_rgb[0] + corona_frac * corona_rgb[0],
+            disk_frac * disk_rgb[1] + corona_frac * corona_rgb[1],
+            disk_frac * disk_rgb[2] + corona_frac * corona_rgb[2],
+        ]
+    }
+}
+
+impl TotalXs for KerrDiskCorona {
+    #[inline]
+    fn total(&self, position: &Point, _energy: f64) -> Result<f64, McError> {
+        let (disk, corona) =
+            self.extinction_components([position.x, position.y, position.z]);
+        let tot = disk + corona;
+        if !tot.is_finite() || tot < 0.0 {
+            return Err(McError::Tracking(
+                "non-finite or negative Kerr disk-corona extinction".into(),
+            ));
+        }
+        Ok(tot)
+    }
+}
+
+// - renderer section                                                                 - //
+
+/// Camera and sampling configuration for rotating Kerr rendering.
+#[derive(Debug, Clone)]
+pub struct KerrRenderConfig {
+    /// Output image width in pixels.
+    pub width: usize,
+    /// Output image height in pixels.
+    pub height: usize,
+    /// Monte Carlo samples per pixel.
+    pub spp: u32,
+    /// Maximum Hamiltonian RK4 + Woodcock steps per ray.
+    pub max_steps: u32,
+    /// Master counter-PRNG seed.
+    pub seed: u64,
+    /// Frame batch index for disjoint RNG stream allocation.
+    pub frame_index: u64,
+    /// Camera orbital radius in units of `M`.
+    pub camera_radius: f64,
+    /// Camera azimuth angle (`pi/2` = `+z`, prograde approaching side on left).
+    pub camera_azimuth: f64,
+    /// Camera elevation above the equatorial disk plane (radians).
+    pub camera_elevation: f64,
+    /// Vertical field of view (radians).
+    pub fov_y_rad: f64,
+}
+
+impl Default for KerrRenderConfig {
+    fn default() -> Self {
+        Self {
+            width: 32,
+            height: 24,
+            spp: 2,
+            max_steps: 1536,
+            seed: 0x4E45_5252,
+            frame_index: 0,
+            camera_radius: 36.0,
+            camera_azimuth: FRAC_PI_2,
+            camera_elevation: 0.045,
+            fov_y_rad: 0.72,
+        }
+    }
+}
+
+/// Per-ray mutable `SoA` wave-front state for Kerr geodesics.
+struct KerrRayState {
+    pos: [f64; 3],
+    mom: [f64; 3],
+    rng: SplitMix64,
+    throughput: [f64; 3],
+    radiance: [f64; 3],
+    active: bool,
+}
+
+/// Validates Kerr render dimensions and numeric parameters.
+pub(crate) fn validate_kerr_config(cfg: &KerrRenderConfig) -> Result<usize, McError> {
+    if cfg.width == 0 || cfg.height == 0 || cfg.spp == 0 || cfg.max_steps == 0 {
+        return Err(McError::Tracking(
+            "width, height, spp, and max_steps must be positive".into(),
+        ));
+    }
+    let pixels = cfg
+        .width
+        .checked_mul(cfg.height)
+        .ok_or_else(|| McError::Tracking("pixel count overflow".into()))?;
+    let spp_usize = usize::try_from(cfg.spp)
+        .map_err(|_| McError::Tracking("spp conversion overflow".into()))?;
+    pixels
+        .checked_mul(spp_usize)
+        .ok_or_else(|| McError::Tracking("ray count overflow".into()))
+}
+
+/// Builds a deterministic pinhole camera basis for [`KerrRenderConfig`].
+///
+/// # Errors
+///
+/// Returns [`McError::Geometry`] if the camera vectors cannot be normalized.
+pub fn build_kerr_camera(cfg: &KerrRenderConfig) -> Result<CameraBasis, McError> {
+    let cos_el = cfg.camera_elevation.cos();
+    let sin_el = cfg.camera_elevation.sin();
+    let cos_az = cfg.camera_azimuth.cos();
+    let sin_az = cfg.camera_azimuth.sin();
+    let eye = Point::new(
+        cfg.camera_radius * cos_el * cos_az,
+        cfg.camera_radius * sin_el,
+        cfg.camera_radius * cos_el * sin_az,
+    );
+    let fwd = Direction::new(-eye.x, -eye.y, -eye.z)?;
+    let right = Direction::new(-fwd.w, 0.0, fwd.u)?;
+    let up = Direction::new(
+        right.v * fwd.w - right.w * fwd.v,
+        right.w * fwd.u - right.u * fwd.w,
+        right.u * fwd.v - right.v * fwd.u,
+    )?;
+    let w_f = f64::from(u32::try_from(cfg.width).unwrap_or(1));
+    let h_f = f64::from(u32::try_from(cfg.height).unwrap_or(1));
+    let half_h = (cfg.fov_y_rad * 0.5).tan();
+    let half_w = half_h * (w_f / h_f);
+    Ok(CameraBasis {
+        eye,
+        fwd,
+        right,
+        up,
+        half_w,
+        half_h,
+    })
+}
+
+fn init_kerr_wavefront_tile(
+    cfg: &KerrRenderConfig,
+    medium: &KerrDiskCorona,
+    cam: &CameraBasis,
+    row_start: usize,
+    tile_height: usize,
+) -> Result<Vec<KerrRayState>, McError> {
+    let total_rays = validate_kerr_config(cfg)?;
+    if tile_height == 0 || row_start.saturating_add(tile_height) > cfg.height {
+        return Err(McError::Tracking(
+            "Kerr tile strip out of bounds for frame height".into(),
+        ));
+    }
+    let stride = u64::from(cfg.max_steps) * 4 + 16;
+    let total_u64 = u64::try_from(total_rays)
+        .map_err(|_| McError::Rng("ray count exceeds u64".into()))?;
+    let allocator = StreamAllocator::new(stride, total_u64)?;
+    let w_f = f64::from(u32::try_from(cfg.width).unwrap_or(1));
+    let h_f = f64::from(u32::try_from(cfg.height).unwrap_or(1));
+    let spp_usize = usize::try_from(cfg.spp).unwrap_or(1);
+    let tile_rays = cfg
+        .width
+        .checked_mul(tile_height)
+        .and_then(|p| p.checked_mul(spp_usize))
+        .ok_or_else(|| McError::Tracking("tile ray count overflow".into()))?;
+    let eye = [cam.eye.x, cam.eye.y, cam.eye.z];
+    let a = medium.a();
+
+    let mut rays = Vec::with_capacity(tile_rays);
+    for py in row_start..(row_start + tile_height) {
+        let py_f = f64::from(u32::try_from(py).unwrap_or(0));
+        for px in 0..cfg.width {
+            let px_f = f64::from(u32::try_from(px).unwrap_or(0));
+            for s in 0..spp_usize {
+                let hist = (py * cfg.width + px) * spp_usize + s;
+                let range = allocator
+                    .allocate(cfg.frame_index, u64::try_from(hist).unwrap_or(0))?;
+                let mut rng = SplitMix64::from_range(cfg.seed, &range)?;
+                let jx = rng.next_f64()?;
+                let jy = rng.next_f64()?;
+                let ndc_x = (2.0 * (px_f + jx) / w_f) - 1.0;
+                let ndc_y = 1.0 - (2.0 * (py_f + jy) / h_f);
+                let dx = cam.fwd.u
+                    + cam.right.u * (ndc_x * cam.half_w)
+                    + cam.up.u * (ndc_y * cam.half_h);
+                let dy = cam.fwd.v
+                    + cam.right.v * (ndc_x * cam.half_w)
+                    + cam.up.v * (ndc_y * cam.half_h);
+                let dz = cam.fwd.w
+                    + cam.right.w * (ndc_x * cam.half_w)
+                    + cam.up.w * (ndc_y * cam.half_h);
+                let dir = Direction::new(dx, dy, dz)?;
+                let mom =
+                    kerr_init_null_momentum(eye, [dir.u, dir.v, dir.w], medium.mass, a);
+                rays.push(KerrRayState {
+                    pos: eye,
+                    mom,
+                    rng,
+                    throughput: [1.0, 1.0, 1.0],
+                    radiance: [0.0, 0.0, 0.0],
+                    active: true,
+                });
+            }
+        }
+    }
+    Ok(rays)
+}
+
+fn step_kerr_ray(
+    ray: &mut KerrRayState,
+    medium: &KerrDiskCorona,
+    r_plus: f64,
+    r_cam: f64,
+    tracker: &mut DeltaTracker,
+    horizon_absorptions: &mut u64,
+) -> Result<(), McError> {
+    let a = medium.a();
+    let (r_ks, _, _, _, _) =
+        kerr_fields(ray.pos[0], ray.pos[1], ray.pos[2], medium.mass, a);
+    if r_ks <= r_plus * 1.02 {
+        ray.active = false;
+        *horizon_absorptions += 1;
+        return Ok(());
+    }
+    if r_ks >= medium.r_outer {
+        let (v, _) = kerr_derivs(ray.pos, ray.mom, medium.mass, a);
+        if let Ok(dir) = Direction::new(v[0], v[1], v[2]) {
+            let sky = background_sky_rgb(&dir);
+            ray.radiance[0] += ray.throughput[0] * sky[0];
+            ray.radiance[1] += ray.throughput[1] * sky[1];
+            ray.radiance[2] += ray.throughput[2] * sky[2];
+        }
+        ray.active = false;
+        return Ok(());
+    }
+
+    let ds = kerr_adaptive_substep(r_ks, r_plus, medium.mass);
+    let (next_pos, next_mom) = kerr_rk4_step(ray.pos, ray.mom, medium.mass, a, ds);
+    let cx = next_pos[0] - ray.pos[0];
+    let cy = next_pos[1] - ray.pos[1];
+    let cz = next_pos[2] - ray.pos[2];
+    let chord_len = (cx * cx + cy * cy + cz * cz).sqrt();
+    if chord_len <= 1.0e-12 {
+        ray.pos = next_pos;
+        ray.mom = next_mom;
+        tracker.record_boundary();
+        return Ok(());
+    }
+
+    let sigma_maj = medium.segment_majorant(ray.pos, chord_len);
+    let draw = ray.rng.next_f64()?;
+    let dist = -(1.0 - draw).ln() / sigma_maj;
+    if chord_len <= dist {
+        tracker.record_boundary();
+        ray.pos = next_pos;
+        ray.mom = next_mom;
+        return Ok(());
+    }
+
+    let frac = dist / chord_len;
+    let cand = [
+        ray.pos[0] + frac * cx,
+        ray.pos[1] + frac * cy,
+        ray.pos[2] + frac * cz,
+    ];
+    let (sd, sc) = medium.extinction_components(cand);
+    let sig_t = sd + sc;
+    if !sig_t.is_finite() || sig_t < 0.0 || sig_t > sigma_maj {
+        return Err(McError::Tracking(
+            "Kerr majorant violated: total xs exceeds majorant".into(),
+        ));
+    }
+    let u_acc = ray.rng.next_f64()?;
+    let (_, cand_mom) = kerr_rk4_step(ray.pos, ray.mom, medium.mass, a, ds * frac);
+    ray.pos = cand;
+    ray.mom = cand_mom;
+    if u_acc < sig_t / sigma_maj {
+        tracker.record_real();
+        let emit = medium.local_emission_rgb(ray.pos, ray.mom, r_cam);
+        let em_w = 1.0 - medium.albedo;
+        ray.radiance[0] += ray.throughput[0] * em_w * emit[0];
+        ray.radiance[1] += ray.throughput[1] * em_w * emit[1];
+        ray.radiance[2] += ray.throughput[2] * em_w * emit[2];
+        ray.throughput[0] *= medium.albedo;
+        ray.throughput[1] *= medium.albedo;
+        ray.throughput[2] *= medium.albedo;
+        let xi1 = ray.rng.next_f64()?;
+        let xi2 = ray.rng.next_f64()?;
+        let (v_tan, _) = kerr_derivs(ray.pos, ray.mom, medium.mass, a);
+        let cur_dir = Direction::new(v_tan[0], v_tan[1], v_tan[2])?;
+        let new_dir = sample_henyey_greenstein(&cur_dir, medium.hg_asymmetry, xi1, xi2)?;
+        ray.mom = kerr_init_null_momentum(
+            ray.pos,
+            [new_dir.u, new_dir.v, new_dir.w],
+            medium.mass,
+            a,
+        );
+        let max_th = ray.throughput[0]
+            .max(ray.throughput[1])
+            .max(ray.throughput[2]);
+        if max_th < 1.0e-3 {
+            ray.active = false;
+        }
+    } else {
+        tracker.record_virtual();
+    }
+    let _ = DeltaStep::Boundary {
+        distance: chord_len,
+    };
+    Ok(())
+}
+
+fn finalize_kerr_frame(
+    width: usize,
+    height: usize,
+    spp: u32,
+    rays: &[KerrRayState],
+    tracker: &DeltaTracker,
+    horizon_absorptions: u64,
+    reverse_cta_schedule: bool,
+) -> Result<FrameBuffer, McError> {
+    let n_pixels = width * height;
+    let spp_usize = usize::try_from(spp).unwrap_or(1);
+    let inv_spp = 1.0 / f64::from(spp);
+    let mut rgb = Vec::with_capacity(n_pixels);
+    let mut red_channel = Vec::with_capacity(n_pixels);
+    let mut store = TallyStore::with_capacity(3);
+    let red_id = TallyId {
+        cell: 0,
+        reaction: 0,
+        energy_bin: 0,
+    };
+    let mut ch_r = Vec::with_capacity(spp_usize);
+    let mut ch_g = Vec::with_capacity(spp_usize);
+    let mut ch_b = Vec::with_capacity(spp_usize);
+
+    for p in 0..n_pixels {
+        ch_r.clear();
+        ch_g.clear();
+        ch_b.clear();
+        let base = p * spp_usize;
+        for s in 0..spp_usize {
+            let rad = rays.get(base + s).map_or([0.0; 3], |ray| ray.radiance);
+            ch_r.push(rad[0]);
+            ch_g.push(rad[1]);
+            ch_b.push(rad[2]);
+        }
+        let r = canonical_reduce_f64(&ch_r)? * inv_spp;
+        let g = canonical_reduce_f64(&ch_g)? * inv_spp;
+        let b = canonical_reduce_f64(&ch_b)? * inv_spp;
+        rgb.push([r, g, b]);
+        red_channel.push(r);
+        store.track_length(&red_id, r, 1.0, 1.0);
+    }
+
+    let red_channel_sum = if reverse_cta_schedule {
+        let n_blocks = red_channel.len().div_ceil(REDUCTION_BLOCK_SIZE);
+        let sched: Vec<usize> = (0..n_blocks).rev().collect();
+        scheduled_reduce_f64(&red_channel, &sched)?
+    } else {
+        canonical_reduce_f64(&red_channel)?
+    };
+    let global_red_tally = store
+        .score(&TallyKey::new(red_id, EstimatorKind::TrackLength))
+        .map_or(0.0, |s| s.value);
+
+    Ok(FrameBuffer {
+        width,
+        height,
+        rgb,
+        real_collisions: u64::from(tracker.real_collisions()),
+        virtual_collisions: u64::from(tracker.virtual_collisions()),
+        boundary_events: u64::from(tracker.boundary_events()),
+        horizon_absorptions,
+        red_channel_sum,
+        global_red_tally,
+    })
+}
+
+fn render_kerr_wavefront_tile(
+    cfg: &KerrRenderConfig,
+    medium: &KerrDiskCorona,
+    row_start: usize,
+    tile_height: usize,
+    reverse_cta_schedule: bool,
+) -> Result<FrameBuffer, McError> {
+    let cam = build_kerr_camera(cfg)?;
+    let mut rays = init_kerr_wavefront_tile(cfg, medium, &cam, row_start, tile_height)?;
+    let mut active_indices: Vec<usize> = (0..rays.len()).collect();
+    let mut keep_flags = Vec::with_capacity(rays.len());
+    let compactor = Compactor;
+    let mut tracker = DeltaTracker::new();
+    let mut horizon_absorptions = 0_u64;
+    let r_plus = medium.horizon_radius();
+    let r_cam = cfg.camera_radius;
+
+    for _step in 0..cfg.max_steps {
+        if active_indices.is_empty() {
+            break;
+        }
+        keep_flags.clear();
+        for &idx in &active_indices {
+            if let Some(ray) = rays.get_mut(idx) {
+                step_kerr_ray(
+                    ray,
+                    medium,
+                    r_plus,
+                    r_cam,
+                    &mut tracker,
+                    &mut horizon_absorptions,
+                )?;
+                keep_flags.push(ray.active);
+            }
+        }
+        let plan = compactor.plan(&keep_flags)?;
+        active_indices = compactor.apply(&plan, &active_indices)?;
+    }
+
+    finalize_kerr_frame(
+        cfg.width,
+        tile_height,
+        cfg.spp,
+        &rays,
+        &tracker,
+        horizon_absorptions,
+        reverse_cta_schedule,
+    )
+}
+
+/// Renders one rotating Kerr frame on CPU using wave-front compaction and
+/// canonical two-pass tally reduction.
+///
+/// # Errors
+///
+/// Returns [`McError`] on invalid configuration or transport failure.
+pub fn render_kerr_frame_cpu(
+    cfg: &KerrRenderConfig,
+    medium: &KerrDiskCorona,
+) -> Result<FrameBuffer, McError> {
+    render_kerr_wavefront_tile(cfg, medium, 0, cfg.height, false)
+}
+
+/// Renders horizontal strip `[row_start, row_start + tile_height)` on CPU
+/// with exact global RNG indexing (`0`-ULP identical to [`render_kerr_frame_cpu`]).
+///
+/// # Errors
+///
+/// Returns [`McError`] on invalid strip bounds or transport failure.
+pub fn render_kerr_tile_cpu(
+    cfg: &KerrRenderConfig,
+    medium: &KerrDiskCorona,
+    row_start: usize,
+    tile_height: usize,
+) -> Result<FrameBuffer, McError> {
+    render_kerr_wavefront_tile(cfg, medium, row_start, tile_height, false)
+}
+
+/// Renders one rotating Kerr frame through the GPU wave-front emulation path
+/// (reversed CTA reduction schedule), mirroring `kernels/grrt_kerr.cu`.
+///
+/// # Errors
+///
+/// Returns [`McError`] on invalid configuration or transport failure.
+pub fn render_kerr_frame_cuda_emulated(
+    cfg: &KerrRenderConfig,
+    medium: &KerrDiskCorona,
+) -> Result<FrameBuffer, McError> {
+    render_kerr_wavefront_tile(cfg, medium, 0, cfg.height, true)
+}
+
+/// Traces one equatorial impact parameter `(alpha, beta)` in outgoing
+/// Kerr-Schild coordinates and returns `(captured, max_abs_H, max_abs_dLy)`.
+#[must_use]
+pub fn trace_kerr_shadow_ray(
+    metric: &KerrMetric,
+    alpha: f64,
+    beta: f64,
+) -> (bool, f64, f64) {
+    let m = metric.mass;
+    let a = metric.a();
+    let r_plus = metric.horizon_radius();
+    let cam_z = 50.0 * m;
+    let dn = (alpha * alpha + beta * beta + cam_z * cam_z).sqrt();
+    let dir = [alpha / dn, beta / dn, -cam_z / dn];
+    let mut pos = [0.0, 0.0, cam_z];
+    let mut mom = kerr_init_null_momentum(pos, dir, m, a);
+    let l0 = pos[2] * mom[0] - pos[0] * mom[2];
+    let mut max_h = kerr_hamiltonian(pos, mom, m, a).abs();
+    let mut max_dl = 0.0_f64;
+
+    for _ in 0..2500 {
+        let (r, _, _, _, _) = kerr_fields(pos[0], pos[1], pos[2], m, a);
+        if r <= r_plus * 1.02 {
+            return (true, max_h, max_dl);
+        }
+        if r >= 65.0 * m {
+            return (false, max_h, max_dl);
+        }
+        let ds = kerr_adaptive_substep(r, r_plus, m);
+        let (np, nm) = kerr_rk4_step(pos, mom, m, a, ds);
+        pos = np;
+        mom = nm;
+        max_h = max_h.max(kerr_hamiltonian(pos, mom, m, a).abs());
+        max_dl = max_dl.max((pos[2] * mom[0] - pos[0] * mom[2] - l0).abs());
+    }
+    (false, max_h, max_dl)
+}
+
+/// Binary-searches the equatorial Kerr shadow boundary on side `sign_a` (`-1` or `+1`).
+#[must_use]
+pub fn find_kerr_shadow_edge(metric: &KerrMetric, sign_a: f64, beta: f64) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = 9.0 * metric.mass;
+    for _ in 0..20 {
+        let mid = f64::midpoint(lo, hi);
+        if trace_kerr_shadow_ray(metric, sign_a * mid, beta).0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sign_a * f64::midpoint(lo, hi)
+}
+
+// - tests section                                                                    - //
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ppm::{encode_ppm_p6, sha256_hex};
+    use crate::render::compare_frames_ulp;
+
+    #[test]
+    fn kerr_metric_matches_bardeen_d_shadow_and_schwarzschild_limit() {
+        let kerr = KerrMetric::extremal();
+        assert!((kerr.isco_prograde() - 1.236_97).abs() < 0.01);
+        let left = find_kerr_shadow_edge(&kerr, -1.0, 0.0);
+        let right = find_kerr_shadow_edge(&kerr, 1.0, 0.0);
+        assert!(
+            (-2.20..=-2.00).contains(&left),
+            "unexpected Kerr left shadow edge: {left}"
+        );
+        assert!(
+            (6.90..=7.25).contains(&right),
+            "unexpected Kerr right shadow edge: {right}"
+        );
+        let (_, max_h, max_dl) = trace_kerr_shadow_ray(&kerr, 7.5, 0.0);
+        assert!(max_h < 1.0e-3, "Hamiltonian drift too large: {max_h}");
+        assert!(max_dl < 1.0e-3, "L_y drift too large: {max_dl}");
+
+        let schw = KerrMetric::new(1.0, 0.0).unwrap_or_else(|_| KerrMetric::extremal());
+        assert!((schw.isco_prograde() - 6.0).abs() < 1.0e-9);
+        let sl = find_kerr_shadow_edge(&schw, -1.0, 0.0);
+        let sr = find_kerr_shadow_edge(&schw, 1.0, 0.0);
+        assert!((sl + sr).abs() < 0.05);
+        assert!((sr - 5.20).abs() < 0.08);
+    }
+
+    #[test]
+    fn kerr_segment_majorant_dominates_random_chords() -> Result<(), McError> {
+        let medium = KerrDiskCorona::default();
+        let mut rng = SplitMix64::from_state(0x4E45_2026);
+        for _ in 0..10_000_u32 {
+            let rad =
+                medium.rho_in + (medium.rho_out - medium.rho_in) * rng.next_f64()?;
+            let theta = std::f64::consts::TAU * rng.next_f64()?;
+            let y = (rng.next_f64()? - 0.5) * 2.0;
+            let p = [rad * theta.cos(), y, rad * theta.sin()];
+            let dir = Direction::new(
+                rng.next_f64()? - 0.5,
+                rng.next_f64()? - 0.5,
+                rng.next_f64()? - 0.5,
+            )?;
+            let seg = 0.02 + 2.0 * rng.next_f64()?;
+            let maj = medium.segment_majorant(p, seg);
+            for k in 0..=8_u32 {
+                let f = f64::from(k) / 8.0;
+                let q = Point::new(
+                    p[0] + dir.u * seg * f,
+                    p[1] + dir.v * seg * f,
+                    p[2] + dir.w * seg * f,
+                );
+                let sig = medium.total(&q, 1.0)?;
+                assert!(sig <= maj, "Kerr majorant violated: {sig} > {maj}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kerr_cpu_cuda_emulated_and_tiled_achieve_zero_ulp_parity() -> Result<(), McError> {
+        let medium = KerrDiskCorona::default();
+        let cfg = KerrRenderConfig {
+            width: 16,
+            height: 12,
+            spp: 2,
+            max_steps: 512,
+            ..KerrRenderConfig::default()
+        };
+        let cpu = render_kerr_frame_cpu(&cfg, &medium)?;
+        let gpu = render_kerr_frame_cuda_emulated(&cfg, &medium)?;
+        let cmp = compare_frames_ulp(&cpu, &gpu)?;
+        assert_eq!(cmp.max_ulp_diff, 0);
+        assert_eq!(cmp.mismatched_channels, 0);
+        assert_eq!(
+            sha256_hex(&encode_ppm_p6(&cpu)),
+            sha256_hex(&encode_ppm_p6(&gpu))
+        );
+        assert!(cpu.horizon_absorptions > 0);
+        assert!(cpu.real_collisions > 0);
+
+        let mut stitched_rgb = Vec::with_capacity(cfg.width * cfg.height);
+        let mut row = 0_usize;
+        while row < cfg.height {
+            let th = 5_usize.min(cfg.height - row);
+            let tile = render_kerr_tile_cpu(&cfg, &medium, row, th)?;
+            stitched_rgb.extend_from_slice(&tile.rgb);
+            row += th;
+        }
+        let stitched = FrameBuffer {
+            rgb: stitched_rgb,
+            ..cpu.clone()
+        };
+        let tcmp = compare_frames_ulp(&cpu, &stitched)?;
+        assert_eq!(tcmp.max_ulp_diff, 0);
+        Ok(())
+    }
+}

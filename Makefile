@@ -116,6 +116,29 @@ opgraph:
 			exit 1; \
 		fi; \
 		echo "PASS: 0-ULP bit-for-bit galaxy parity (energy_bits=$$rs_e, pos_bits=$$rs_p)"
+	@echo "==> Compiling C++20 Kerr-Schild RK4 host-emulation parity binary"
+	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-rt/kernels \
+		-I../atome-mc/crates/atome-mc-cuda/kernels \
+		opgraph/cpp/kerr_emulation_test.cpp -o opgraph/build/kerr_emulation_test
+	@echo "==> Running C++20 live Kerr .cu emulation vs Rust CPU"
+	@set -euo pipefail; \
+		cu_out="$$(opgraph/build/kerr_emulation_test)"; \
+		echo "$$cu_out"; \
+		cu_sha="$$(printf '%s\n' "$$cu_out" | awk -F= '/^KERR_CUDA_PPM_SHA256=/{print $$2}')"; \
+		cu_red="$$(printf '%s\n' "$$cu_out" | awk -F= '/^KERR_CUDA_RED_BITS=/{print $$2}')"; \
+		rs_out="$$(cargo run -q -p atome-astro-rt -- --mode kerr-parity --width 16 --height 12 --spp 2 --max-steps 512 --seed 0x4E455252)"; \
+		echo "$$rs_out"; \
+		rs_sha="$$(printf '%s\n' "$$rs_out" | awk -F= '/^KERR_CPU_PPM_SHA256=/{print $$2}')"; \
+		rs_red="$$(printf '%s\n' "$$rs_out" | awk -F= '/^KERR_CPU_RED_BITS=/{print $$2}')"; \
+		if [ -z "$$cu_sha" ] || [ "$$cu_sha" != "$$rs_sha" ]; then \
+			echo "FAIL: Kerr PPM SHA-256 mismatch: CUDA=$$cu_sha vs CPU=$$rs_sha" >&2; \
+			exit 1; \
+		fi; \
+		if [ -z "$$cu_red" ] || [ "$$cu_red" != "$$rs_red" ]; then \
+			echo "FAIL: Kerr red_bits mismatch: CUDA=$$cu_red vs CPU=$$rs_red" >&2; \
+			exit 1; \
+		fi; \
+		echo "PASS: 0-ULP pixel-for-pixel Kerr parity (SHA-256=$$rs_sha, red_bits=$$rs_red)"
 
 check-all: fmt-check rust-style cuda-style clippy doc-check cuda-check test faial-drf opgraph
 

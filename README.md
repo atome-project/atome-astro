@@ -29,8 +29,10 @@ canonical reduction, and core CUDA kernels (`compact_queue.cu`, `reduce_tallies.
 - **`metric`**:
   - `SchwarzschildMetric`: adaptive null-geodesic sub-stepping near the photon sphere ($r_{\mathrm{ph}} = 1.5\,r_s$) and horizon ($r_s = 2M$), exact rational/square-root deflection kick, pole-safe Henyey-Greenstein anisotropic scattering, and deterministic starfield sky.
   - Cosmological thin-lens gravitational lensing: `PointMassLens` (Einstein radius $\theta_E$, deflection, two-image positions and magnifications) and `SisHaloLens` (Singular Isothermal Sphere dark-matter halo deflection, convergence $\kappa$, and shear $\gamma$).
+- **`kerr`** & **`kernels/grrt_kerr.cu`**:
+  - Rotating Kerr black hole engine in horizon-penetrating outgoing Kerr-Schild coordinates (`spin` $a_* \in [0, 1)$, Bardeen D-shaped shadow, exact 6D Hamiltonian RK4 null geodesics, covariant Doppler/redshift factor, unclamped Planck spectral radiance), verified at **0-ULP pixel-for-pixel SHA-256 identity** against Rust CPU in `make opgraph`.
 - **`medium`**:
-  - `SchwarzschildDiskCorona`: 3D heterogeneous Novikov-Thorne accretion disk with spiral density waves and spherical hot corona, gravitational redshift + Keplerian Doppler beaming, checked analytic radial majorant $\Sigma_{\mathrm{maj}}(r, \Delta s) \ge \Sigma_t(\mathbf{x})$, and real `atome_mc_kernel::geometry::Sphere` horizon/escape shell.
+  - `SchwarzschildDiskCorona`: 3D heterogeneous Novikov-Thorne accretion disk with Keplerian-sheared turbulent filaments and spherical hot corona, exact unclamped Liouville-invariant Planck blackbody radiance (`planck_blackbody_rgb`), checked analytic radial majorant $\Sigma_{\mathrm{maj}}(r, \Delta s) \ge \Sigma_t(\mathbf{x})$, and real `atome_mc_kernel::geometry::Sphere` horizon/escape shell.
   - `CosmicFilamentMedium`: 3D heterogeneous isothermal filament + beta-model halo gas density field implementing `atome_mc_kernel::woodcock::TotalXs` with a checked analytic majorant for cosmological radiative transfer.
 - **`reduce`**:
   - Re-exported directly from `atome_mc_cuda::reduce` (canonical two-pass

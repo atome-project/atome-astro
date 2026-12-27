@@ -16,6 +16,17 @@ use std::path::Path;
 
 // - tone mapping section                                                             - //
 
+/// Display tone-mapping operator applied when encoding linear HDR radiance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToneMapMode {
+    /// Narkowicz ACES filmic tone-mapping curve (default for backward compat).
+    #[default]
+    AcesFilmic,
+    /// Lupton et al. (2004) astronomical `asinh` stretch preserving Planckian
+    /// blue and crimson chromaticity across `> 12` stops of dynamic range.
+    LuptonAsinh,
+}
+
 /// Narrow isolated `f64 -> f32` cast for compact linear HDR storage.
 #[inline]
 #[must_use]
@@ -386,36 +397,92 @@ pub fn tonemap_rgb_u8(rgb: [f64; 3]) -> [u8; 3] {
 
 // - ppm and manifest section                                                         - //
 
+/// Tone-maps one linear RGB pixel to display-encoded 8-bit RGB using the
+/// requested [`ToneMapMode`] and IEEE-754 exact `sqrt` display gamma.
+#[inline]
+#[must_use]
+pub fn tonemap_rgb_u8_mode(rgb: [f64; 3], mode: ToneMapMode) -> [u8; 3] {
+    match mode {
+        ToneMapMode::AcesFilmic => tonemap_rgb_u8(rgb),
+        ToneMapMode::LuptonAsinh => tonemap_lupton_asinh_u8(rgb),
+    }
+}
+
+/// Lupton et al. (2004) astronomical HDR `asinh` stretch preserving true
+/// Planckian chromaticity from deep ember-red through electric blue-white.
+///
+/// Uses only `ln`, `sqrt`, and basic arithmetic (zero `powf`) for exact
+/// `0`-ULP CPU <-> CUDA/C++ reproducibility.
+#[inline]
+#[must_use]
+pub fn tonemap_lupton_asinh_u8(rgb: [f64; 3]) -> [u8; 3] {
+    let r = if rgb[0] > 0.0 && rgb[0].is_finite() {
+        rgb[0]
+    } else {
+        0.0
+    };
+    let g = if rgb[1] > 0.0 && rgb[1].is_finite() {
+        rgb[1]
+    } else {
+        0.0
+    };
+    let b = if rgb[2] > 0.0 && rgb[2].is_finite() {
+        rgb[2]
+    } else {
+        0.0
+    };
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum <= 1.0e-12 {
+        return [0, 0, 0];
+    }
+    let y = 4.0 * lum;
+    let mapped = 0.17 * (y + (y * y + 1.0).sqrt()).ln();
+    let s = mapped / lum;
+    let mut cr = r * s;
+    let mut cg = g * s;
+    let mut cb = b * s;
+    let m = cr.max(cg).max(cb);
+    if m > 1.0 {
+        cr /= m;
+        cg /= m;
+        cb /= m;
+        let w = (m - 1.0) / (m + 3.0);
+        cr += w * (1.0 - cr);
+        cg += w * (1.0 - cg);
+        cb += w * (1.0 - cb);
+    }
+    [
+        unit_f64_to_u8(cr.clamp(0.0, 1.0).sqrt()),
+        unit_f64_to_u8(cg.clamp(0.0, 1.0).sqrt()),
+        unit_f64_to_u8(cb.clamp(0.0, 1.0).sqrt()),
+    ]
+}
+
 /// Encodes a [`FrameBuffer`] as a binary PPM P6 byte buffer.
 #[must_use]
 pub fn encode_ppm_p6(frame: &FrameBuffer) -> Vec<u8> {
-    let header = format!("P6\n{} {}\n255\n", frame.width, frame.height);
-    let mut out = Vec::with_capacity(header.len() + frame.rgb.len() * 3);
-    out.extend_from_slice(header.as_bytes());
-    for &rgb in &frame.rgb {
-        let px = tonemap_rgb_u8(rgb);
-        out.extend_from_slice(&px);
-    }
-    out
+    encode_ppm_p6_with_mode(frame, 0.0, ToneMapMode::AcesFilmic)
 }
 
-/// Encodes a [`FrameBuffer`] with a deterministic 5-octave pyramid HDR
-/// optical bloom before ACES filmic tone mapping (zero `unsafe`).
-///
-/// When `bloom_strength <= 0.0` or non-finite, falls back identically to
-/// [`encode_ppm_p6`].
+/// Encodes a [`FrameBuffer`] with optional 5-octave pyramid bloom and an
+/// explicit [`ToneMapMode`].
 #[must_use]
-pub fn encode_ppm_p6_with_bloom(frame: &FrameBuffer, bloom_strength: f64) -> Vec<u8> {
-    if !bloom_strength.is_finite()
-        || bloom_strength <= 0.0
-        || frame.width == 0
-        || frame.height == 0
-        || frame.rgb.len() != frame.width.saturating_mul(frame.height)
-    {
-        return encode_ppm_p6(frame);
-    }
-    let img = HdrImage::from_frame_buffer(frame);
-    let bloom = compute_pyramid_bloom(&img, bloom_strength);
+pub fn encode_ppm_p6_with_mode(
+    frame: &FrameBuffer,
+    bloom_strength: f64,
+    mode: ToneMapMode,
+) -> Vec<u8> {
+    let use_bloom = bloom_strength.is_finite()
+        && bloom_strength > 0.0
+        && frame.width > 0
+        && frame.height > 0
+        && frame.rgb.len() == frame.width.saturating_mul(frame.height);
+    let bloom = if use_bloom {
+        let img = HdrImage::from_frame_buffer(frame);
+        compute_pyramid_bloom(&img, bloom_strength)
+    } else {
+        None
+    };
     let w = frame.width;
     let h = frame.height;
     let header = format!("P6\n{w} {h}\n255\n");
@@ -438,10 +505,20 @@ pub fn encode_ppm_p6_with_bloom(frame: &FrameBuffer, bloom_strength: f64) -> Vec
             } else {
                 base
             };
-            out.extend_from_slice(&tonemap_rgb_u8(combined));
+            out.extend_from_slice(&tonemap_rgb_u8_mode(combined, mode));
         }
     }
     out
+}
+
+/// Encodes a [`FrameBuffer`] with a deterministic 5-octave pyramid HDR
+/// optical bloom before ACES filmic tone mapping (zero `unsafe`).
+///
+/// When `bloom_strength <= 0.0` or non-finite, falls back identically to
+/// [`encode_ppm_p6`].
+#[must_use]
+pub fn encode_ppm_p6_with_bloom(frame: &FrameBuffer, bloom_strength: f64) -> Vec<u8> {
+    encode_ppm_p6_with_mode(frame, bloom_strength, ToneMapMode::AcesFilmic)
 }
 
 /// Streams a tone-mapped (and optionally pyramid-bloomed) [`HdrImage`] to a
@@ -454,6 +531,21 @@ pub fn write_hdr_ppm_p6_streaming(
     path: &Path,
     img: &HdrImage,
     bloom_strength: f64,
+) -> io::Result<String> {
+    write_hdr_ppm_p6_streaming_mode(path, img, bloom_strength, ToneMapMode::AcesFilmic)
+}
+
+/// Streams a tone-mapped [`HdrImage`] using an explicit [`ToneMapMode`] and
+/// optional 5-octave pyramid bloom while incrementally computing SHA-256.
+///
+/// # Errors
+///
+/// Returns any filesystem I/O error.
+pub fn write_hdr_ppm_p6_streaming_mode(
+    path: &Path,
+    img: &HdrImage,
+    bloom_strength: f64,
+    mode: ToneMapMode,
 ) -> io::Result<String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -490,7 +582,7 @@ pub fn write_hdr_ppm_p6_streaming(
             } else {
                 [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
             };
-            let rgb = tonemap_rgb_u8(combined);
+            let rgb = tonemap_rgb_u8_mode(combined, mode);
             let o = x * 3;
             if let Some(dst) = row_buf.get_mut(o..o + 3) {
                 dst.copy_from_slice(&rgb);
@@ -520,10 +612,32 @@ pub fn write_hdr_downsampled_preview_ppm(
     bloom_strength: f64,
     max_width: usize,
 ) -> io::Result<(usize, usize, String)> {
+    write_hdr_downsampled_preview_ppm_mode(
+        path,
+        img,
+        bloom_strength,
+        max_width,
+        ToneMapMode::AcesFilmic,
+    )
+}
+
+/// Writes an integer-box-downsampled bloomed preview PPM using an explicit
+/// [`ToneMapMode`] and returns `(preview_w, preview_h, sha256_hex)`.
+///
+/// # Errors
+///
+/// Returns any filesystem I/O error.
+pub fn write_hdr_downsampled_preview_ppm_mode(
+    path: &Path,
+    img: &HdrImage,
+    bloom_strength: f64,
+    max_width: usize,
+    mode: ToneMapMode,
+) -> io::Result<(usize, usize, String)> {
     let target = max_width.max(1);
     let factor = img.width.div_ceil(target).max(1);
     if factor <= 1 {
-        let sha = write_hdr_ppm_p6_streaming(path, img, bloom_strength)?;
+        let sha = write_hdr_ppm_p6_streaming_mode(path, img, bloom_strength, mode)?;
         return Ok((img.width, img.height, sha));
     }
     let pw = img.width.div_ceil(factor);
@@ -557,7 +671,7 @@ pub fn write_hdr_downsampled_preview_ppm(
             }
         }
     }
-    let sha = write_hdr_ppm_p6_streaming(path, &small, bloom_strength)?;
+    let sha = write_hdr_ppm_p6_streaming_mode(path, &small, bloom_strength, mode)?;
     Ok((pw, ph, sha))
 }
 
@@ -782,5 +896,26 @@ mod tests {
             let resid_end = resid_start + 6;
             assert_eq!(pixels.get(resid_start..resid_end), Some(&[0_u8; 6][..]));
         }
+    }
+
+    #[test]
+    fn lupton_asinh_preserves_planck_chromaticity_and_dark_sky() {
+        let hot = crate::medium::planck_blackbody_rgb(18_000.0);
+        let hot_u8 = tonemap_lupton_asinh_u8(hot);
+        assert!(
+            hot_u8[2] > hot_u8[1] && hot_u8[1] > hot_u8[0],
+            "expected blue-dominant 18000K, got {hot_u8:?}"
+        );
+        let cool = crate::medium::planck_blackbody_rgb(2_500.0);
+        let cool_u8 = tonemap_lupton_asinh_u8(cool);
+        assert!(
+            cool_u8[0] > cool_u8[1] && cool_u8[1] > cool_u8[2] && cool_u8[0] > 0,
+            "expected ember-red 2500K, got {cool_u8:?}"
+        );
+        let sky_u8 = tonemap_lupton_asinh_u8([0.00018, 0.00024, 0.00055]);
+        assert!(
+            sky_u8[0] < 8 && sky_u8[1] < 8 && sky_u8[2] < 8,
+            "expected dark deep sky, got {sky_u8:?}"
+        );
     }
 }

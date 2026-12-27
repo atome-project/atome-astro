@@ -19,6 +19,9 @@ use ParamKind::{
 /// Embedded header-free CUDA C++20 source for all three `grrt_*` kernels.
 pub const GRRT_WOODCOCK_SRC: &str = include_str!("../kernels/grrt_woodcock.cu");
 
+/// Embedded header-free CUDA C++20 source for all three `grrt_kerr_*` kernels.
+pub const GRRT_KERR_SRC: &str = include_str!("../kernels/grrt_kerr.cu");
+
 /// Static [`KernelDescriptor`] matching `grrt_init_rays` (40 parameters).
 #[rustfmt::skip]
 pub const GRRT_INIT_RAYS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
@@ -84,6 +87,74 @@ pub const GRRT_DESCRIPTORS: [KernelDescriptor; 3] = [
     GRRT_INIT_RAYS_DESCRIPTOR,
     GRRT_WOODCOCK_DESCRIPTOR,
     GRRT_ACCUMULATE_CHUNK_DESCRIPTOR,
+];
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_init_rays` (42 parameters).
+#[rustfmt::skip]
+pub const GRRT_KERR_INIT_RAYS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr",
+    name: "grrt_kerr_init_rays",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        U32, U32, U32, U32, U32, U32, U32,
+        U64, U64, U64,
+        F64, F64,
+        F64, F64, F64,
+        F64, F64, F64,
+        F64, F64, F64,
+        F64, F64, F64,
+        F64, F64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutU64, MutU64, MutU32, MutU32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_step` (31 parameters).
+#[rustfmt::skip]
+pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr",
+    name: "grrt_kerr_step",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstU32,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        ConstU64, MutU64, U64,
+        MutU8, MutU32,
+        F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64,
+        U32, U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_accumulate_chunk` (8 params).
+#[rustfmt::skip]
+pub const GRRT_KERR_ACCUMULATE_CHUNK_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr",
+    name: "grrt_kerr_accumulate_chunk",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstF64, ConstF64, ConstF64,
+        MutF64, MutF64, MutF64,
+        U32, U32,
+    ],
+};
+
+/// All descriptors in `kernels/grrt_kerr.cu` in declaration order.
+pub const KERR_DESCRIPTORS: [KernelDescriptor; 3] = [
+    GRRT_KERR_INIT_RAYS_DESCRIPTOR,
+    GRRT_KERR_STEP_DESCRIPTOR,
+    GRRT_KERR_ACCUMULATE_CHUNK_DESCRIPTOR,
 ];
 
 /// Default inner-loop geodesic/Woodcock sub-steps per GPU compaction launch.
@@ -798,6 +869,33 @@ mod tests {
         let parsed = parse_cu_entry_points(GRRT_WOODCOCK_SRC)?;
         assert_eq!(parsed.len(), GRRT_DESCRIPTORS.len());
         for ((name, params), desc) in parsed.iter().zip(&GRRT_DESCRIPTORS) {
+            assert_eq!(name, desc.name);
+            assert_eq!(params.as_slice(), desc.params);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grrt_kerr_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+        assert!(
+            !GRRT_KERR_SRC
+                .lines()
+                .any(|l| l.trim_start().starts_with("#include")),
+            "grrt_kerr.cu must be header-free"
+        );
+        let stripped = strip_cu_comments(GRRT_KERR_SRC);
+        assert!(
+            !stripped.contains("atomicAdd"),
+            "grrt_kerr.cu must not use atomicAdd"
+        );
+        let faial_open = GRRT_KERR_SRC.matches("/*@").count();
+        let faial_close = GRRT_KERR_SRC.matches("@*/").count();
+        assert_eq!(faial_open, faial_close);
+        assert!(faial_open >= 3);
+
+        let parsed = parse_cu_entry_points(GRRT_KERR_SRC)?;
+        assert_eq!(parsed.len(), KERR_DESCRIPTORS.len());
+        for ((name, params), desc) in parsed.iter().zip(&KERR_DESCRIPTORS) {
             assert_eq!(name, desc.name);
             assert_eq!(params.as_slice(), desc.params);
         }

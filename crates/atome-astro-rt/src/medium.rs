@@ -33,6 +33,18 @@ const MAJORANT_SAFETY: f64 = 1.000_001;
 /// Strict positive floor on every local majorant so Woodcock steps stay finite.
 const MAJORANT_FLOOR: f64 = 1.0e-4;
 
+/// Planck spectral exponent constants `hc / (k_B * lambda)` in Kelvin for sRGB
+/// effective wavelengths `(650, 540, 450) nm`.
+const PLANCK_C_R: f64 = 22_135.028_876_923_076;
+const PLANCK_C_G: f64 = 26_644.016_240_740_74;
+const PLANCK_C_B: f64 = 31_972.819_488_888_887;
+
+/// Reference denominators `exp(hc / (k_B * lambda * 6000 K)) - 1` so a
+/// `6000 K` blackbody emits neutral `[1.0, 1.0, 1.0]`.
+const PLANCK_REF_R: f64 = 39.011_682_720_672;
+const PLANCK_REF_G: f64 = 83.831_706_765_989;
+const PLANCK_REF_B: f64 = 205.191_066_901_27;
+
 // - accretion disk medium section                                                    - //
 
 /// 3D heterogeneous relativistic accretion disk and spherical hot corona
@@ -258,19 +270,17 @@ impl SchwarzschildDiskCorona {
             let gamma = 1.0 / (1.0 - beta * beta).sqrt();
             let g_doppler = 1.0 / (gamma * (1.0 - v_dot_k));
             let g = g_grav * g_doppler;
-            let g3 = g * g * g;
-            let g3_eff = g3 / (1.0 + 0.14 * g3);
 
             let (_, emit_tex, fbm) = disk_texture(p.x, p.z, rho, self.r_s);
-            let t_base = (0.18 + 0.82 * t_norm) * (0.76 + 0.34 * fbm);
-            let t_eff = (t_base * g).clamp(0.0, 2.0);
-            let bb = blackbody_ramp(t_eff);
+            let t_emit = 6_500.0 * (0.18 + 0.82 * t_norm) * (0.76 + 0.34 * fbm);
+            let t_obs = t_emit * g;
+            let bb = planck_blackbody_rgb(t_obs);
             let t_in = ((rho - self.r_in) / (1.15 * self.r_s)).clamp(0.0, 1.0);
             let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
             let t_out = ((self.r_out - rho) / (2.0 * self.r_s)).clamp(0.0, 1.0);
             let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
-            let lum = 2.65 * t_base * g3_eff * emit_tex * (s_in * s_out);
-            [lum * bb[0], lum * bb[1], lum * bb[2]]
+            let scale = 0.85 * emit_tex * (s_in * s_out);
+            [scale * bb[0], scale * bb[1], scale * bb[2]]
         } else {
             [0.0, 0.0, 0.0]
         };
@@ -303,7 +313,7 @@ impl TotalXs for SchwarzschildDiskCorona {
 /// `[0.65, 1.00]` (zero `atan2`, zero `powf`, zero azimuthal seam).
 #[inline]
 #[must_use]
-fn disk_texture(px: f64, pz: f64, rho: f64, r_s: f64) -> (f64, f64, f64) {
+pub(crate) fn disk_texture(px: f64, pz: f64, rho: f64, r_s: f64) -> (f64, f64, f64) {
     let r_rs = rho / r_s;
     let twist = 13.5 / r_rs.sqrt();
     let ct = twist.cos();
@@ -327,29 +337,42 @@ fn disk_texture(px: f64, pz: f64, rho: f64, r_s: f64) -> (f64, f64, f64) {
     (density_tex, emit_tex, fbm)
 }
 
-/// Piecewise Planckian blackbody RGB ramp for shifted temperature
-/// `t in [0, 2.0]`: deep ember crimson -> molten orange -> Gargantua gold ->
-/// incandescent ivory-white -> pale hot Doppler blue-white.
+/// Evaluates one normalized Planck channel `ref_k / (exp(c_k / T) - 1)` with
+/// the exact Rayleigh-Jeans asymptote for `x < 1e-4` (zero upper clamp).
 #[inline]
 #[must_use]
-fn blackbody_ramp(t: f64) -> [f64; 3] {
-    let x = t.clamp(0.0, 2.0);
-    if x < 0.15 {
-        let u = x / 0.15;
-        [0.65 * u, 0.08 * u, 0.01 * u]
-    } else if x < 0.55 {
-        let u = (x - 0.15) / 0.40;
-        [0.65 + 0.35 * u, 0.08 + 0.26 * u, 0.01 + 0.03 * u]
-    } else if x < 0.95 {
-        let u = (x - 0.55) / 0.40;
-        [1.00, 0.34 + 0.38 * u, 0.04 + 0.26 * u]
-    } else if x < 1.35 {
-        let u = (x - 0.95) / 0.40;
-        [1.00, 0.72 + 0.22 * u, 0.30 + 0.52 * u]
-    } else {
-        let u = ((x - 1.35) / 0.50).clamp(0.0, 1.0);
-        [1.00 - 0.12 * u, 0.94, 0.82 + 0.18 * u]
+#[allow(
+    clippy::imprecise_flops,
+    reason = "matches CUDA exp(x) - 1.0 bit-for-bit for 0-ULP parity"
+)]
+fn planck_channel(c_k: f64, ref_k: f64, temp_k: f64) -> f64 {
+    if !temp_k.is_finite() || temp_k <= 50.0 {
+        return 0.0;
     }
+    let x = c_k / temp_k;
+    if x > 500.0 {
+        return 0.0;
+    }
+    if x < 1.0e-4 {
+        ref_k / (x * (1.0 + 0.5 * x))
+    } else {
+        ref_k / (x.exp() - 1.0)
+    }
+}
+
+/// Exact Liouville-invariant Planck spectral radiance `B_lambda(lambda, T_obs)`
+/// at visible sRGB effective wavelengths `(650, 540, 450) nm`, normalized so
+/// `6000 K` emits `[1.0, 1.0, 1.0]` with zero upper temperature clamp.
+///
+/// Matches `kernels/grrt_woodcock.cu` and `kernels/grrt_kerr.cu` bit-for-bit.
+#[inline]
+#[must_use]
+pub fn planck_blackbody_rgb(temp_k: f64) -> [f64; 3] {
+    [
+        planck_channel(PLANCK_C_R, PLANCK_REF_R, temp_k),
+        planck_channel(PLANCK_C_G, PLANCK_REF_G, temp_k),
+        planck_channel(PLANCK_C_B, PLANCK_REF_B, temp_k),
+    ]
 }
 
 // - cosmic filament medium section                                                   - //
@@ -549,5 +572,21 @@ mod tests {
         assert!(peak_in < 1e-4, "emission cliff at r_in: {peak_in}");
         assert!(peak_out < 1e-4, "emission cliff at r_out: {peak_out}");
         Ok(())
+    }
+
+    #[test]
+    fn planck_blackbody_is_normalized_monotonic_and_unclamped() {
+        let ref_rgb = planck_blackbody_rgb(6_000.0);
+        for c in ref_rgb {
+            assert!((c - 1.0).abs() < 1.0e-6, "6000K mismatch: {ref_rgb:?}");
+        }
+        let cool = planck_blackbody_rgb(2_500.0);
+        assert!(cool[0] > cool[1] && cool[1] > cool[2] && cool[2] > 0.0);
+        let hot = planck_blackbody_rgb(50_000.0);
+        let ultra = planck_blackbody_rgb(1_000_000.0);
+        assert!(hot[2] > hot[1] && hot[1] > hot[0]);
+        assert!(ultra[2] > hot[2] && ultra[0].is_finite() && ultra[2].is_finite());
+        assert_eq!(planck_blackbody_rgb(0.0), [0.0, 0.0, 0.0]);
+        assert_eq!(planck_blackbody_rgb(f64::NAN), [0.0, 0.0, 0.0]);
     }
 }

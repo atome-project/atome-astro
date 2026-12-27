@@ -47,6 +47,18 @@ All notable changes to `atome-astro` are documented in this file.
   `compute_pop_weights` clamp floor from `0.18` to `0.002` to prevent core
   blowout on GPU-scale galaxies, and removed `h_f^2` splat-size double-scaling
   at 4K–18K resolutions.
+- Replaced clamped `blackbody_ramp` and compressed `g^3` beaming with exact
+  Liouville-invariant unclamped Planck spectral radiance
+  (`medium::planck_blackbody_rgb`, `(650, 540, 450) nm`, `6000 K` neutral
+  white, exact Rayleigh-Jeans asymptote for `x < 1e-4`) paired with a
+  zero-`powf` Lupton et al. (2004) astronomical `asinh` HDR stretch
+  (`ppm::ToneMapMode::LuptonAsinh`, selectable via `--tonemap asinh|aces`).
+- Added full rotating Kerr spacetime engine (`crates/atome-astro-rt/src/kerr.rs`,
+  `kernels/grrt_kerr.cu`, `opgraph/cpp/kerr_emulation_test.cpp`, CLI modes
+  `kerr`, `kerr-imax`, `kerr-parity`, `--spin`, `--t-peak`) integrating exact
+  6D Hamiltonian RK4 null geodesics in outgoing Kerr-Schild coordinates with
+  covariant redshift/Doppler beaming, Bardeen D-shaped shadow verification,
+  and `0`-ULP CPU <-> CUDA emulation parity.
 - Normalized all TOML section banners to 90-column canonical form.
 - Added `.github/workflows/ci.yml`, `deny.toml`, and `cuda-check`/`opgraph` to
   `make check-all`.

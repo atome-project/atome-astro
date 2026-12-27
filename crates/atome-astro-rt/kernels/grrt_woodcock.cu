@@ -1037,36 +1037,28 @@ astro_sky_rgb(const f64 du,
     }
 }
 
-__device__ __forceinline__ void
-astro_blackbody_ramp(const f64 t, f64& br, f64& bg, f64& bb)
+[[nodiscard]] __device__ __forceinline__ f64
+astro_planck_channel(const f64 c_k, const f64 ref_k, const f64 temp_k)
 {
-    const f64 x = astro_clamp(t, 0.0, 2.0);
-    if (x < 0.15) {
-        const f64 u = x / 0.15;
-        br          = 0.65 * u;
-        bg          = 0.08 * u;
-        bb          = 0.01 * u;
-    } else if (x < 0.55) {
-        const f64 u = (x - 0.15) / 0.40;
-        br          = 0.65 + 0.35 * u;
-        bg          = 0.08 + 0.26 * u;
-        bb          = 0.01 + 0.03 * u;
-    } else if (x < 0.95) {
-        const f64 u = (x - 0.55) / 0.40;
-        br          = 1.00;
-        bg          = 0.34 + 0.38 * u;
-        bb          = 0.04 + 0.26 * u;
-    } else if (x < 1.35) {
-        const f64 u = (x - 0.95) / 0.40;
-        br          = 1.00;
-        bg          = 0.72 + 0.22 * u;
-        bb          = 0.30 + 0.52 * u;
-    } else {
-        const f64 u = astro_clamp((x - 1.35) / 0.50, 0.0, 1.0);
-        br          = 1.00 - 0.12 * u;
-        bg          = 0.94;
-        bb          = 0.82 + 0.18 * u;
+    if (!astro_isfinite(temp_k) || temp_k <= 50.0) {
+        return 0.0;
     }
+    const f64 x = c_k / temp_k;
+    if (x > 500.0) {
+        return 0.0;
+    }
+    if (x < 1.0e-4) {
+        return ref_k / (x * (1.0 + 0.5 * x));
+    }
+    return ref_k / (astro_exp(x) - 1.0);
+}
+
+__device__ __forceinline__ void
+astro_planck_blackbody_rgb(const f64 temp_k, f64& br, f64& bg, f64& bb)
+{
+    br = astro_planck_channel(22135.028876923076, 39.011682720672, temp_k);
+    bg = astro_planck_channel(26644.016240740741, 83.831706765989, temp_k);
+    bb = astro_planck_channel(31972.819488888887, 205.191066901270, temp_k);
 }
 
 __device__ __forceinline__ void
@@ -1116,14 +1108,12 @@ astro_local_emission(const f64          px,
         const f64 v_dot_k   = beta * ((pz * du - px * dw) / rho);
         const f64 gamma     = 1.0 / astro_sqrt(1.0 - beta * beta);
         const f64 g_doppler = 1.0 / (gamma * (1.0 - v_dot_k));
-        const f64 g         = g_grav * g_doppler;
-        const f64 g3        = g * g * g;
-        const f64 g3_eff    = g3 / (1.0 + 0.14 * g3);
-
-        const f64 t_base = (0.18 + 0.82 * t_norm) * (0.76 + 0.34 * fbm);
-        const f64 t_eff  = astro_clamp(t_base * g, 0.0, 2.0);
+        const f64 g      = g_grav * g_doppler;
+        const f64 t_emit = 6500.0 * (0.18 + 0.82 * t_norm)
+                           * (0.76 + 0.34 * fbm);
+        const f64 t_obs  = t_emit * g;
         f64       br = 0.0, bg = 0.0, bb = 0.0;
-        astro_blackbody_ramp(t_eff, br, bg, bb);
+        astro_planck_blackbody_rgb(t_obs, br, bg, bb);
         const f64 t_in  = astro_clamp((rho - sc.r_in) / (1.15 * sc.r_s),
                                       0.0,
                                       1.0);
@@ -1132,10 +1122,10 @@ astro_local_emission(const f64          px,
                                       0.0,
                                       1.0);
         const f64 s_out = t_out * t_out * (3.0 - 2.0 * t_out);
-        const f64 lum   = 2.65 * t_base * g3_eff * emit_tex * (s_in * s_out);
-        dr            = lum * br;
-        dg            = lum * bg;
-        db            = lum * bb;
+        const f64 scale = 0.85 * emit_tex * (s_in * s_out);
+        dr            = scale * br;
+        dg            = scale * bg;
+        db            = scale * bb;
     }
 
     out_r = disk_frac * dr + corona_frac * 0.20;

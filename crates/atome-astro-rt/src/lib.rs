@@ -8,6 +8,9 @@
 //!
 //! ## Modules
 //!
+//! - [`kerr`]: rotating Kerr spacetime in outgoing Kerr-Schild coordinates
+//!   with exact Hamiltonian RK4 null geodesics, covariant Doppler/redshift,
+//!   and Woodcock radiative transfer (`grrt_kerr.cu`).
 //! - [`metric`]: Schwarzschild null-geodesic stepping, pole-safe Henyey-Greenstein
 //!   scattering, deterministic starfield sky, and cosmological thin-lens primitives
 //!   (`PointMassLens`, `SisHaloLens`).
@@ -31,6 +34,7 @@
 pub use atome_mc_cuda::reduce;
 
 pub mod gpu;
+pub mod kerr;
 pub mod medium;
 pub mod metric;
 pub mod ppm;

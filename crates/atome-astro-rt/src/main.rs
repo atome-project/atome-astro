@@ -19,11 +19,16 @@
 #![deny(clippy::indexing_slicing)]
 
 use atome_astro_rt::gpu::DEFAULT_STEPS_PER_LAUNCH;
+use atome_astro_rt::kerr::{
+    KerrDiskCorona, KerrMetric, KerrRenderConfig, render_kerr_frame_cpu,
+    render_kerr_frame_cuda_emulated, render_kerr_tile_cpu,
+};
 use atome_astro_rt::medium::SchwarzschildDiskCorona;
 use atome_astro_rt::ppm::{
-    HdrImage, ManifestEntry, encode_parity_triptych_ppm, encode_ppm_p6,
-    encode_ppm_p6_with_bloom, f64_to_f32, sha256_hex, write_hdr_downsampled_preview_ppm,
-    write_hdr_ppm_p6_streaming, write_ppm_file, write_results_manifest,
+    HdrImage, ManifestEntry, ToneMapMode, encode_parity_triptych_ppm, encode_ppm_p6,
+    encode_ppm_p6_with_mode, f64_to_f32, sha256_hex,
+    write_hdr_downsampled_preview_ppm_mode, write_hdr_ppm_p6_streaming_mode,
+    write_ppm_file, write_results_manifest,
 };
 use atome_astro_rt::render::{
     FrameBuffer, RenderConfig, compare_frames_ulp, render_frame_cpu,
@@ -68,6 +73,9 @@ enum Mode {
     Orbit,
     Convergence,
     Parity,
+    Kerr,
+    KerrImax,
+    KerrParity,
 }
 
 /// Parsed command-line options.
@@ -98,6 +106,9 @@ struct CliOptions {
     cam_el_set: bool,
     cam_radius_set: bool,
     fov_set: bool,
+    spin: f64,
+    t_peak_k: Option<f64>,
+    tonemap: Option<ToneMapMode>,
     out_dir: Option<PathBuf>,
 }
 
@@ -126,6 +137,9 @@ impl Default for CliOptions {
             cam_el_set: false,
             cam_radius_set: false,
             fov_set: false,
+            spin: 0.998,
+            t_peak_k: None,
+            tonemap: None,
             out_dir: None,
         }
     }
@@ -154,6 +168,7 @@ fn parse_f64(flag: &str, raw: &str) -> Result<f64, String> {
 }
 
 /// Applies one `--flag value` pair to `opts`.
+#[expect(clippy::too_many_lines, reason = "flat CLI flag dispatch table")]
 fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), String> {
     match flag {
         "--mode" => {
@@ -163,6 +178,9 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "orbit" => Mode::Orbit,
                 "convergence" => Mode::Convergence,
                 "parity" => Mode::Parity,
+                "kerr" => Mode::Kerr,
+                "kerr-imax" => Mode::KerrImax,
+                "kerr-parity" => Mode::KerrParity,
                 _ => return Err(format!("unknown mode '{val}'")),
             };
         }
@@ -241,6 +259,31 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
             opts.fov_y_rad = f;
             opts.fov_set = true;
         }
+        "--spin" => {
+            let s = parse_f64("--spin", val)?;
+            if !(0.0..1.0).contains(&s) {
+                return Err("--spin must lie in [0.0, 1.0)".into());
+            }
+            opts.spin = s;
+        }
+        "--t-peak" => {
+            let t = parse_f64("--t-peak", val)?;
+            if t <= 100.0 {
+                return Err("--t-peak must be > 100 K".into());
+            }
+            opts.t_peak_k = Some(t);
+        }
+        "--tonemap" => {
+            opts.tonemap = Some(match val {
+                "asinh" => ToneMapMode::LuptonAsinh,
+                "aces" => ToneMapMode::AcesFilmic,
+                _ => {
+                    return Err(format!(
+                        "unknown --tonemap '{val}' (expected asinh|aces)"
+                    ));
+                }
+            });
+        }
         "--seed" => opts.seed = parse_u64(val)?,
         "--out-dir" => opts.out_dir = Some(PathBuf::from(val)),
         _ => return Err(format!("unknown flag '{flag}'")),
@@ -272,7 +315,7 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
         }
         i += 1;
     }
-    if opts.mode == Mode::Imax {
+    if matches!(opts.mode, Mode::Imax | Mode::KerrImax) {
         if !opts.width_set {
             opts.width = IMAX_DEFAULT_WIDTH;
         }
@@ -280,15 +323,37 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
             opts.height = IMAX_DEFAULT_HEIGHT;
         }
         if !opts.cam_radius_set {
-            opts.cam_radius = 54.0;
+            opts.cam_radius = if opts.mode == Mode::KerrImax {
+                36.0
+            } else {
+                54.0
+            };
         }
         if !opts.cam_el_set {
-            opts.cam_el = 0.105;
+            opts.cam_el = if opts.mode == Mode::KerrImax {
+                0.045
+            } else {
+                0.105
+            };
         }
         if !opts.fov_set {
-            opts.fov_y_rad = 0.82;
+            opts.fov_y_rad = if opts.mode == Mode::KerrImax {
+                0.72
+            } else {
+                0.82
+            };
         }
         opts.bloom = true;
+    } else if opts.mode == Mode::Kerr {
+        if !opts.cam_radius_set {
+            opts.cam_radius = 36.0;
+        }
+        if !opts.cam_el_set {
+            opts.cam_el = 0.045;
+        }
+        if !opts.fov_set {
+            opts.fov_y_rad = 0.72;
+        }
     }
     Ok(Some(opts))
 }
@@ -302,8 +367,8 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
 fn print_usage() {
     println!("atome-astro — verified astrophysics & cosmology Monte Carlo renderer");
     println!(
-        "usage: atome-astro [--mode hero|imax|orbit|convergence|parity] \
-         [--width N] [--height N]"
+        "usage: atome-astro [--mode hero|imax|orbit|convergence|parity|\
+         kerr|kerr-imax|kerr-parity] [--width N] [--height N]"
     );
     println!(
         "                   [--spp N] [--frames N] [--max-steps N] \
@@ -313,7 +378,10 @@ fn print_usage() {
         "                   [--tile-height N] [--chunk-spp N] \
          [--steps-per-launch N] [--cam-el F] [--cam-radius F] [--fov F]"
     );
-    println!("                   [--out-dir DIR]");
+    println!(
+        "                   [--spin F] [--t-peak K] [--tonemap asinh|aces] \
+         [--out-dir DIR]"
+    );
 }
 
 #[cfg(feature = "cuda")]
@@ -624,8 +692,9 @@ fn run_tiled_still(
     let red_bits = red_sum.to_bits();
 
     if let Some(dir) = &opts.out_dir {
+        let tm = active_tonemap(opts);
         let full_path = dir.join(out_filename);
-        let sha = write_hdr_ppm_p6_streaming(&full_path, &img, bloom_strength)
+        let sha = write_hdr_ppm_p6_streaming_mode(&full_path, &img, bloom_strength, tm)
             .map_err(|e| e.to_string())?;
         println!(
             "{label} dims={}x{} spp={} tile_h={tile_h} bloom={} \
@@ -648,11 +717,12 @@ fn run_tiled_still(
         }];
         if cfg.width > 4096 {
             let prev_name = "imax_preview_4k.ppm";
-            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm(
+            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
                 &dir.join(prev_name),
                 &img,
                 bloom_strength,
                 4096,
+                tm,
             )
             .map_err(|e| e.to_string())?;
             println!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}");
@@ -679,12 +749,18 @@ fn run_tiled_still(
     Ok(())
 }
 
-fn encode_display_ppm(frame: &FrameBuffer, bloom: bool) -> Vec<u8> {
-    if bloom {
-        encode_ppm_p6_with_bloom(frame, DEFAULT_BLOOM_STRENGTH)
-    } else {
-        encode_ppm_p6(frame)
-    }
+fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
+    opts.tonemap.unwrap_or(match opts.mode {
+        Mode::Hero | Mode::Imax | Mode::Kerr | Mode::KerrImax => ToneMapMode::LuptonAsinh,
+        Mode::Orbit | Mode::Convergence | Mode::Parity | Mode::KerrParity => {
+            ToneMapMode::AcesFilmic
+        }
+    })
+}
+
+fn encode_display_ppm(frame: &FrameBuffer, bloom: bool, mode: ToneMapMode) -> Vec<u8> {
+    let strength = if bloom { DEFAULT_BLOOM_STRENGTH } else { 0.0 };
+    encode_ppm_p6_with_mode(frame, strength, mode)
 }
 
 fn make_render_cfg(opts: &CliOptions, spp: u32, frame_index: u64) -> RenderConfig {
@@ -839,7 +915,7 @@ fn run_hero(
     } else {
         0.0
     };
-    let ppm = encode_display_ppm(&frame, opts.bloom);
+    let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
     let sha = sha256_hex(&ppm);
     let red_bits = frame.red_channel_sum.to_bits();
     println!(
@@ -948,7 +1024,7 @@ fn run_orbit(
         let rem = opts.frames.saturating_sub(f + 1);
         let eta_s = avg_dt * f64::from(rem);
 
-        let ppm = encode_display_ppm(&frame, opts.bloom);
+        let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
         let sha = sha256_hex(&ppm);
         let red_bits = frame.red_channel_sum.to_bits();
         println!(
@@ -1009,7 +1085,7 @@ fn run_convergence(
     for (idx, &spp) in spp_levels.iter().enumerate() {
         let cfg = make_render_cfg(opts, spp, u64::try_from(idx).unwrap_or(0));
         let frame = render_with_backend(&cfg, medium, opts, gpu_ctx.as_deref_mut())?;
-        let ppm = encode_display_ppm(&frame, opts.bloom);
+        let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
         let sha = sha256_hex(&ppm);
         let red_bits = frame.red_channel_sum.to_bits();
         let filename = format!("convergence_{idx:04}_spp{spp}.ppm");
@@ -1042,6 +1118,162 @@ fn run_convergence(
     Ok(())
 }
 
+fn make_kerr_medium(opts: &CliOptions) -> Result<KerrDiskCorona, String> {
+    let metric = KerrMetric::new(1.0, opts.spin).map_err(|e| e.to_string())?;
+    let mut medium = KerrDiskCorona::from_metric(&metric);
+    if let Some(t) = opts.t_peak_k {
+        medium.t_peak_k = t;
+    }
+    Ok(medium)
+}
+
+fn make_kerr_cfg(opts: &CliOptions, max_steps: u32) -> KerrRenderConfig {
+    let base = KerrRenderConfig::default();
+    KerrRenderConfig {
+        width: opts.width,
+        height: opts.height,
+        spp: opts.spp,
+        max_steps,
+        seed: opts.seed,
+        frame_index: 0,
+        camera_radius: if opts.cam_radius_set {
+            opts.cam_radius
+        } else {
+            base.camera_radius
+        },
+        camera_azimuth: base.camera_azimuth,
+        camera_elevation: if opts.cam_el_set {
+            opts.cam_el
+        } else {
+            base.camera_elevation
+        },
+        fov_y_rad: if opts.fov_set {
+            opts.fov_y_rad
+        } else {
+            base.fov_y_rad
+        },
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary prints deterministic Kerr parity report to stdout"
+)]
+fn run_kerr_parity(opts: &CliOptions) -> Result<(), String> {
+    let medium = make_kerr_medium(opts)?;
+    let max_steps = if opts.max_steps == 1024 {
+        512
+    } else {
+        opts.max_steps
+    };
+    let cfg = make_kerr_cfg(opts, max_steps);
+    let cpu = render_kerr_frame_cpu(&cfg, &medium).map_err(|e| e.to_string())?;
+    let emu =
+        render_kerr_frame_cuda_emulated(&cfg, &medium).map_err(|e| e.to_string())?;
+    let report = compare_frames_ulp(&cpu, &emu).map_err(|e| e.to_string())?;
+    if report.max_ulp_diff != 0 || report.mismatched_channels != 0 {
+        return Err(format!(
+            "Kerr parity failed: max_ulp={} mismatched={}",
+            report.max_ulp_diff, report.mismatched_channels
+        ));
+    }
+    let cpu_ppm = encode_ppm_p6(&cpu);
+    let cpu_sha = sha256_hex(&cpu_ppm);
+    let red_bits = cpu.red_channel_sum.to_bits();
+    println!("KERR_CPU_PPM_SHA256={cpu_sha}");
+    println!("KERR_CPU_RED_BITS=0x{red_bits:016x}");
+    println!(
+        "KERR_PARITY_ULP={} max_abs_diff={:.3e} spin={:.3} real={} virtual={} \
+         boundary={} horizon={}",
+        report.max_ulp_diff,
+        report.max_abs_diff,
+        medium.spin,
+        cpu.real_collisions,
+        cpu.virtual_collisions,
+        cpu.boundary_events,
+        cpu.horizon_absorptions
+    );
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary reports Kerr render progress and SHA-256 to stdout"
+)]
+fn run_kerr_still(opts: &CliOptions, label: &str, out_name: &str) -> Result<(), String> {
+    let medium = make_kerr_medium(opts)?;
+    let max_steps = opts.max_steps.max(1536);
+    let cfg = make_kerr_cfg(opts, max_steps);
+    let tile_h = opts
+        .tile_height
+        .unwrap_or(AUTO_TILE_HEIGHT)
+        .min(cfg.height)
+        .max(1);
+    let n_tiles = cfg.height.div_ceil(tile_h);
+    let mut img = HdrImage::zeros(cfg.width, cfg.height);
+    let t_total = Instant::now();
+
+    for t_idx in 0..n_tiles {
+        let row_start = t_idx * tile_h;
+        let th = tile_h.min(cfg.height - row_start);
+        let px_start = row_start * cfg.width;
+        let px_end = (row_start + th) * cfg.width;
+        let t0 = Instant::now();
+        let tile = render_kerr_tile_cpu(&cfg, &medium, row_start, th)
+            .map_err(|e| e.to_string())?;
+        let dt = t0.elapsed().as_secs_f64();
+        if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
+            for (d, &src) in dst.iter_mut().zip(&tile.rgb) {
+                *d = [f64_to_f32(src[0]), f64_to_f32(src[1]), f64_to_f32(src[2])];
+            }
+        }
+        println!(
+            "{label} tile={:02}/{n_tiles:02} rows={row_start}..{} dt={dt:.2}s",
+            t_idx + 1,
+            row_start + th
+        );
+    }
+
+    let elapsed_s = t_total.elapsed().as_secs_f64();
+    let mut red_sum = 0.0_f64;
+    for px in &img.rgb_f32 {
+        red_sum += f64::from(px[0]);
+    }
+    let red_bits = red_sum.to_bits();
+    let bloom_strength = if opts.bloom {
+        DEFAULT_BLOOM_STRENGTH
+    } else {
+        0.0
+    };
+    let tm = active_tonemap(opts);
+    if let Some(dir) = &opts.out_dir {
+        let sha = write_hdr_ppm_p6_streaming_mode(
+            &dir.join(out_name),
+            &img,
+            bloom_strength,
+            tm,
+        )
+        .map_err(|e| e.to_string())?;
+        println!(
+            "{label} dims={}x{} spp={} spin={:.3} t_peak={:.0}K bloom={} \
+             elapsed_s={elapsed_s:.2} red_bits=0x{red_bits:016x} sha256={sha}",
+            cfg.width, cfg.height, cfg.spp, medium.spin, medium.t_peak_k, opts.bloom
+        );
+        let entries = vec![ManifestEntry {
+            filename: out_name.into(),
+            mode: label.to_ascii_lowercase(),
+            dims: (cfg.width, cfg.height),
+            spp: cfg.spp,
+            seed: cfg.seed,
+            ppm_sha256: sha,
+            red_bits,
+        }];
+        write_results_manifest(&dir.join("manifest.txt"), &entries)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::print_stderr,
     reason = "CLI binary reports errors to stderr before returning FAILURE"
@@ -1059,6 +1291,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if matches!(opts.mode, Mode::Kerr | Mode::KerrImax | Mode::KerrParity) && opts.gpu {
+        eprintln!("error: Kerr live --gpu dispatch is pending CUDA runner integration");
+        return ExitCode::FAILURE;
+    }
     let mut gpu_ctx = match init_gpu_ctx(opts.gpu) {
         Ok(ctx) => ctx,
         Err(msg) => {
@@ -1075,6 +1311,9 @@ fn main() -> ExitCode {
         Mode::Parity => run_parity(&opts, &medium, gpu_ctx.as_mut()),
         Mode::Orbit => run_orbit(&opts, &medium, gpu_ctx.as_mut()),
         Mode::Convergence => run_convergence(&opts, &medium, gpu_ctx.as_mut()),
+        Mode::Kerr => run_kerr_still(&opts, "KERR", "kerr.ppm"),
+        Mode::KerrImax => run_kerr_still(&opts, "KERR_IMAX", "kerr_imax_18k.ppm"),
+        Mode::KerrParity => run_kerr_parity(&opts),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
