@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: MIT
+
+# ==============================================================================
+# atome-astro workspace — computational astrophysics & cosmology radiative
+# transfer and gravitational lensing built on the verified atome-mc-kernel
+# Monte Carlo substrate. Pure Rust (zero nuclear/HDF5 dependencies) plus
+# self-contained header-free CUDA C++20 kernels with 0-ULP host emulation.
+# ==============================================================================
+
+
+# - package section (facade)                                                         - #
+
+[package]
+name = "atome-astro"
+description = "Verified Monte Carlo radiative transfer and gravitational lensing for astrophysics and cosmology"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+
+# - workspace section                                                                - #
+
+[workspace]
+resolver = "3"
+members = [
+  "crates/atome-astro-rt",
+  "crates/atome-astro-galaxy",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+authors = ["atome-project <contact@buzzybis.com>", "BuzzY_ <contact@buzzybis.com>"]
+license = "MIT"
+rust-version = "1.89"
+repository = "https://github.com/atome-project/atome-astro"
+keywords = ["astrophysics", "cosmology", "radiative-transfer", "monte-carlo", "gravitational-lensing"]
+categories = ["science", "simulation"]
+
+[workspace.dependencies]
+atome-mc-kernel = { version = "0.1.0", path = "../atome-mc/crates/atome-mc-kernel" }
+atome-mc-cuda = { version = "0.2.0", path = "../atome-mc/crates/atome-mc-cuda" }
+atome-astro-rt = { version = "0.2.0", path = "crates/atome-astro-rt" }
+atome-astro-galaxy = { version = "0.2.0", path = "crates/atome-astro-galaxy" }
+sha2 = "0.10"
+
+
+# - facade dependencies section                                                      - #
+
+[dependencies]
+atome-astro-rt.workspace = true
+atome-astro-galaxy.workspace = true
+
+
+# - features section                                                                 - #
+
+[features]
+default = []
+cuda = ["atome-astro-rt/cuda", "atome-astro-galaxy/cuda"]
+
+
+# - lints section (mirrored from atome-core / atome-mc)                              - #
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+non_ascii_idents = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = 0 }
+cargo = { level = "warn", priority = 0 }
+
+multiple_crate_versions = { level = "allow", priority = 1 }
+similar_names = { level = "allow", priority = 1 }
+many_single_char_names = { level = "allow", priority = 1 }
+module_name_repetitions = { level = "allow", priority = 1 }
+
+cognitive_complexity = { level = "warn", priority = 1 }
+unwrap_used = { level = "warn", priority = 1 }
+expect_used = { level = "warn", priority = 1 }
+panic = { level = "warn", priority = 1 }
+todo = { level = "warn", priority = 1 }
+unimplemented = { level = "warn", priority = 1 }
+unreachable = { level = "warn", priority = 1 }
+exit = { level = "warn", priority = 1 }
+mem_forget = { level = "warn", priority = 1 }
+allow_attributes_without_reason = { level = "warn", priority = 1 }
+as_conversions = { level = "warn", priority = 1 }
+undocumented_unsafe_blocks = { level = "warn", priority = 1 }
+multiple_unsafe_ops_per_block = { level = "warn", priority = 1 }
+
+dbg_macro = { level = "warn", priority = 1 }
+print_stdout = { level = "warn", priority = 1 }
+print_stderr = { level = "warn", priority = 1 }
+
+float_cmp = { level = "warn", priority = 1 }
+float_cmp_const = { level = "warn", priority = 1 }
+float_equality_without_abs = { level = "warn", priority = 1 }
+imprecise_flops = { level = "warn", priority = 1 }
+lossy_float_literal = { level = "warn", priority = 1 }
+suspicious_operation_groupings = { level = "warn", priority = 1 }
+large_stack_arrays = { level = "warn", priority = 1 }
+mixed_read_write_in_expression = { level = "warn", priority = 1 }
+fn_to_numeric_cast_any = { level = "warn", priority = 1 }
+as_underscore = { level = "warn", priority = 1 }
+get_unwrap = { level = "warn", priority = 1 }
+fallible_impl_from = { level = "warn", priority = 1 }
+branches_sharing_code = { level = "warn", priority = 1 }
+collection_is_never_read = { level = "warn", priority = 1 }
+equatable_if_let = { level = "warn", priority = 1 }
+or_fun_call = { level = "warn", priority = 1 }
+path_buf_push_overwrite = { level = "warn", priority = 1 }
+verbose_file_reads = { level = "warn", priority = 1 }
+
+
+# - profiles section                                                                 - #
+
+[profile.dev]
+opt-level = 0
+debug = true
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+[profile.test]
+opt-level = 1
+debug = true
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+
+# - lints section (facade inherits workspace wall)                                   - #
+
+[lints]
+workspace = true

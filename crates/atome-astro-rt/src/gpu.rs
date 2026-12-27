@@ -1,0 +1,998 @@
+// SPDX-License-Identifier: MIT
+
+//! # Live-GPU wave-front renderer (`--features cuda`)
+//!
+//! Executes `kernels/grrt_woodcock.cu` (`grrt_init_rays`, `grrt_woodcock_step`,
+//! `grrt_accumulate_chunk`) together with `atome-mc-cuda`'s shared
+//! `compact_queue.cu` and `reduce_tallies.cu` directly on NVIDIA silicon via
+//! `atome_mc_cuda::driver::GpuLaunch`. This crate remains strictly
+//! `#![forbid(unsafe_code)]`.
+
+use atome_mc_cuda::launch::{BlockRule, GridRule, KernelDescriptor, ParamKind};
+
+use ParamKind::{
+    ConstF64, ConstU32, ConstU64, F64, MutF64, MutU8, MutU32, MutU64, U32, U64,
+};
+
+// - kernel descriptor section                                                        - //
+
+/// Embedded header-free CUDA C++20 source for all three `grrt_*` kernels.
+pub const GRRT_WOODCOCK_SRC: &str = include_str!("../kernels/grrt_woodcock.cu");
+
+/// Static [`KernelDescriptor`] matching `grrt_init_rays` (40 parameters).
+#[rustfmt::skip]
+pub const GRRT_INIT_RAYS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_woodcock",
+    name: "grrt_init_rays",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        U32, U32, U32, U32, U32, U32, U32,
+        U64, U64, U64,
+        F64, F64, F64,
+        F64, F64, F64,
+        F64, F64, F64,
+        F64, F64, F64,
+        F64, F64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutU64, MutU64, MutU32, MutU32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_woodcock_step` (28 parameters).
+#[rustfmt::skip]
+pub const GRRT_WOODCOCK_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_woodcock",
+    name: "grrt_woodcock_step",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstU32,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        ConstU64, MutU64, U64,
+        MutU8, MutU32,
+        F64, F64, F64, F64, F64, F64, F64, F64,
+        U32, U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_accumulate_chunk` (8 parameters).
+#[rustfmt::skip]
+pub const GRRT_ACCUMULATE_CHUNK_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_woodcock",
+    name: "grrt_accumulate_chunk",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstF64, ConstF64, ConstF64,
+        MutF64, MutF64, MutF64,
+        U32, U32,
+    ],
+};
+
+/// All descriptors in `kernels/grrt_woodcock.cu` in declaration order.
+pub const GRRT_DESCRIPTORS: [KernelDescriptor; 3] = [
+    GRRT_INIT_RAYS_DESCRIPTOR,
+    GRRT_WOODCOCK_DESCRIPTOR,
+    GRRT_ACCUMULATE_CHUNK_DESCRIPTOR,
+];
+
+/// Default inner-loop geodesic/Woodcock sub-steps per GPU compaction launch.
+pub const DEFAULT_STEPS_PER_LAUNCH: u32 = 16;
+
+/// Upper bound on concurrent rays per VRAM chunk (`<= ~3.3 GiB` `SoA` working set).
+pub const MAX_CHUNK_RAYS: usize = 24_000_000;
+
+/// GPU execution tuning options controlling batching and VRAM chunking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuExecOptions {
+    /// Geodesic/Woodcock sub-steps executed in registers per kernel launch.
+    pub steps_per_launch: u32,
+    /// Optional explicit samples-per-chunk override (`None` = auto from VRAM).
+    pub chunk_spp_override: Option<u32>,
+}
+
+impl Default for GpuExecOptions {
+    fn default() -> Self {
+        Self {
+            steps_per_launch: DEFAULT_STEPS_PER_LAUNCH,
+            chunk_spp_override: None,
+        }
+    }
+}
+
+/// Computes a safe VRAM-bounded `chunk_spp` for `n_pixels` and `total_spp`.
+#[must_use]
+pub fn auto_chunk_spp(n_pixels: usize, total_spp: u32, total_vram_bytes: usize) -> u32 {
+    if n_pixels == 0 || total_spp == 0 {
+        return 1;
+    }
+    // Conservative ~160 B/ray working set using <= 25% of total VRAM.
+    let vram_budget = (total_vram_bytes / 4) / 160;
+    let max_rays = vram_budget.clamp(65_536, MAX_CHUNK_RAYS);
+    let max_spp_fit = u32::try_from(max_rays / n_pixels)
+        .unwrap_or(u32::MAX)
+        .max(1);
+    max_spp_fit.min(total_spp)
+}
+
+// - live cuda renderer section                                                       - //
+
+#[cfg(feature = "cuda")]
+mod live {
+    use super::{
+        GRRT_ACCUMULATE_CHUNK_DESCRIPTOR, GRRT_INIT_RAYS_DESCRIPTOR,
+        GRRT_WOODCOCK_DESCRIPTOR, GRRT_WOODCOCK_SRC, GpuExecOptions, auto_chunk_spp,
+    };
+    use crate::medium::SchwarzschildDiskCorona;
+    use crate::render::{FrameBuffer, RenderConfig, build_camera, validate_config};
+    use atome_mc_cuda::driver::{
+        CudaFunction, CudaModule, CudaRuntime, CudaSlice, CudaStream, GpuLaunch,
+        GpuReduceWorkspace, PtxDiskCache, embedded_kernel_source,
+    };
+    use atome_mc_cuda::launch::{DEFAULT_BLOCK_DIM, kernel_descriptor};
+    use atome_mc_kernel::error::McError;
+    use atome_mc_kernel::estimator::{Estimator, EstimatorKind, TallyId, TallyStore};
+    use std::sync::Arc;
+
+    struct RayDeviceBuffers {
+        pos_x: CudaSlice<f64>,
+        pos_y: CudaSlice<f64>,
+        pos_z: CudaSlice<f64>,
+        dir_u: CudaSlice<f64>,
+        dir_v: CudaSlice<f64>,
+        dir_w: CudaSlice<f64>,
+        th_r: CudaSlice<f64>,
+        th_g: CudaSlice<f64>,
+        th_b: CudaSlice<f64>,
+        rad_r: CudaSlice<f64>,
+        rad_g: CudaSlice<f64>,
+        rad_b: CudaSlice<f64>,
+        rng_origin: CudaSlice<u64>,
+        rng_counter: CudaSlice<u64>,
+    }
+
+    struct CompactScratch {
+        active_in: CudaSlice<u32>,
+        active_out: CudaSlice<u32>,
+        keep_flags: CudaSlice<u8>,
+        ray_err: CudaSlice<u32>,
+        compact_status: CudaSlice<u32>,
+        local_offsets: CudaSlice<u32>,
+        block_totals: CudaSlice<u32>,
+        block_offsets: CudaSlice<u32>,
+        global_offsets: CudaSlice<u32>,
+        kept: CudaSlice<u32>,
+        scan_status: CudaSlice<u32>,
+    }
+
+    struct AccumBuffers {
+        r: CudaSlice<f64>,
+        g: CudaSlice<f64>,
+        b: CudaSlice<f64>,
+    }
+
+    struct LoadedKernels {
+        init_rays: CudaFunction,
+        step: CudaFunction,
+        accum: CudaFunction,
+        block_scan: CudaFunction,
+        scan_blocks: CudaFunction,
+        compact: CudaFunction,
+        reduce_mod: Arc<CudaModule>,
+    }
+
+    fn load_kernels(
+        rt: &CudaRuntime,
+        cache: &PtxDiskCache,
+    ) -> Result<LoadedKernels, McError> {
+        let step_mod =
+            rt.compile_and_load_module(cache, "grrt_woodcock", GRRT_WOODCOCK_SRC, &[])?;
+        let cmp_src = embedded_kernel_source("compact_queue")
+            .ok_or_else(|| McError::Launch("missing compact_queue.cu".into()))?;
+        let cmp_mod = rt.compile_and_load_module(cache, "compact_queue", cmp_src, &[])?;
+        let red_src = embedded_kernel_source("reduce_tallies")
+            .ok_or_else(|| McError::Launch("missing reduce_tallies.cu".into()))?;
+        let reduce_mod =
+            rt.compile_and_load_module(cache, "reduce_tallies", red_src, &[])?;
+        Ok(LoadedKernels {
+            init_rays: CudaRuntime::load_function(&step_mod, "grrt_init_rays")?,
+            step: CudaRuntime::load_function(&step_mod, "grrt_woodcock_step")?,
+            accum: CudaRuntime::load_function(&step_mod, "grrt_accumulate_chunk")?,
+            block_scan: CudaRuntime::load_function(&cmp_mod, "compact_queue_block_scan")?,
+            scan_blocks: CudaRuntime::load_function(
+                &cmp_mod,
+                "compact_queue_scan_blocks",
+            )?,
+            compact: CudaRuntime::load_function(&cmp_mod, "compact_queue")?,
+            reduce_mod,
+        })
+    }
+
+    fn check_status(status: &[u32], kernel: &str) -> Result<(), McError> {
+        for (i, &code) in status.iter().enumerate() {
+            if code != 0 {
+                return Err(McError::Launch(format!(
+                    "kernel {kernel} status {code} at lane {i}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    struct AllocatedWorkspace {
+        n_pixels: usize,
+        chunk_rays: usize,
+        rays: RayDeviceBuffers,
+        sc: CompactScratch,
+        accum: AccumBuffers,
+        d_red_norm: CudaSlice<f64>,
+        reduce_ws: GpuReduceWorkspace,
+        host_kept: [u32; 1],
+        host_scan_st: [u32; 1],
+        host_ray_err: Vec<u32>,
+        host_acc_r: Vec<f64>,
+        host_acc_g: Vec<f64>,
+        host_acc_b: Vec<f64>,
+        host_red_norm: Vec<f64>,
+    }
+
+    /// Persistent live-GPU renderer reusing compiled PTX modules, VRAM ray
+    /// banks, accumulation buffers, and `GpuReduceWorkspace` across every
+    /// sample chunk and animation frame.
+    pub struct GpuRenderer {
+        stream: Arc<CudaStream>,
+        kernels: LoadedKernels,
+        ws: Option<AllocatedWorkspace>,
+    }
+
+    struct InitChunkArgs<'a> {
+        cfg: &'a RenderConfig,
+        row_start: usize,
+        tile_height: usize,
+        sample_offset: u32,
+        chunk_spp: u32,
+        stride: u64,
+    }
+
+    struct StepChunkArgs<'a> {
+        medium: &'a SchwarzschildDiskCorona,
+        chunk_rays: usize,
+        n_active: u32,
+        sub_steps: u32,
+        stride: u64,
+    }
+
+    impl GpuRenderer {
+        /// Compiles/loads all required CUDA modules once on `rt`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] if `NVRTC` compilation or entry-point
+        /// lookup fails.
+        pub fn new(rt: &CudaRuntime, cache: &PtxDiskCache) -> Result<Self, McError> {
+            let kernels = load_kernels(rt, cache)?;
+            Ok(Self {
+                stream: rt.default_stream(),
+                kernels,
+                ws: None,
+            })
+        }
+
+        fn ensure_workspace(
+            &mut self,
+            rt: &CudaRuntime,
+            n_pixels: usize,
+            chunk_rays: usize,
+        ) -> Result<(), McError> {
+            let reuse = self
+                .ws
+                .as_ref()
+                .is_some_and(|w| w.n_pixels >= n_pixels && w.chunk_rays >= chunk_rays);
+            if reuse {
+                return Ok(());
+            }
+            let cap_u32 = u32::try_from(chunk_rays)
+                .map_err(|_| McError::Launch("chunk_rays overflows u32".into()))?;
+            let max_blocks = usize::try_from(cap_u32.div_ceil(DEFAULT_BLOCK_DIM))
+                .map_err(|_| McError::Launch("max_blocks overflow".into()))?;
+            let s = &self.stream;
+            let rays = RayDeviceBuffers {
+                pos_x: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                pos_y: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                pos_z: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                dir_u: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                dir_v: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                dir_w: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                th_r: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                th_g: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                th_b: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                rad_r: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                rad_g: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                rad_b: rt.alloc_zeros::<f64>(s, chunk_rays)?,
+                rng_origin: rt.alloc_zeros::<u64>(s, chunk_rays)?,
+                rng_counter: rt.alloc_zeros::<u64>(s, chunk_rays)?,
+            };
+            let sc = CompactScratch {
+                active_in: rt.alloc_zeros::<u32>(s, chunk_rays)?,
+                active_out: rt.alloc_zeros::<u32>(s, chunk_rays)?,
+                keep_flags: rt.alloc_zeros::<u8>(s, chunk_rays)?,
+                ray_err: rt.alloc_zeros::<u32>(s, chunk_rays)?,
+                compact_status: rt.alloc_zeros::<u32>(s, chunk_rays)?,
+                local_offsets: rt.alloc_zeros::<u32>(s, chunk_rays)?,
+                block_totals: rt.alloc_zeros::<u32>(s, max_blocks)?,
+                block_offsets: rt.alloc_zeros::<u32>(s, max_blocks)?,
+                global_offsets: rt.alloc_zeros::<u32>(s, chunk_rays + 1)?,
+                kept: rt.alloc_zeros::<u32>(s, 1)?,
+                scan_status: rt.alloc_zeros::<u32>(s, 1)?,
+            };
+            let accum = AccumBuffers {
+                r: rt.alloc_zeros::<f64>(s, n_pixels)?,
+                g: rt.alloc_zeros::<f64>(s, n_pixels)?,
+                b: rt.alloc_zeros::<f64>(s, n_pixels)?,
+            };
+            let d_red_norm = rt.alloc_zeros::<f64>(s, n_pixels)?;
+            let reduce_ws =
+                GpuReduceWorkspace::new(rt, s, &self.kernels.reduce_mod, n_pixels, 1)?;
+            self.ws = Some(AllocatedWorkspace {
+                n_pixels,
+                chunk_rays,
+                rays,
+                sc,
+                accum,
+                d_red_norm,
+                reduce_ws,
+                host_kept: [0_u32],
+                host_scan_st: [0_u32],
+                host_ray_err: vec![0_u32; chunk_rays],
+                host_acc_r: vec![0.0_f64; n_pixels],
+                host_acc_g: vec![0.0_f64; n_pixels],
+                host_acc_b: vec![0.0_f64; n_pixels],
+                host_red_norm: vec![0.0_f64; n_pixels],
+            });
+            Ok(())
+        }
+
+        fn launch_init_chunk(
+            &mut self,
+            args: &InitChunkArgs<'_>,
+            n_pixels: usize,
+            chunk_rays: usize,
+        ) -> Result<(), McError> {
+            let ws = self
+                .ws
+                .as_mut()
+                .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+            let cam = build_camera(args.cfg)?;
+            let width_u32 = u32::try_from(args.cfg.width)
+                .map_err(|_| McError::Launch("width overflows u32".into()))?;
+            let height_u32 = u32::try_from(args.cfg.height)
+                .map_err(|_| McError::Launch("height overflows u32".into()))?;
+            let row_start_u32 = u32::try_from(args.row_start)
+                .map_err(|_| McError::Launch("row_start overflows u32".into()))?;
+            let tile_h_u32 = u32::try_from(args.tile_height)
+                .map_err(|_| McError::Launch("tile_height overflows u32".into()))?;
+            let rays_u32 = u32::try_from(chunk_rays)
+                .map_err(|_| McError::Launch("chunk_rays overflows u32".into()))?;
+            let grid = rays_u32.div_ceil(DEFAULT_BLOCK_DIM);
+            let _ = n_pixels;
+
+            GpuLaunch::new(
+                &self.stream,
+                &self.kernels.init_rays,
+                &GRRT_INIT_RAYS_DESCRIPTOR,
+            )
+            .u32(&width_u32)
+            .u32(&height_u32)
+            .u32(&row_start_u32)
+            .u32(&tile_h_u32)
+            .u32(&args.cfg.spp)
+            .u32(&args.sample_offset)
+            .u32(&args.chunk_spp)
+            .u64(&args.cfg.seed)
+            .u64(&args.cfg.frame_index)
+            .u64(&args.stride)
+            .f64(&cam.eye.x)
+            .f64(&cam.eye.y)
+            .f64(&cam.eye.z)
+            .f64(&cam.fwd.u)
+            .f64(&cam.fwd.v)
+            .f64(&cam.fwd.w)
+            .f64(&cam.right.u)
+            .f64(&cam.right.v)
+            .f64(&cam.right.w)
+            .f64(&cam.up.u)
+            .f64(&cam.up.v)
+            .f64(&cam.up.w)
+            .f64(&cam.half_w)
+            .f64(&cam.half_h)
+            .mut_f64(&mut ws.rays.pos_x, chunk_rays)
+            .mut_f64(&mut ws.rays.pos_y, chunk_rays)
+            .mut_f64(&mut ws.rays.pos_z, chunk_rays)
+            .mut_f64(&mut ws.rays.dir_u, chunk_rays)
+            .mut_f64(&mut ws.rays.dir_v, chunk_rays)
+            .mut_f64(&mut ws.rays.dir_w, chunk_rays)
+            .mut_f64(&mut ws.rays.th_r, chunk_rays)
+            .mut_f64(&mut ws.rays.th_g, chunk_rays)
+            .mut_f64(&mut ws.rays.th_b, chunk_rays)
+            .mut_f64(&mut ws.rays.rad_r, chunk_rays)
+            .mut_f64(&mut ws.rays.rad_g, chunk_rays)
+            .mut_f64(&mut ws.rays.rad_b, chunk_rays)
+            .mut_u64(&mut ws.rays.rng_origin, chunk_rays)
+            .mut_u64(&mut ws.rays.rng_counter, chunk_rays)
+            .mut_u32(&mut ws.sc.active_in, chunk_rays)
+            .mut_u32(&mut ws.sc.ray_err, chunk_rays)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
+        }
+
+        fn launch_step_and_compact(
+            &mut self,
+            rt: &CudaRuntime,
+            p: &StepChunkArgs<'_>,
+        ) -> Result<u32, McError> {
+            let ws = self
+                .ws
+                .as_mut()
+                .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+            let n_act_usize = usize::try_from(p.n_active)
+                .map_err(|_| McError::Launch("n_active conversion overflow".into()))?;
+            let n_blocks = p.n_active.div_ceil(DEFAULT_BLOCK_DIM);
+            let n_blk_usize = usize::try_from(n_blocks)
+                .map_err(|_| McError::Launch("n_blocks conversion overflow".into()))?;
+            let desc_bscan = kernel_descriptor("compact_queue_block_scan")
+                .ok_or_else(|| McError::Launch("missing block_scan descriptor".into()))?;
+            let desc_sblk =
+                kernel_descriptor("compact_queue_scan_blocks").ok_or_else(|| {
+                    McError::Launch("missing scan_blocks descriptor".into())
+                })?;
+            let desc_cmp = kernel_descriptor("compact_queue").ok_or_else(|| {
+                McError::Launch("missing compact_queue descriptor".into())
+            })?;
+            let m = p.medium;
+
+            GpuLaunch::new(&self.stream, &self.kernels.step, &GRRT_WOODCOCK_DESCRIPTOR)
+                .const_u32(&ws.sc.active_in, n_act_usize)
+                .mut_f64(&mut ws.rays.pos_x, p.chunk_rays)
+                .mut_f64(&mut ws.rays.pos_y, p.chunk_rays)
+                .mut_f64(&mut ws.rays.pos_z, p.chunk_rays)
+                .mut_f64(&mut ws.rays.dir_u, p.chunk_rays)
+                .mut_f64(&mut ws.rays.dir_v, p.chunk_rays)
+                .mut_f64(&mut ws.rays.dir_w, p.chunk_rays)
+                .mut_f64(&mut ws.rays.th_r, p.chunk_rays)
+                .mut_f64(&mut ws.rays.th_g, p.chunk_rays)
+                .mut_f64(&mut ws.rays.th_b, p.chunk_rays)
+                .mut_f64(&mut ws.rays.rad_r, p.chunk_rays)
+                .mut_f64(&mut ws.rays.rad_g, p.chunk_rays)
+                .mut_f64(&mut ws.rays.rad_b, p.chunk_rays)
+                .const_u64(&ws.rays.rng_origin, p.chunk_rays)
+                .mut_u64(&mut ws.rays.rng_counter, p.chunk_rays)
+                .u64(&p.stride)
+                .mut_u8(&mut ws.sc.keep_flags, n_act_usize)
+                .mut_u32(&mut ws.sc.ray_err, p.chunk_rays)
+                .f64(&m.r_s)
+                .f64(&m.r_outer)
+                .f64(&m.r_in)
+                .f64(&m.r_out)
+                .f64(&m.disk_sigma0)
+                .f64(&m.corona_sigma0)
+                .f64(&m.albedo)
+                .f64(&m.hg_asymmetry)
+                .u32(&p.sub_steps)
+                .u32(&p.n_active)
+                .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
+
+            GpuLaunch::new(&self.stream, &self.kernels.block_scan, desc_bscan)
+                .const_u8(&ws.sc.keep_flags, n_act_usize)
+                .mut_u32(&mut ws.sc.local_offsets, n_act_usize)
+                .mut_u32(&mut ws.sc.block_totals, n_blk_usize)
+                .mut_u32(&mut ws.sc.compact_status, n_act_usize)
+                .u32(&p.n_active)
+                .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
+
+            GpuLaunch::new(&self.stream, &self.kernels.scan_blocks, desc_sblk)
+                .const_u32(&ws.sc.block_totals, n_blk_usize)
+                .mut_u32(&mut ws.sc.block_offsets, n_blk_usize)
+                .mut_u32(&mut ws.sc.kept, 1)
+                .mut_u32(&mut ws.sc.scan_status, 1)
+                .u32(&n_blocks)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
+
+            GpuLaunch::new(&self.stream, &self.kernels.compact, desc_cmp)
+                .const_u32(&ws.sc.active_in, n_act_usize)
+                .const_u8(&ws.sc.keep_flags, n_act_usize)
+                .const_u32(&ws.sc.local_offsets, n_act_usize)
+                .const_u32(&ws.sc.block_offsets, n_blk_usize)
+                .const_u32(&ws.sc.kept, 1)
+                .mut_u32(&mut ws.sc.active_out, n_act_usize)
+                .mut_u32(&mut ws.sc.global_offsets, n_act_usize + 1)
+                .mut_u32(&mut ws.sc.compact_status, n_act_usize)
+                .u32(&p.n_active)
+                .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
+
+            rt.dtoh_into(&self.stream, &ws.sc.scan_status, &mut ws.host_scan_st)?;
+            check_status(&ws.host_scan_st, "compact_queue_scan_blocks")?;
+            rt.dtoh_into(&self.stream, &ws.sc.kept, &mut ws.host_kept)?;
+            std::mem::swap(&mut ws.sc.active_in, &mut ws.sc.active_out);
+            Ok(ws.host_kept[0])
+        }
+
+        fn accumulate_and_check(
+            &mut self,
+            rt: &CudaRuntime,
+            n_pixels: usize,
+            chunk_rays: usize,
+            chunk_spp: u32,
+        ) -> Result<(), McError> {
+            let ws = self
+                .ws
+                .as_mut()
+                .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+            let err_slice = ws
+                .host_ray_err
+                .get_mut(..chunk_rays)
+                .ok_or_else(|| McError::Launch("short host_ray_err buffer".into()))?;
+            rt.dtoh_into(&self.stream, &ws.sc.ray_err, err_slice)?;
+            check_status(err_slice, "grrt_woodcock_step")?;
+            rt.dtoh_into(&self.stream, &ws.sc.compact_status, err_slice)?;
+            check_status(err_slice, "compact_queue")?;
+
+            let n_px_u32 = u32::try_from(n_pixels)
+                .map_err(|_| McError::Launch("n_pixels overflows u32".into()))?;
+            let grid = n_px_u32.div_ceil(DEFAULT_BLOCK_DIM);
+            GpuLaunch::new(
+                &self.stream,
+                &self.kernels.accum,
+                &GRRT_ACCUMULATE_CHUNK_DESCRIPTOR,
+            )
+            .const_f64(&ws.rays.rad_r, chunk_rays)
+            .const_f64(&ws.rays.rad_g, chunk_rays)
+            .const_f64(&ws.rays.rad_b, chunk_rays)
+            .mut_f64(&mut ws.accum.r, n_pixels)
+            .mut_f64(&mut ws.accum.g, n_pixels)
+            .mut_f64(&mut ws.accum.b, n_pixels)
+            .u32(&n_px_u32)
+            .u32(&chunk_spp)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
+        }
+
+        fn finalize_gpu_frame(
+            &mut self,
+            rt: &CudaRuntime,
+            width: usize,
+            height: usize,
+            spp: u32,
+            n_pixels: usize,
+        ) -> Result<FrameBuffer, McError> {
+            let ws = self
+                .ws
+                .as_mut()
+                .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+            let acc_r = ws
+                .host_acc_r
+                .get_mut(..n_pixels)
+                .ok_or_else(|| McError::Launch("short host_acc_r".into()))?;
+            let acc_g = ws
+                .host_acc_g
+                .get_mut(..n_pixels)
+                .ok_or_else(|| McError::Launch("short host_acc_g".into()))?;
+            let acc_b = ws
+                .host_acc_b
+                .get_mut(..n_pixels)
+                .ok_or_else(|| McError::Launch("short host_acc_b".into()))?;
+            rt.dtoh_into(&self.stream, &ws.accum.r, acc_r)?;
+            rt.dtoh_into(&self.stream, &ws.accum.g, acc_g)?;
+            rt.dtoh_into(&self.stream, &ws.accum.b, acc_b)?;
+
+            let inv_spp = 1.0 / f64::from(spp);
+            let mut rgb = Vec::with_capacity(n_pixels);
+            let red_norm = ws
+                .host_red_norm
+                .get_mut(..n_pixels)
+                .ok_or_else(|| McError::Launch("short host_red_norm".into()))?;
+            let mut store = TallyStore::with_capacity(3);
+            let red_id = TallyId {
+                cell: 0,
+                reaction: 0,
+                energy_bin: 0,
+            };
+            for p in 0..n_pixels {
+                let r = acc_r.get(p).copied().unwrap_or(0.0) * inv_spp;
+                let g = acc_g.get(p).copied().unwrap_or(0.0) * inv_spp;
+                let b = acc_b.get(p).copied().unwrap_or(0.0) * inv_spp;
+                rgb.push([r, g, b]);
+                if let Some(dst) = red_norm.get_mut(p) {
+                    *dst = r;
+                }
+                store.track_length(&red_id, r, 1.0, 1.0);
+            }
+            rt.htod_into(&self.stream, red_norm, &mut ws.d_red_norm)?;
+            let red_channel_sum = ws
+                .reduce_ws
+                .reduce_device_tallies(rt, &self.stream, &ws.d_red_norm, n_pixels, 1)?
+                .first()
+                .copied()
+                .unwrap_or(0.0);
+            let global_red_tally = store
+                .score(&atome_mc_kernel::estimator::TallyKey::new(
+                    red_id,
+                    EstimatorKind::TrackLength,
+                ))
+                .map_or(0.0, |s| s.value);
+
+            Ok(FrameBuffer {
+                width,
+                height,
+                rgb,
+                real_collisions: 0,
+                virtual_collisions: 0,
+                boundary_events: 0,
+                horizon_absorptions: 0,
+                red_channel_sum,
+                global_red_tally,
+            })
+        }
+
+        /// Renders one frame on the live GPU using VRAM-bounded sample chunking
+        /// and batched inner-loop stepping with zero host ray allocation.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid configuration, driver errors, or
+        /// non-zero device status codes.
+        pub fn render_frame(
+            &mut self,
+            cfg: &RenderConfig,
+            medium: &SchwarzschildDiskCorona,
+            rt: &CudaRuntime,
+            exec: &GpuExecOptions,
+        ) -> Result<FrameBuffer, McError> {
+            self.render_tile(cfg, medium, rt, exec, 0, cfg.height)
+        }
+
+        /// Renders horizontal strip `[row_start, row_start + tile_height)` on
+        /// the live GPU with exact global RNG indexing (`0`-ULP identical to
+        /// [`Self::render_frame`]), enabling VRAM-bounded 18K IMAX stills.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid strip bounds, driver errors, or
+        /// non-zero device status codes.
+        pub fn render_tile(
+            &mut self,
+            cfg: &RenderConfig,
+            medium: &SchwarzschildDiskCorona,
+            rt: &CudaRuntime,
+            exec: &GpuExecOptions,
+            row_start: usize,
+            tile_height: usize,
+        ) -> Result<FrameBuffer, McError> {
+            let _ = validate_config(cfg)?;
+            if tile_height == 0 || row_start.saturating_add(tile_height) > cfg.height {
+                return Err(McError::Launch(
+                    "tile strip out of bounds for frame height".into(),
+                ));
+            }
+            let n_pixels = cfg
+                .width
+                .checked_mul(tile_height)
+                .ok_or_else(|| McError::Launch("tile pixel count overflow".into()))?;
+            let stride = u64::from(cfg.max_steps) * 4 + 16;
+            let steps_per_launch = exec.steps_per_launch.max(1);
+            let max_chunk_spp = exec.chunk_spp_override.map_or_else(
+                || auto_chunk_spp(n_pixels, cfg.spp, rt.info.total_vram_bytes),
+                |s| s.max(1).min(cfg.spp),
+            );
+            let max_chunk_rays = n_pixels
+                .checked_mul(usize::try_from(max_chunk_spp).unwrap_or(1))
+                .ok_or_else(|| McError::Launch("max_chunk_rays overflow".into()))?;
+            self.ensure_workspace(rt, n_pixels, max_chunk_rays)?;
+
+            {
+                let ws = self
+                    .ws
+                    .as_mut()
+                    .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.r)?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.g)?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.b)?;
+            }
+
+            let mut sample_offset = 0_u32;
+            while sample_offset < cfg.spp {
+                let chunk_spp = max_chunk_spp.min(cfg.spp - sample_offset);
+                let chunk_rays = n_pixels
+                    .checked_mul(usize::try_from(chunk_spp).unwrap_or(1))
+                    .ok_or_else(|| McError::Launch("chunk_rays overflow".into()))?;
+                let init_args = InitChunkArgs {
+                    cfg,
+                    row_start,
+                    tile_height,
+                    sample_offset,
+                    chunk_spp,
+                    stride,
+                };
+                self.launch_init_chunk(&init_args, n_pixels, chunk_rays)?;
+                if let Some(ws) = self.ws.as_mut() {
+                    rt.memset_zeros(&self.stream, &mut ws.sc.compact_status)?;
+                }
+
+                let mut n_active = u32::try_from(chunk_rays)
+                    .map_err(|_| McError::Launch("chunk_rays overflows u32".into()))?;
+                let mut done_steps = 0_u32;
+                while done_steps < cfg.max_steps && n_active > 0 {
+                    let sub_steps = steps_per_launch.min(cfg.max_steps - done_steps);
+                    let step_args = StepChunkArgs {
+                        medium,
+                        chunk_rays,
+                        n_active,
+                        sub_steps,
+                        stride,
+                    };
+                    n_active = self.launch_step_and_compact(rt, &step_args)?;
+                    done_steps = done_steps.saturating_add(sub_steps);
+                }
+
+                self.accumulate_and_check(rt, n_pixels, chunk_rays, chunk_spp)?;
+                sample_offset = sample_offset.saturating_add(chunk_spp);
+            }
+
+            self.finalize_gpu_frame(rt, cfg.width, tile_height, cfg.spp, n_pixels)
+        }
+    }
+
+    /// Convenience wrapper rendering one frame with default [`GpuExecOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McError`] on invalid dimensions, `NVRTC` compilation failure,
+    /// device execution error, or non-zero kernel status codes.
+    pub fn render_frame_cuda_gpu(
+        cfg: &RenderConfig,
+        medium: &SchwarzschildDiskCorona,
+        rt: &CudaRuntime,
+        cache: &PtxDiskCache,
+    ) -> Result<FrameBuffer, McError> {
+        let mut renderer = GpuRenderer::new(rt, cache)?;
+        renderer.render_frame(cfg, medium, rt, &GpuExecOptions::default())
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub use live::{GpuRenderer, render_frame_cuda_gpu};
+
+// - tests section                                                                    - //
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atome_mc_cuda::launch::{parse_cu_entry_points, strip_cu_comments};
+    use atome_mc_kernel::error::McError;
+
+    #[test]
+    fn grrt_woodcock_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+        assert!(
+            !GRRT_WOODCOCK_SRC
+                .lines()
+                .any(|l| l.trim_start().starts_with("#include")),
+            "grrt_woodcock.cu must be header-free"
+        );
+        let stripped = strip_cu_comments(GRRT_WOODCOCK_SRC);
+        assert!(
+            !stripped.contains("atomicAdd"),
+            "grrt_woodcock.cu must not use atomicAdd"
+        );
+        let faial_open = GRRT_WOODCOCK_SRC.matches("/*@").count();
+        let faial_close = GRRT_WOODCOCK_SRC.matches("@*/").count();
+        assert_eq!(faial_open, faial_close);
+        assert!(faial_open >= 3);
+
+        let parsed = parse_cu_entry_points(GRRT_WOODCOCK_SRC)?;
+        assert_eq!(parsed.len(), GRRT_DESCRIPTORS.len());
+        for ((name, params), desc) in parsed.iter().zip(&GRRT_DESCRIPTORS) {
+            assert_eq!(name, desc.name);
+            assert_eq!(params.as_slice(), desc.params);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_chunk_spp_bounds_vram_and_handles_edges() {
+        assert_eq!(auto_chunk_spp(0, 16, 24_000_000_000), 1);
+        assert_eq!(auto_chunk_spp(1920 * 1080, 256, 24_000_000_000), 11);
+        assert_eq!(auto_chunk_spp(3840 * 2160, 512, 96_000_000_000), 2);
+        assert_eq!(auto_chunk_spp(512 * 384, 8, 24_000_000_000), 8);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test logs graceful skips and CPU vs GPU parity metrics"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "live GPU parity test checks chunks, batching, remainder, and tiles"
+    )]
+    #[test]
+    fn gpu_grrt_woodcock_matches_cpu_parity() -> Result<(), McError> {
+        use crate::medium::SchwarzschildDiskCorona;
+        use crate::ppm::{encode_ppm_p6, sha256_hex};
+        use crate::render::{
+            FrameBuffer, RenderConfig, compare_frames_ulp, render_frame_cpu,
+        };
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_grrt_woodcock_matches_cpu_parity: GPU required but absent"
+            );
+            eprintln!("[gpu-test] gpu_grrt_woodcock_matches_cpu_parity: skipped");
+            return Ok(());
+        }
+        let rt = match CudaRuntime::try_init(0) {
+            Ok(rt) => rt,
+            Err(e) => {
+                assert!(
+                    !require,
+                    "gpu_grrt_woodcock_matches_cpu_parity: init failed: {e}"
+                );
+                eprintln!("[gpu-test] gpu_grrt_woodcock_matches_cpu_parity: skipped");
+                return Ok(());
+            }
+        };
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_gpu_tests");
+        let medium = SchwarzschildDiskCorona::default();
+        let cfg = RenderConfig {
+            width: 16,
+            height: 12,
+            spp: 4,
+            max_steps: 384,
+            ..RenderConfig::default()
+        };
+        let cpu = render_frame_cpu(&cfg, &medium)?;
+        let mut renderer = GpuRenderer::new(&rt, &cache)?;
+        let g_s1 = renderer.render_frame(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 1,
+                chunk_spp_override: Some(4),
+            },
+        )?;
+        let g_s16 = renderer.render_frame(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(4),
+            },
+        )?;
+        let g_chunk = renderer.render_frame(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+        )?;
+        let g_chunk_rep = renderer.render_frame(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+        )?;
+
+        let batch_det = compare_frames_ulp(&g_s1, &g_s16)?;
+        assert_eq!(batch_det.max_ulp_diff, 0);
+        assert_eq!(batch_det.mismatched_channels, 0);
+        let det = compare_frames_ulp(&g_chunk, &g_chunk_rep)?;
+        assert_eq!(det.max_ulp_diff, 0);
+        assert_eq!(det.mismatched_channels, 0);
+        let chunk_assoc = compare_frames_ulp(&g_s16, &g_chunk)?;
+        assert!(chunk_assoc.max_abs_diff <= 1.0e-12);
+
+        let cpu_sha = sha256_hex(&encode_ppm_p6(&cpu));
+        let gpu_sha = sha256_hex(&encode_ppm_p6(&g_chunk));
+        assert_eq!(gpu_sha, sha256_hex(&encode_ppm_p6(&g_chunk_rep)));
+        let cmp = compare_frames_ulp(&cpu, &g_chunk)?;
+        eprintln!(
+            "ASTRO_GPU_DEVICE={} ({})",
+            rt.info.name,
+            rt.info.arch.sm_tag()
+        );
+        eprintln!("CPU_PPM_SHA256={cpu_sha}");
+        eprintln!("GPU_PPM_SHA256={gpu_sha}");
+        eprintln!("CPU_RED_BITS=0x{:016x}", cpu.red_channel_sum.to_bits());
+        eprintln!("GPU_RED_BITS=0x{:016x}", g_chunk.red_channel_sum.to_bits());
+        eprintln!(
+            "PARITY max_ulp={} mismatched={} max_abs_diff={:.3e} chunk_diff={:.3e}",
+            cmp.max_ulp_diff,
+            cmp.mismatched_channels,
+            cmp.max_abs_diff,
+            chunk_assoc.max_abs_diff
+        );
+        for px in &g_chunk.rgb {
+            assert!(px[0].is_finite() && px[1].is_finite() && px[2].is_finite());
+        }
+        assert!(cmp.max_abs_diff <= 1.0e-9);
+
+        // Exercise a non-dividing remainder chunk (spp = 5 -> 3 + 2).
+        let rem_cfg = RenderConfig {
+            width: 16,
+            height: 12,
+            spp: 5,
+            max_steps: 384,
+            ..RenderConfig::default()
+        };
+        let rem_cpu = render_frame_cpu(&rem_cfg, &medium)?;
+        let rem_gpu = renderer.render_frame(
+            &rem_cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(3),
+            },
+        )?;
+        let rem_cmp = compare_frames_ulp(&rem_cpu, &rem_gpu)?;
+        eprintln!(
+            "REMAINDER_PARITY spp=5(3+2) max_ulp={} max_abs_diff={:.3e}",
+            rem_cmp.max_ulp_diff, rem_cmp.max_abs_diff
+        );
+        for px in &rem_gpu.rgb {
+            assert!(px[0].is_finite() && px[1].is_finite() && px[2].is_finite());
+        }
+        assert!(rem_cmp.max_abs_diff <= 1.0e-9);
+
+        // Verify 0-ULP bit-identity between untiled and 2-strip tiled GPU renders.
+        let top = renderer.render_tile(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+            0,
+            6,
+        )?;
+        let bot = renderer.render_tile(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+            6,
+            6,
+        )?;
+        let mut tiled_rgb = Vec::with_capacity(cfg.width * cfg.height);
+        tiled_rgb.extend_from_slice(&top.rgb);
+        tiled_rgb.extend_from_slice(&bot.rgb);
+        let tiled = FrameBuffer {
+            rgb: tiled_rgb,
+            ..g_chunk.clone()
+        };
+        let tile_cmp = compare_frames_ulp(&g_chunk, &tiled)?;
+        assert_eq!(tile_cmp.max_ulp_diff, 0);
+        assert_eq!(tile_cmp.mismatched_channels, 0);
+        Ok(())
+    }
+}

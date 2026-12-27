@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: MIT
+
+# - package section                                                                  - #
+
+[package]
+name = "atome-astro-galaxy"
+description = "Deterministic Barnes-Hut and direct N-body galaxy dynamics engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[[bin]]
+name = "atome-galaxy"
+path = "src/main.rs"
+doc = false
+
+
+# - features section                                                                 - #
+
+[features]
+default = []
+cuda = ["atome-mc-cuda/cuda", "atome-astro-rt/cuda"]
+
+
+# - dependencies section                                                             - #
+
+[dependencies]
+atome-mc-kernel.workspace = true
+atome-mc-cuda.workspace = true
+atome-astro-rt.workspace = true
+sha2.workspace = true
+
+
+# - lints section                                                                    - #
+
+[lints]
+workspace = true

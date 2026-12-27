@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MIT
+# CI workflow for atome-astro — mirrors atome-mc quality, opgraph & Faial gates.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_ENCODED_RUSTFLAGS: "-Dwarnings"
+
+jobs:
+  fast-checks:
+    name: fmt / style / clippy / rustdoc / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: ../atome-mc
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: make fmt-check rust-style cuda-style clippy doc-check cuda-check test
+
+  opgraph:
+    name: C++20 host emulation & 0-ULP CPU<->CUDA parity
+    runs-on: ubuntu-latest
+    env:
+      ATOME_REQUIRE_CXX: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: ../atome-mc
+      - name: Install clang++ (C++20)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - uses: dtolnay/rust-toolchain@stable
+      - run: make opgraph
+
+  faial-drf:
+    name: Faial static CUDA DRF verification (grrt_woodcock.cu + galaxy_nbody.cu)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/atome-project/faial-drf:2026.12
+    env:
+      ATOME_REQUIRE_FAIAL: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - run: make faial-drf
+
+  ci-gate:
+    name: CI Gate
+    needs: [fast-checks, opgraph, faial-drf]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all required jobs succeeded
+        run: |
+          test "${{ needs.fast-checks.result }}" = "success"
+          test "${{ needs.opgraph.result }}" = "success"
+          test "${{ needs.faial-drf.result }}" = "success"

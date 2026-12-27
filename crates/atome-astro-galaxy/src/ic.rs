@@ -1,0 +1,887 @@
+// SPDX-License-Identifier: MIT
+
+//! # Deterministic initial-condition generators for galaxy dynamics
+//!
+//! All generators allocate disjoint counter streams via [`StreamAllocator`]
+//! and [`SplitMix64`] so identical seeds reproduce bit-identical states across
+//! runs and platforms.
+
+use std::f64::consts::{PI, TAU};
+
+use atome_mc_kernel::error::McError;
+use atome_mc_kernel::rng::{Allocate, CounterRng, SplitMix64, StreamAllocator};
+
+use crate::types::{GalaxyState, ParticleKind};
+
+// - configuration section                                                            - //
+
+/// Supported deterministic initial-condition presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GalaxyPreset {
+    /// Multi-component disk galaxy with SMBH, bulge, spiral arms, gas, and halo.
+    IsolatedSpiral,
+    /// Two tilted spiral galaxies on a prograde bound encounter orbit.
+    MajorMerger,
+    /// Virialized isotropic Plummer sphere (`2K / |W| ~ 1`).
+    PlummerSphere,
+}
+
+/// Configuration passed to [`generate_galaxy`].
+#[derive(Debug, Clone, Copy)]
+pub struct GalaxyIcConfig {
+    /// Physical galaxy preset to construct.
+    pub preset: GalaxyPreset,
+    /// Total particle count (must be strictly positive).
+    pub n_particles: usize,
+    /// Master deterministic PRNG seed.
+    pub seed: u64,
+}
+
+// - internal helpers section                                                         - //
+
+/// Allocates an empty `GalaxyState` with capacity for `n` particles.
+fn empty_state(n: usize) -> GalaxyState {
+    GalaxyState {
+        x: Vec::with_capacity(n),
+        y: Vec::with_capacity(n),
+        z: Vec::with_capacity(n),
+        vx: Vec::with_capacity(n),
+        vy: Vec::with_capacity(n),
+        vz: Vec::with_capacity(n),
+        ax: Vec::with_capacity(n),
+        ay: Vec::with_capacity(n),
+        az: Vec::with_capacity(n),
+        pot: Vec::with_capacity(n),
+        mass: Vec::with_capacity(n),
+        kind: Vec::with_capacity(n),
+        temp_k: Vec::with_capacity(n),
+        lum: Vec::with_capacity(n),
+        time: 0.0,
+    }
+}
+
+/// Packed attributes for appending one particle into a `GalaxyState`.
+#[derive(Clone, Copy)]
+struct ParticleInit {
+    pos: [f64; 3],
+    vel: [f64; 3],
+    mass: f64,
+    kind: ParticleKind,
+    temp_k: f64,
+    lum: f64,
+}
+
+/// Appends one particle with zeroed initial acceleration and potential.
+fn push_particle(state: &mut GalaxyState, p: ParticleInit) {
+    state.x.push(p.pos[0]);
+    state.y.push(p.pos[1]);
+    state.z.push(p.pos[2]);
+    state.vx.push(p.vel[0]);
+    state.vy.push(p.vel[1]);
+    state.vz.push(p.vel[2]);
+    state.ax.push(0.0);
+    state.ay.push(0.0);
+    state.az.push(0.0);
+    state.pot.push(0.0);
+    state.mass.push(p.mass);
+    state.kind.push(p.kind);
+    state.temp_k.push(p.temp_k);
+    state.lum.push(p.lum);
+}
+
+/// Shifts positions and velocities so the center of mass and momentum vanish.
+fn recenter_com(state: &mut GalaxyState) {
+    let mut total_m = 0.0_f64;
+    let mut com = [0.0_f64; 3];
+    let mut mom = [0.0_f64; 3];
+    for i in 0..state.len() {
+        let (Some(&m), Some(&x), Some(&y), Some(&z), Some(&vx), Some(&vy), Some(&vz)) = (
+            state.mass.get(i),
+            state.x.get(i),
+            state.y.get(i),
+            state.z.get(i),
+            state.vx.get(i),
+            state.vy.get(i),
+            state.vz.get(i),
+        ) else {
+            break;
+        };
+        total_m += m;
+        com[0] += m * x;
+        com[1] += m * y;
+        com[2] += m * z;
+        mom[0] += m * vx;
+        mom[1] += m * vy;
+        mom[2] += m * vz;
+    }
+    if total_m <= 0.0 {
+        return;
+    }
+    let inv_m = 1.0 / total_m;
+    let cx = com[0] * inv_m;
+    let cy = com[1] * inv_m;
+    let cz = com[2] * inv_m;
+    let cvx = mom[0] * inv_m;
+    let cvy = mom[1] * inv_m;
+    let cvz = mom[2] * inv_m;
+    for v in &mut state.x {
+        *v -= cx;
+    }
+    for v in &mut state.y {
+        *v -= cy;
+    }
+    for v in &mut state.z {
+        *v -= cz;
+    }
+    for v in &mut state.vx {
+        *v -= cvx;
+    }
+    for v in &mut state.vy {
+        *v -= cvy;
+    }
+    for v in &mut state.vz {
+        *v -= cvz;
+    }
+}
+
+/// Samples a standard normal variate via the Box-Muller transform.
+fn sample_normal(rng: &mut SplitMix64) -> Result<f64, McError> {
+    let u1 = rng.next_f64()?.max(1.0e-12);
+    let u2 = rng.next_f64()?;
+    let rad = (-2.0 * u1.ln()).max(0.0).sqrt();
+    Ok(rad * (TAU * u2).cos())
+}
+
+/// Rotates a 3D vector around the `x` axis then the `z` axis.
+fn rotate_xz(v: [f64; 3], rx: f64, rz: f64) -> [f64; 3] {
+    let (sx, cx) = rx.sin_cos();
+    let (sz, cz) = rz.sin_cos();
+    let y1 = cx * v[1] - sx * v[2];
+    let z1 = sx * v[1] + cx * v[2];
+    let x2 = cz * v[0] - sz * y1;
+    let y2 = sz * v[0] + cz * y1;
+    [x2, y2, z1]
+}
+
+/// Converts a `usize` count into `f64` without `as` casts.
+fn usize_to_f64(n: usize) -> Result<f64, McError> {
+    let u = u32::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u32::MAX".into()))?;
+    Ok(f64::from(u))
+}
+
+/// Samples an isotropic unit vector using two uniform draws.
+fn sample_unit_sphere(u_cos: f64, u_phi: f64) -> [f64; 3] {
+    let cz = 1.0 - 2.0 * u_cos;
+    let sz = (1.0 - cz * cz).max(0.0).sqrt();
+    let phi = TAU * u_phi;
+    [sz * phi.cos(), sz * phi.sin(), cz]
+}
+
+// - spiral model helpers section                                                     - //
+
+/// Structural masses and scale lengths for a multi-component spiral galaxy.
+struct SpiralModel {
+    m_smbh: f64,
+    m_bulge: f64,
+    a_bulge: f64,
+    m_disk: f64,
+    r_disk: f64,
+    m_gas: f64,
+    m_halo: f64,
+    r_halo_core: f64,
+    r_halo_max: f64,
+    softening: f64,
+}
+
+impl SpiralModel {
+    /// Returns the default Milky-Way-like normalized spiral model.
+    fn standard() -> Self {
+        Self {
+            m_smbh: 0.03,
+            m_bulge: 0.17,
+            a_bulge: 0.55,
+            m_disk: 0.30,
+            r_disk: 2.2,
+            m_gas: 0.05,
+            m_halo: 1.45,
+            r_halo_core: 1.4,
+            r_halo_max: 11.5,
+            softening: 0.08,
+        }
+    }
+
+    /// Enclosed mass inside spherical radius `r` (pseudo-isothermal halo).
+    fn enclosed_mass(&self, r: f64) -> f64 {
+        let rb = r + self.a_bulge;
+        let bulge = self.m_bulge * (r * r) / (rb * rb);
+        let x_d = r / self.r_disk;
+        let disk = (self.m_disk + self.m_gas) * (1.0 - (1.0 + x_d) * (-x_d).exp());
+        let rc = self.r_halo_core;
+        let halo_norm = self.r_halo_max - rc * (self.r_halo_max / rc).atan();
+        let r_h = r.min(self.r_halo_max);
+        let halo = self.m_halo * (r_h - rc * (r_h / rc).atan()) / halo_norm;
+        self.m_smbh + bulge + disk + halo
+    }
+
+    /// Circular velocity balancing the analytic enclosed mass at radius `r`.
+    fn v_circ(&self, r: f64) -> f64 {
+        let r_eff = r.hypot(self.softening);
+        (self.enclosed_mass(r) / r_eff).sqrt()
+    }
+}
+
+/// Samples radius from the pseudo-isothermal halo profile `rho ~ 1/(r^2+rc^2)`.
+fn sample_halo_radius(u: f64, rc: f64, r_max: f64) -> f64 {
+    let target = u.clamp(1.0e-6, 0.999_999) * (r_max - rc * (r_max / rc).atan());
+    let mut lo = 0.0_f64;
+    let mut hi = r_max;
+    for _ in 0..28 {
+        let mid = f64::midpoint(lo, hi);
+        let f_mid = mid - rc * (mid / rc).atan();
+        if f_mid < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+/// Samples radius from a 2D exponential disk CDF `1 - (1 + x) exp(-x)`.
+fn sample_exp_disk_radius(u: f64, scale_r: f64) -> f64 {
+    let target = u.clamp(1.0e-6, 0.999_5);
+    let mut lo = 0.0_f64;
+    let mut hi = 12.0_f64;
+    for _ in 0..28 {
+        let mid = f64::midpoint(lo, hi);
+        let cdf = 1.0 - (1.0 + mid) * (-mid).exp();
+        if cdf < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi) * scale_r
+}
+
+/// Samples radius from a Hernquist bulge profile `M(r) ~ r^2 / (r + a)^2`.
+fn sample_hernquist_radius(u: f64, a: f64) -> f64 {
+    let sr = u.clamp(1.0e-8, 0.96).sqrt();
+    a * sr / (1.0 - sr)
+}
+
+/// Frame and scaling parameters for placing one spiral galaxy component.
+struct GalaxyFrame<'a> {
+    model: &'a SpiralModel,
+    alloc: &'a StreamAllocator,
+    seed: u64,
+    batch: u64,
+    v_scale: f64,
+    incl_x: f64,
+    incl_z: f64,
+    offset: [f64; 3],
+    vel_off: [f64; 3],
+}
+
+impl GalaxyFrame<'_> {
+    /// Transforms local position/velocity into the frame and appends one body.
+    fn push_local(
+        &self,
+        state: &mut GalaxyState,
+        pos_l: [f64; 3],
+        vel_l: [f64; 3],
+        mass: f64,
+        kind: ParticleKind,
+        optics: (f64, f64),
+    ) {
+        let pr = rotate_xz(pos_l, self.incl_x, self.incl_z);
+        let vr = rotate_xz(vel_l, self.incl_x, self.incl_z);
+        push_particle(
+            state,
+            ParticleInit {
+                pos: [
+                    pr[0] + self.offset[0],
+                    pr[1] + self.offset[1],
+                    pr[2] + self.offset[2],
+                ],
+                vel: [
+                    vr[0] + self.vel_off[0],
+                    vr[1] + self.vel_off[1],
+                    vr[2] + self.vel_off[2],
+                ],
+                mass,
+                kind,
+                temp_k: optics.0,
+                lum: optics.1,
+            },
+        );
+    }
+}
+
+/// Appends warm spheroidal bulge stars for one spiral galaxy.
+fn append_bulge(
+    state: &mut GalaxyState,
+    frame: &GalaxyFrame<'_>,
+    count: usize,
+    mass_i: f64,
+    idx: &mut u64,
+) -> Result<(), McError> {
+    for _ in 0..count {
+        let range = frame.alloc.allocate(frame.batch, *idx)?;
+        let mut rng = SplitMix64::from_range(frame.seed, &range)?;
+        let r = sample_hernquist_radius(rng.next_f64()?, frame.model.a_bulge);
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        let sigma = frame.model.v_circ(r) * 0.52 * frame.v_scale;
+        let pos_l = [r * dir[0], r * dir[1], 0.85 * r * dir[2]];
+        let vel_l = [
+            sigma * sample_normal(&mut rng)?,
+            sigma * sample_normal(&mut rng)?,
+            sigma * sample_normal(&mut rng)?,
+        ];
+        let temp_k = 3_400.0 + 1_900.0 * rng.next_f64()?;
+        let lum = 0.7 + 1.1 * rng.next_f64()?;
+        frame.push_local(
+            state,
+            pos_l,
+            vel_l,
+            mass_i,
+            ParticleKind::Bulge,
+            (temp_k, lum),
+        );
+        *idx += 1;
+    }
+    Ok(())
+}
+
+/// Appends rotation-supported spiral disk stars for one spiral galaxy.
+fn append_disk(
+    state: &mut GalaxyState,
+    frame: &GalaxyFrame<'_>,
+    count: usize,
+    mass_i: f64,
+    idx: &mut u64,
+) -> Result<(), McError> {
+    for k in 0..count {
+        let range = frame.alloc.allocate(frame.batch, *idx)?;
+        let mut rng = SplitMix64::from_range(frame.seed, &range)?;
+        let r = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk).max(0.25);
+        let arm = if k % 2 == 0 { 0.0 } else { PI };
+        let spiral_phi = ((r + 0.55) / 0.55).ln() * 2.35 + arm;
+        let in_arm = rng.next_f64()? < 0.65;
+        let spread = if in_arm { 0.34 } else { 1.35 };
+        let phi = spiral_phi + spread * sample_normal(&mut rng)?;
+        let z = (0.08 + 0.018 * r) * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let pos_l = [r * cp, r * sp, z];
+
+        let vc = frame.model.v_circ(r.hypot(z)) * frame.v_scale;
+        let sigma_r = 0.09 * vc;
+        let sigma_z = 0.05 * vc;
+        let v_phi = (vc * vc - 0.5 * sigma_r * sigma_r).max(0.0).sqrt();
+        let v_r = sigma_r * sample_normal(&mut rng)?;
+        let vel_l = [
+            v_r * cp - v_phi * sp,
+            v_r * sp + v_phi * cp,
+            sigma_z * sample_normal(&mut rng)?,
+        ];
+        let (temp_k, lum) =
+            sample_stellar_spectrum(rng.next_f64()?, in_arm, r / frame.model.r_disk);
+        frame.push_local(
+            state,
+            pos_l,
+            vel_l,
+            mass_i,
+            ParticleKind::DiskStar,
+            (temp_k, lum),
+        );
+        *idx += 1;
+    }
+    Ok(())
+}
+
+/// Appends star-forming gas nebula knots along the spiral arms.
+fn append_gas(
+    state: &mut GalaxyState,
+    frame: &GalaxyFrame<'_>,
+    count: usize,
+    mass_i: f64,
+    idx: &mut u64,
+) -> Result<(), McError> {
+    for k in 0..count {
+        let range = frame.alloc.allocate(frame.batch, *idx)?;
+        let mut rng = SplitMix64::from_range(frame.seed, &range)?;
+        let r =
+            sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk * 1.05).max(0.45);
+        let arm = if k % 2 == 0 { 0.0 } else { PI };
+        let spiral_phi = ((r + 0.55) / 0.55).ln() * 2.35 + arm;
+        let phi = spiral_phi + 0.20 * sample_normal(&mut rng)?;
+        let z = (0.04 + 0.008 * r) * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let pos_l = [r * cp, r * sp, z];
+        let vc = frame.model.v_circ(r.hypot(z)) * frame.v_scale;
+        let v_r = 0.03 * vc * sample_normal(&mut rng)?;
+        let vel_l = [
+            v_r * cp - vc * sp,
+            v_r * sp + vc * cp,
+            0.02 * vc * sample_normal(&mut rng)?,
+        ];
+        let temp_k = 11_000.0 + 17_000.0 * rng.next_f64()?;
+        let lum = 1.4 + 2.2 * rng.next_f64()?;
+        frame.push_local(
+            state,
+            pos_l,
+            vel_l,
+            mass_i,
+            ParticleKind::GasNebula,
+            (temp_k, lum),
+        );
+        *idx += 1;
+    }
+    Ok(())
+}
+
+/// Appends collisionless dark-matter halo particles for one spiral galaxy.
+fn append_halo(
+    state: &mut GalaxyState,
+    frame: &GalaxyFrame<'_>,
+    count: usize,
+    mass_i: f64,
+    idx: &mut u64,
+) -> Result<(), McError> {
+    for _ in 0..count {
+        let range = frame.alloc.allocate(frame.batch, *idx)?;
+        let mut rng = SplitMix64::from_range(frame.seed, &range)?;
+        let r = sample_halo_radius(
+            rng.next_f64()?,
+            frame.model.r_halo_core,
+            frame.model.r_halo_max,
+        );
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        let sigma = frame.model.v_circ(r) * 0.62 * frame.v_scale;
+        let pos_l = [r * dir[0], r * dir[1], r * dir[2]];
+        let vel_l = [
+            sigma * sample_normal(&mut rng)?,
+            sigma * sample_normal(&mut rng)?,
+            sigma * sample_normal(&mut rng)?,
+        ];
+        frame.push_local(
+            state,
+            pos_l,
+            vel_l,
+            mass_i,
+            ParticleKind::DarkMatter,
+            (0.0, 0.0),
+        );
+        *idx += 1;
+    }
+    Ok(())
+}
+
+/// Placement and scaling parameters for constructing one spiral galaxy.
+#[derive(Clone, Copy)]
+struct SpiralPlacement {
+    n_total: usize,
+    seed: u64,
+    batch: u64,
+    mass_scale: f64,
+    incl_x: f64,
+    incl_z: f64,
+    offset: [f64; 3],
+    vel_off: [f64; 3],
+}
+
+/// Appends one complete spiral galaxy configured by `spec`.
+fn append_spiral_galaxy(
+    state: &mut GalaxyState,
+    spec: SpiralPlacement,
+) -> Result<(), McError> {
+    if spec.n_total == 0 {
+        return Ok(());
+    }
+    let model = SpiralModel::standard();
+    let n_u64 = u64::try_from(spec.n_total)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let (n_smbh, n_bulge, n_disk, n_gas, n_halo) = split_spiral_counts(spec.n_total);
+    let unit_mass = |count: usize, total: f64| -> Result<f64, McError> {
+        if count > 0 {
+            Ok(spec.mass_scale * total / usize_to_f64(count)?)
+        } else {
+            Ok(0.0)
+        }
+    };
+    let m_bulge_i = unit_mass(n_bulge, model.m_bulge)?;
+    let m_disk_i = unit_mass(n_disk, model.m_disk)?;
+    let m_gas_i = unit_mass(n_gas, model.m_gas)?;
+    let m_halo_i = unit_mass(n_halo, model.m_halo)?;
+    let frame = GalaxyFrame {
+        model: &model,
+        alloc: &alloc,
+        seed: spec.seed,
+        batch: spec.batch,
+        v_scale: spec.mass_scale.sqrt(),
+        incl_x: spec.incl_x,
+        incl_z: spec.incl_z,
+        offset: spec.offset,
+        vel_off: spec.vel_off,
+    };
+    let mut idx = 0_u64;
+    if n_smbh > 0 {
+        push_particle(
+            state,
+            ParticleInit {
+                pos: spec.offset,
+                vel: spec.vel_off,
+                mass: spec.mass_scale * model.m_smbh,
+                kind: ParticleKind::Smbh,
+                temp_k: 50_000.0,
+                lum: 12.0,
+            },
+        );
+        idx += 1;
+    }
+    append_bulge(state, &frame, n_bulge, m_bulge_i, &mut idx)?;
+    append_disk(state, &frame, n_disk, m_disk_i, &mut idx)?;
+    append_gas(state, &frame, n_gas, m_gas_i, &mut idx)?;
+    append_halo(state, &frame, n_halo, m_halo_i, &mut idx)?;
+    Ok(())
+}
+
+/// Splits `n_total` across `(smbh, bulge, disk, gas, halo)`.
+fn split_spiral_counts(n_total: usize) -> (usize, usize, usize, usize, usize) {
+    if n_total < 16 {
+        let n_smbh = usize::from(n_total >= 4);
+        let rem = n_total - n_smbh;
+        let n_halo = rem / 4;
+        let n_disk = rem - n_halo;
+        return (n_smbh, 0, n_disk, 0, n_halo);
+    }
+    let n_smbh = 1;
+    let rem = n_total - n_smbh;
+    let n_bulge = rem * 14 / 100;
+    let n_gas = rem * 14 / 100;
+    let n_halo = rem * 30 / 100;
+    let n_disk = rem - n_bulge - n_gas - n_halo;
+    (n_smbh, n_bulge, n_disk, n_gas, n_halo)
+}
+
+/// Maps a uniform draw to realistic O/B/A/F/G/K/M temperature and luminosity.
+fn sample_stellar_spectrum(u: f64, in_arm: bool, r_norm: f64) -> (f64, f64) {
+    if in_arm && u < 0.28 {
+        (
+            15_000.0 + 13_000.0 * (u / 0.28),
+            2.0 + 2.4 * r_norm.min(1.5),
+        )
+    } else if u < 0.55 {
+        (6_200.0 + 3_200.0 * u, 1.0 + 0.9 * (1.0 - u))
+    } else if u < 0.80 {
+        (4_800.0 + 1_400.0 * u, 0.7 + 0.5 * (1.0 - u))
+    } else {
+        (3_100.0 + 1_100.0 * u, 0.4 + 0.4 * (1.0 - u))
+    }
+}
+
+// - preset generators section                                                        - //
+
+/// Generates a virialized isotropic Plummer sphere (`a = 1`, `M = 1`).
+fn generate_plummer(n: usize, seed: u64) -> Result<GalaxyState, McError> {
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let m_i = 1.0 / usize_to_f64(n)?;
+    let alloc = StreamAllocator::new(32, n_u64)?;
+    let mut state = empty_state(n);
+    let a = 1.0_f64;
+
+    for i in 0..n_u64 {
+        let range = alloc.allocate(0, i)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let u_r = rng.next_f64()?.clamp(1.0e-8, 0.992);
+        let inv_u23 = ((-2.0 / 3.0) * u_r.ln()).exp();
+        let r = a / (inv_u23 - 1.0).max(1.0e-12).sqrt();
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        let v_esc = (2.0 / r.hypot(a)).sqrt();
+
+        // Aarseth (1974) rejection sampling for q = v / v_esc.
+        let mut q = 0.4_f64;
+        for _ in 0..12 {
+            let cand = rng.next_f64()?;
+            let test = rng.next_f64()?;
+            let q2 = cand * cand;
+            let omq2 = (1.0 - q2).max(0.0);
+            let pdf = q2 * omq2 * omq2 * omq2 * omq2.sqrt();
+            if 0.1 * test <= pdf {
+                q = cand;
+                break;
+            }
+        }
+        let vmag = q * v_esc;
+        let vdir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        let temp_k = 3_900.0 + 3_400.0 * rng.next_f64()?;
+        let lum = 0.6 + 1.2 * rng.next_f64()?;
+        push_particle(
+            &mut state,
+            ParticleInit {
+                pos: [r * dir[0], r * dir[1], r * dir[2]],
+                vel: [vmag * vdir[0], vmag * vdir[1], vmag * vdir[2]],
+                mass: m_i,
+                kind: ParticleKind::Bulge,
+                temp_k,
+                lum,
+            },
+        );
+    }
+    recenter_com(&mut state);
+    Ok(state)
+}
+
+// - public api section                                                               - //
+
+/// Generates a deterministic galaxy initial condition for the requested preset.
+///
+/// # Errors
+///
+/// Returns [`McError::Rng`] when `n_particles == 0`, exceeds `u32::MAX`, or
+/// counter-space allocation fails.
+pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
+    if cfg.n_particles == 0 {
+        return Err(McError::Rng("n_particles must be strictly positive".into()));
+    }
+    let _ = usize_to_f64(cfg.n_particles)?;
+    let mut state = match cfg.preset {
+        GalaxyPreset::PlummerSphere => generate_plummer(cfg.n_particles, cfg.seed)?,
+        GalaxyPreset::IsolatedSpiral => {
+            let mut s = empty_state(cfg.n_particles);
+            append_spiral_galaxy(
+                &mut s,
+                SpiralPlacement {
+                    n_total: cfg.n_particles,
+                    seed: cfg.seed,
+                    batch: 0,
+                    mass_scale: 1.0,
+                    incl_x: 0.0,
+                    incl_z: 0.0,
+                    offset: [0.0, 0.0, 0.0],
+                    vel_off: [0.0, 0.0, 0.0],
+                },
+            )?;
+            recenter_com(&mut s);
+            s
+        }
+        GalaxyPreset::MajorMerger => {
+            let n1 = (cfg.n_particles / 2).max(1);
+            let n2 = cfg.n_particles.saturating_sub(n1);
+            let mut s = empty_state(cfg.n_particles);
+            append_spiral_galaxy(
+                &mut s,
+                SpiralPlacement {
+                    n_total: n1,
+                    seed: cfg.seed,
+                    batch: 0,
+                    mass_scale: 1.0,
+                    incl_x: 0.35,
+                    incl_z: 0.25,
+                    offset: [-3.6, -1.6, -0.45],
+                    vel_off: [0.24, 0.16, 0.02],
+                },
+            )?;
+            if n2 > 0 {
+                append_spiral_galaxy(
+                    &mut s,
+                    SpiralPlacement {
+                        n_total: n2,
+                        seed: cfg.seed,
+                        batch: 1,
+                        mass_scale: 0.85,
+                        incl_x: -0.55,
+                        incl_z: -0.80,
+                        offset: [3.6, 1.6, 0.45],
+                        vel_off: [-0.24, -0.16, -0.02],
+                    },
+                )?;
+            }
+            recenter_com(&mut s);
+            s
+        }
+    };
+    state.time = 0.0;
+    Ok(state)
+}
+
+/// Generates the 0-ULP cross-language parity cluster shared with CUDA and C++20.
+///
+/// Uses `StreamAllocator::new(16, n)` with `SplitMix64::from_range(seed, &range)`
+/// and six uniform draws per particle without `cbrt`, `powf`, or `atan2`.
+///
+/// # Errors
+///
+/// Returns [`McError::Rng`] when `n == 0`, `n > u32::MAX`, or stream allocation
+/// fails.
+pub fn generate_parity_cluster(n: usize, seed: u64) -> Result<GalaxyState, McError> {
+    if n == 0 {
+        return Err(McError::Rng(
+            "parity cluster particle count must be positive".into(),
+        ));
+    }
+    let n_u32 = u32::try_from(n)
+        .map_err(|_| McError::Rng("parity cluster count exceeds u32::MAX".into()))?;
+    let n_u64 = u64::from(n_u32);
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let m_i = 1.0 / f64::from(n_u32);
+    let mut state = empty_state(n);
+
+    for i in 0..n_u64 {
+        let range = alloc.allocate(0, i)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let u1 = rng.next_f64()?;
+        let u2 = rng.next_f64()?;
+        let u3 = rng.next_f64()?;
+        let u4 = rng.next_f64()?;
+        let u5 = rng.next_f64()?;
+        let u6 = rng.next_f64()?;
+
+        let sr = u1.sqrt();
+        let r = 1.2 * sr / (1.0 - 0.90 * sr);
+        let cz = 1.0 - 2.0 * u2;
+        let sz = (1.0 - cz * cz).max(0.0).sqrt();
+        let phi = TAU * u3;
+        let x = r * sz * phi.cos();
+        let y = r * sz * phi.sin();
+        let z = r * cz;
+
+        let v_circ = (1.0 / (r + 1.2)).sqrt() * 0.45;
+        let vcz = 1.0 - 2.0 * u4;
+        let vsz = (1.0 - vcz * vcz).max(0.0).sqrt();
+        let vphi = TAU * u5;
+        let vmag = v_circ * (0.4 + 0.8 * u6);
+        let vx = vmag * vsz * vphi.cos();
+        let vy = vmag * vsz * vphi.sin();
+        let vz = vmag * vcz;
+
+        push_particle(
+            &mut state,
+            ParticleInit {
+                pos: [x, y, z],
+                vel: [vx, vy, vz],
+                mass: m_i,
+                kind: ParticleKind::DiskStar,
+                temp_k: 6_500.0,
+                lum: 1.0,
+            },
+        );
+    }
+    state.time = 0.0;
+    Ok(state)
+}
+
+// - tests section                                                                    - //
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gravity::{
+        compute_conservation, compute_direct_accel, compute_rotation_curve,
+    };
+    use crate::types::SimParams;
+
+    #[test]
+    fn plummer_sphere_is_near_virial_equilibrium() -> Result<(), McError> {
+        let cfg = GalaxyIcConfig {
+            preset: GalaxyPreset::PlummerSphere,
+            n_particles: 384,
+            seed: 42,
+        };
+        let mut state = generate_galaxy(&cfg)?;
+        let params = SimParams::default();
+        compute_direct_accel(&mut state, &params)?;
+        let report = compute_conservation(&state)?;
+        assert!(
+            report.virial_ratio > 0.7 && report.virial_ratio < 1.3,
+            "unexpected virial ratio: {}",
+            report.virial_ratio
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_spiral_rotation_curve_stays_flat() -> Result<(), McError> {
+        let cfg = GalaxyIcConfig {
+            preset: GalaxyPreset::IsolatedSpiral,
+            n_particles: 1200,
+            seed: 101,
+        };
+        let state = generate_galaxy(&cfg)?;
+        let bins = compute_rotation_curve(&state, 10.0, 10);
+        let mut speeds = Vec::new();
+        for b in &bins {
+            if b.r_mid >= 2.0 && b.r_mid <= 8.0 && b.count >= 5 {
+                speeds.push(b.v_circ_mean);
+            }
+        }
+        assert!(speeds.len() >= 3, "too few populated mid-outer radial bins");
+        let min_v = speeds.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_v = speeds.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            min_v > 0.1 && (max_v / min_v) < 1.5,
+            "rotation curve not flat: min={min_v}, max={max_v}, bins={bins:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn major_merger_has_separated_centers_and_zero_com_momentum() -> Result<(), McError> {
+        let cfg = GalaxyIcConfig {
+            preset: GalaxyPreset::MajorMerger,
+            n_particles: 512,
+            seed: 77,
+        };
+        let state = generate_galaxy(&cfg)?;
+        state.validate()?;
+        let mut smbh_pos = Vec::new();
+        for i in 0..state.len() {
+            if state.kind.get(i).copied() == Some(ParticleKind::Smbh) {
+                let (Some(&x), Some(&y), Some(&z)) =
+                    (state.x.get(i), state.y.get(i), state.z.get(i))
+                else {
+                    continue;
+                };
+                smbh_pos.push([x, y, z]);
+            }
+        }
+        assert_eq!(smbh_pos.len(), 2);
+        let (Some(a), Some(b)) = (smbh_pos.first(), smbh_pos.get(1)) else {
+            return Err(McError::Geometry("missing SMBH pair".into()));
+        };
+        let sep = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2))
+            .sqrt();
+        assert!(sep > 5.0, "expected separated merger cores, got {sep}");
+
+        let report = compute_conservation(&state)?;
+        let p_norm = (report.momentum[0].powi(2)
+            + report.momentum[1].powi(2)
+            + report.momentum[2].powi(2))
+        .sqrt();
+        assert!(p_norm < 1.0e-12, "non-zero COM momentum: {p_norm}");
+        Ok(())
+    }
+
+    #[test]
+    fn parity_cluster_is_deterministic_with_nonzero_accel() -> Result<(), McError> {
+        let mut a = generate_parity_cluster(32, 0xCAFE_BABE)?;
+        let b = generate_parity_cluster(32, 0xCAFE_BABE)?;
+        for i in 0..a.len() {
+            assert_eq!(
+                a.x.get(i).copied().map(f64::to_bits),
+                b.x.get(i).copied().map(f64::to_bits)
+            );
+            assert_eq!(
+                a.vz.get(i).copied().map(f64::to_bits),
+                b.vz.get(i).copied().map(f64::to_bits)
+            );
+        }
+        compute_direct_accel(&mut a, &SimParams::default())?;
+        let ax0 = a.ax.first().copied().unwrap_or(0.0);
+        assert!(ax0.abs() > 0.0);
+        Ok(())
+    }
+}

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+
+# - package section                                                                  - #
+
+[package]
+name = "atome-astro-rt"
+description = "Relativistic Monte Carlo radiative transfer and gravitational lensing built on atome-mc-kernel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[[bin]]
+name = "atome-astro"
+path = "src/main.rs"
+doc = false
+
+
+# - features section                                                                 - #
+
+[features]
+default = []
+cuda = ["atome-mc-cuda/cuda"]
+
+
+# - dependencies section                                                             - #
+
+[dependencies]
+atome-mc-kernel.workspace = true
+atome-mc-cuda.workspace = true
+sha2.workspace = true
+
+
+# - lints section                                                                    - #
+
+[lints]
+workspace = true

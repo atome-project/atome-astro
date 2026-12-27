@@ -1,0 +1,13 @@
+target/
+Cargo.lock
+.DS_Store
+.vscode/
+
+# Layer 3 C++20 host-emulation build artifacts
+opgraph/build/
+opgraph/target/
+opgraph/*.o
+opgraph/**/*.o
+
+# Rendered frames and temporary export artifacts
+export/
