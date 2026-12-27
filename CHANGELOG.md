@@ -34,6 +34,19 @@ All notable changes to `atome-astro` are documented in this file.
 - Re-exported `gpu` module from the top-level `atome-astro` facade crate.
 - Fixed stale `r_in`/`r_out` docstrings in `medium.rs` (`2.4 * r_s` /
   `12.5 * r_s`).
+- Fixed `atome-astro-rt` black hole inner-lip cusps and outer front-lip
+  translucency: raised default `max_steps` from `512` to `1024` so grazing
+  photon-sphere rays finish their `n = 1` secondary orbit cleanly, shifted
+  `r_in` to `2.0 * r_s` with a `1.15 * r_s` smoothstep taper and `s_in * s_out`
+  emission rolloff, raised `disk_sigma0` to `14.0` with `(r_in / rho)^0.75`
+  radial profile, tightened `t_out` to `2.0 * r_s`, and lifted the `density_tex`
+  floor to `0.65` (exact `0`-ULP parity kept across `medium.rs`,
+  `grrt_woodcock.cu`, and `grrt_emulation_test.cpp`).
+- Fixed `atome-astro-galaxy` rendering issues in `render.rs`: aligned camera
+  basis with the `XY` galactic disk (`+Z` spin axis), lowered high-`N`
+  `compute_pop_weights` clamp floor from `0.18` to `0.002` to prevent core
+  blowout on GPU-scale galaxies, and removed `h_f^2` splat-size double-scaling
+  at 4K–18K resolutions.
 - Normalized all TOML section banners to 90-column canonical form.
 - Added `.github/workflows/ci.yml`, `deny.toml`, and `cuda-check`/`opgraph` to
   `make check-all`.

@@ -223,7 +223,7 @@ EmulatedResult render_emulated_tile(const bool     reversed_cta,
     constexpr uint64_t seed      = 0xB1AC401EULL;
 
     const atome_astro::SceneParams sc{
-        2.0, 68.0, 5.3, 28.0, 5.2, 0.0014, 0.08, 0.48};
+        2.0, 68.0, 4.0, 28.0, 14.0, 0.0014, 0.08, 0.48};
 
     constexpr double cam_radius = 44.0;
     constexpr double cam_az     = 0.35;
@@ -395,7 +395,7 @@ std::string render_emulated_tiled_sha(const uint32_t steps_per_launch,
         constexpr uint32_t max_steps = 384U;
         constexpr uint64_t seed      = 0xB1AC401EULL;
         const atome_astro::SceneParams sc{
-            2.0, 68.0, 5.3, 28.0, 5.2, 0.0014, 0.08, 0.48};
+            2.0, 68.0, 4.0, 28.0, 14.0, 0.0014, 0.08, 0.48};
         constexpr double cam_radius = 44.0, cam_az = 0.35, cam_el = 0.095,
                          fov_y = 0.72;
         const double eye_x = cam_radius * std::cos(cam_el) * std::cos(cam_az);

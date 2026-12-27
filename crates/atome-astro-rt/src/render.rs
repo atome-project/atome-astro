@@ -67,7 +67,7 @@ impl Default for RenderConfig {
             width: 32,
             height: 24,
             spp: 2,
-            max_steps: 512,
+            max_steps: 1024,
             seed: 0xB1AC_401E,
             frame_index: 0,
             camera_radius: 44.0,
@@ -774,6 +774,47 @@ mod tests {
         assert_eq!(
             first.red_channel_sum.to_bits(),
             second.red_channel_sum.to_bits()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upper_photon_sphere_ray_terminates_before_max_steps() -> Result<(), McError> {
+        let medium = SchwarzschildDiskCorona::default();
+        let cfg = RenderConfig {
+            width: 18_000,
+            height: 12_588,
+            spp: 1,
+            max_steps: 1024,
+            camera_radius: 54.0,
+            camera_azimuth: 0.35,
+            camera_elevation: 0.105,
+            fov_y_rad: 0.82,
+            ..RenderConfig::default()
+        };
+        let cam = build_camera(&cfg)?;
+        let ndc_y = 0.225_f64;
+        let mut pos = cam.eye;
+        let mut dir = Direction::new(
+            cam.fwd.u + cam.up.u * (ndc_y * cam.half_h),
+            cam.fwd.v + cam.up.v * (ndc_y * cam.half_h),
+            cam.fwd.w + cam.up.w * (ndc_y * cam.half_h),
+        )?;
+        let mut terminated_at = None;
+        for step in 0..cfg.max_steps {
+            let r = (pos.x * pos.x + pos.y * pos.y + pos.z * pos.z).sqrt();
+            if r <= medium.r_s * 1.001 || r >= medium.r_outer {
+                terminated_at = Some(step);
+                break;
+            }
+            let ds = adaptive_substep_raw(r, medium.r_s);
+            pos = pos.offset(&dir, ds);
+            dir = bend_null_geodesic_direction(&pos, &dir, medium.r_s, ds)?;
+        }
+        assert!(
+            terminated_at.is_some(),
+            "grazing photon-sphere ray stalled at max_steps={}",
+            cfg.max_steps
         );
         Ok(())
     }

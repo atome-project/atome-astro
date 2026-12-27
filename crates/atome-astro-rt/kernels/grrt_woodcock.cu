@@ -476,8 +476,8 @@ astro_disk_texture(const f64 px,
                                         r_rs * 12.2, 0xD15C0004ULL);
     const f64 fbm   = 0.46 * n1 + 0.28 * n2 + 0.17 * n3 + 0.09 * n4;
     const f64 ridge = 1.0 - astro_fabs(2.0 * n2 - 1.0);
-    out_density = astro_clamp(0.20 + 0.50 * fbm + 0.30 * fbm * ridge,
-                              0.20, 1.0);
+    out_density = astro_clamp(0.65 + 0.22 * fbm + 0.13 * fbm * ridge,
+                              0.65, 1.0);
     const f64 fbm_c  = fbm * fbm;
     const f64 lane   = astro_clamp((n1 - 0.32) / 0.42, 0.0, 1.0);
     const f64 lane_s = lane * lane * (3.0 - 2.0 * lane);
@@ -508,16 +508,17 @@ astro_extinction_components(const f64          px,
         const f64 h       = 0.010 * rho + 0.009 * sc.r_s;
         const f64 v_ratio = py / h;
         const f64 v_prof  = astro_exp(-0.5 * v_ratio * v_ratio);
-        const f64 t_in    = astro_clamp((rho - sc.r_in) / (0.85 * sc.r_s),
-                                        0.0,
-                                        1.0);
-        const f64 s_in    = t_in * t_in * (3.0 - 2.0 * t_in);
-        const f64 t_out   = astro_clamp((sc.r_out - rho) / (3.8 * sc.r_s),
-                                        0.0,
-                                        1.0);
-        const f64 s_out   = t_out * t_out * (3.0 - 2.0 * t_out);
-        const f64 inv_rho = sc.r_in / rho;
-        const f64 r_decay = inv_rho * astro_sqrt(astro_sqrt(inv_rho));
+        const f64 t_in      = astro_clamp((rho - sc.r_in) / (1.15 * sc.r_s),
+                                          0.0,
+                                          1.0);
+        const f64 s_in      = t_in * t_in * (3.0 - 2.0 * t_in);
+        const f64 t_out     = astro_clamp((sc.r_out - rho) / (2.0 * sc.r_s),
+                                          0.0,
+                                          1.0);
+        const f64 s_out     = t_out * t_out * (3.0 - 2.0 * t_out);
+        const f64 inv_rho   = sc.r_in / rho;
+        const f64 inv_rho_s = astro_sqrt(inv_rho);
+        const f64 r_decay   = inv_rho_s * astro_sqrt(inv_rho_s);
         f64       d_tex   = 0.0;
         astro_disk_texture(px, pz, rho, sc.r_s, d_tex, out_emit_tex, out_fbm);
         out_disk = sc.disk_sigma0 * s_in * s_out * r_decay * v_prof * d_tex;
@@ -559,7 +560,8 @@ astro_segment_majorant(const f64          px,
     if (!(rho_hi <= sc.r_in || rho_lo >= sc.r_out)) {
         const f64 rho_eff     = (rho_lo > sc.r_in) ? rho_lo : sc.r_in;
         const f64 inv_rho     = sc.r_in / rho_eff;
-        const f64 r_decay_max = inv_rho * astro_sqrt(astro_sqrt(inv_rho));
+        const f64 inv_rho_s   = astro_sqrt(inv_rho);
+        const f64 r_decay_max = inv_rho_s * astro_sqrt(inv_rho_s);
         const f64 rho_cap     = (rho_hi < sc.r_out) ? rho_hi : sc.r_out;
         const f64 h_max       = 0.010 * rho_cap + 0.009 * sc.r_s;
         const f64 abs_y       = astro_fabs(py);
@@ -1122,7 +1124,15 @@ astro_local_emission(const f64          px,
         const f64 t_eff  = astro_clamp(t_base * g, 0.0, 2.0);
         f64       br = 0.0, bg = 0.0, bb = 0.0;
         astro_blackbody_ramp(t_eff, br, bg, bb);
-        const f64 lum = 2.65 * t_base * g3_eff * emit_tex;
+        const f64 t_in  = astro_clamp((rho - sc.r_in) / (1.15 * sc.r_s),
+                                      0.0,
+                                      1.0);
+        const f64 s_in  = t_in * t_in * (3.0 - 2.0 * t_in);
+        const f64 t_out = astro_clamp((sc.r_out - rho) / (2.0 * sc.r_s),
+                                      0.0,
+                                      1.0);
+        const f64 s_out = t_out * t_out * (3.0 - 2.0 * t_out);
+        const f64 lum   = 2.65 * t_base * g3_eff * emit_tex * (s_in * s_out);
         dr            = lum * br;
         dg            = lum * bg;
         db            = lum * bb;

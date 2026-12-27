@@ -46,7 +46,7 @@ pub struct SchwarzschildDiskCorona {
     pub r_s: f64,
     /// Outer spherical escape boundary radius (`34.0 * r_s`).
     pub r_outer: f64,
-    /// Inner disk truncation radius near Schwarzschild ISCO (`2.85 * r_s`).
+    /// Inner disk truncation radius near Schwarzschild horizon (`2.0 * r_s`).
     pub r_in: f64,
     /// Outer disk radius (`14.0 * r_s`).
     pub r_out: f64,
@@ -66,9 +66,9 @@ impl Default for SchwarzschildDiskCorona {
         Self {
             r_s,
             r_outer: 34.0 * r_s,
-            r_in: 2.65 * r_s,
+            r_in: 2.0 * r_s,
             r_out: 14.0 * r_s,
-            disk_sigma0: 5.2,
+            disk_sigma0: 14.0,
             corona_sigma0: 0.0014,
             albedo: 0.08,
             hg_asymmetry: 0.48,
@@ -117,12 +117,13 @@ impl SchwarzschildDiskCorona {
             let h = 0.010 * rho + 0.009 * self.r_s;
             let v_ratio = p.y / h;
             let v_prof = (-0.5 * v_ratio * v_ratio).exp();
-            let t_in = ((rho - self.r_in) / (0.85 * self.r_s)).clamp(0.0, 1.0);
+            let t_in = ((rho - self.r_in) / (1.15 * self.r_s)).clamp(0.0, 1.0);
             let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
-            let t_out = ((self.r_out - rho) / (3.8 * self.r_s)).clamp(0.0, 1.0);
+            let t_out = ((self.r_out - rho) / (2.0 * self.r_s)).clamp(0.0, 1.0);
             let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
             let inv_rho = self.r_in / rho;
-            let r_decay = inv_rho * inv_rho.sqrt().sqrt();
+            let inv_rho_s = inv_rho.sqrt();
+            let r_decay = inv_rho_s * inv_rho_s.sqrt();
             let (density_tex, _, _) = disk_texture(p.x, p.z, rho, self.r_s);
 
             self.disk_sigma0 * s_in * s_out * r_decay * v_prof * density_tex
@@ -182,7 +183,8 @@ impl SchwarzschildDiskCorona {
                 self.r_in
             };
             let inv_rho = self.r_in / rho_eff;
-            let r_decay_max = inv_rho * inv_rho.sqrt().sqrt();
+            let inv_rho_s = inv_rho.sqrt();
+            let r_decay_max = inv_rho_s * inv_rho_s.sqrt();
             let rho_cap = if rho_hi < self.r_out {
                 rho_hi
             } else {
@@ -263,7 +265,11 @@ impl SchwarzschildDiskCorona {
             let t_base = (0.18 + 0.82 * t_norm) * (0.76 + 0.34 * fbm);
             let t_eff = (t_base * g).clamp(0.0, 2.0);
             let bb = blackbody_ramp(t_eff);
-            let lum = 2.65 * t_base * g3_eff * emit_tex;
+            let t_in = ((rho - self.r_in) / (1.15 * self.r_s)).clamp(0.0, 1.0);
+            let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
+            let t_out = ((self.r_out - rho) / (2.0 * self.r_s)).clamp(0.0, 1.0);
+            let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
+            let lum = 2.65 * t_base * g3_eff * emit_tex * (s_in * s_out);
             [lum * bb[0], lum * bb[1], lum * bb[2]]
         } else {
             [0.0, 0.0, 0.0]
@@ -294,7 +300,7 @@ impl TotalXs for SchwarzschildDiskCorona {
 
 /// 4-octave Keplerian-sheared 3D value-noise plasma filament texture returning
 /// `(density_tex, emit_tex, fbm)` with `density_tex` provably bounded in
-/// `[0.24, 1.00]` (zero `atan2`, zero `powf`, zero azimuthal seam).
+/// `[0.65, 1.00]` (zero `atan2`, zero `powf`, zero azimuthal seam).
 #[inline]
 #[must_use]
 fn disk_texture(px: f64, pz: f64, rho: f64, r_s: f64) -> (f64, f64, f64) {
@@ -313,7 +319,7 @@ fn disk_texture(px: f64, pz: f64, rho: f64, r_s: f64) -> (f64, f64, f64) {
     let n4 = value_noise_3d(rx * 22.0 + 9.1, rz * 22.0 - 7.4, r_rs * 12.2, 0xD15C_0004);
     let fbm = 0.46 * n1 + 0.28 * n2 + 0.17 * n3 + 0.09 * n4;
     let ridge = 1.0 - (2.0 * n2 - 1.0).abs();
-    let density_tex = (0.20 + 0.50 * fbm + 0.30 * fbm * ridge).clamp(0.20, 1.0);
+    let density_tex = (0.65 + 0.22 * fbm + 0.13 * fbm * ridge).clamp(0.65, 1.0);
     let fbm_c = fbm * fbm;
     let lane = ((n1 - 0.32) / 0.42).clamp(0.0, 1.0);
     let lane_s = lane * lane * (3.0 - 2.0 * lane);
@@ -505,6 +511,43 @@ mod tests {
         }
         assert!(tracker.real_collisions() > 0);
         assert!(tracker.virtual_collisions() > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_is_optically_thick_and_tapers_smoothly_at_edges() -> Result<(), McError> {
+        let medium = SchwarzschildDiskCorona::default();
+        let sin_i = 0.105_f64;
+        for rho_rs in [4.0_f64, 6.0, 8.0, 10.0, 12.0, 12.5] {
+            let rho = rho_rs * medium.r_s;
+            let h = 0.010 * rho + 0.009 * medium.r_s;
+            let t_in = ((rho - medium.r_in) / (1.15 * medium.r_s)).clamp(0.0, 1.0);
+            let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
+            let t_out = ((medium.r_out - rho) / (2.0 * medium.r_s)).clamp(0.0, 1.0);
+            let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
+            let inv_rho = medium.r_in / rho;
+            let inv_rho_s = inv_rho.sqrt();
+            let r_decay = inv_rho_s * inv_rho_s.sqrt();
+            let sigma_min = medium.disk_sigma0 * s_in * s_out * r_decay * 0.65;
+            let tau_dark = (std::f64::consts::TAU.sqrt() * h / sin_i) * sigma_min;
+            assert!(
+                tau_dark >= 8.0,
+                "front disk too translucent at rho/r_s={rho_rs}: tau_dark={tau_dark:.2}"
+            );
+        }
+        let disk_only = SchwarzschildDiskCorona {
+            corona_sigma0: 0.0,
+            ..medium.clone()
+        };
+        let dir = Direction::new(0.0, 0.0, 1.0)?;
+        let e_in =
+            disk_only.local_emission_rgb(&Point::new(medium.r_in + 1e-4, 0.0, 0.0), &dir);
+        let e_out = disk_only
+            .local_emission_rgb(&Point::new(medium.r_out - 1e-4, 0.0, 0.0), &dir);
+        let peak_in = e_in[0].max(e_in[1]).max(e_in[2]);
+        let peak_out = e_out[0].max(e_out[1]).max(e_out[2]);
+        assert!(peak_in < 1e-4, "emission cliff at r_in: {peak_in}");
+        assert!(peak_out < 1e-4, "emission cliff at r_out: {peak_out}");
         Ok(())
     }
 }

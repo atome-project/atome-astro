@@ -31,9 +31,9 @@ pub struct GalaxyCamera {
     pub height: usize,
     /// Camera distance from the galactic origin `(0, 0, 0)`.
     pub distance: f64,
-    /// Orbital azimuth angle around the Y axis (radians).
+    /// Orbital azimuth angle around the Z axis (radians).
     pub azimuth: f64,
-    /// Elevation angle above the XZ plane (radians).
+    /// Elevation angle above the XY disk plane (radians).
     pub elevation: f64,
     /// Vertical field of view (radians).
     pub fov_y_rad: f64,
@@ -162,13 +162,13 @@ fn build_camera_basis(
     let sin_az = cam.azimuth.sin();
     let eye = [
         cam.distance * cos_el * cos_az,
-        cam.distance * sin_el,
         cam.distance * cos_el * sin_az,
+        cam.distance * sin_el,
     ];
     let fwd = normalize3([-eye[0], -eye[1], -eye[2]])
         .ok_or_else(|| McError::Geometry("degenerate camera forward vector".into()))?;
-    let right_raw = if fwd[0].abs() + fwd[2].abs() > 1.0e-6 {
-        [-fwd[2], 0.0, fwd[0]]
+    let right_raw = if fwd[0].abs() + fwd[1].abs() > 1.0e-6 {
+        [fwd[1], -fwd[0], 0.0]
     } else {
         [1.0, 0.0, 0.0]
     };
@@ -300,7 +300,7 @@ fn compute_pop_weights(state: &GalaxyState, exposure: f64) -> PopWeights {
     }
     let scale = |count: u32, target: f64, base: f64| -> f64 {
         let c = f64::from(count.max(1));
-        base * (target / c).clamp(0.18, 6.0) * exposure
+        base * (target / c).clamp(0.002, 6.0) * exposure
     };
     PopWeights {
         bulge: scale(n_bulge, 560.0, 0.34),
@@ -559,6 +559,7 @@ pub fn render_galaxy_hdr(
     let inv_half_w = 0.5 * w_f / basis.half_w;
     let inv_half_h = 0.5 * h_f / basis.half_h;
 
+    let base_focal = focal_y / ctx.px_scale;
     for i in 0..state.len() {
         let kind = state.kind.get(i).copied().unwrap_or(ParticleKind::DiskStar);
         if kind == ParticleKind::DarkMatter && !cam.show_dark_matter {
@@ -577,7 +578,7 @@ pub fn render_galaxy_hdr(
         let sy = 0.5 * h_f - dot3(rel, basis.up) * inv_z * inv_half_h;
         let lum = state.lum.get(i).copied().unwrap_or(1.0).max(0.0);
         let temp_k = state.temp_k.get(i).copied().unwrap_or(6_000.0);
-        let ds = (focal_y * inv_z / 550.0).clamp(0.45, 2.2) * ctx.px_scale;
+        let ds = (base_focal * inv_z / 550.0).clamp(0.45, 2.2) * ctx.px_scale;
         if kind == ParticleKind::Smbh {
             splat_smbh(&mut img, sx, sy, ds, ctx);
         } else {
@@ -780,5 +781,103 @@ mod tests {
         assert!(total_radiance(&img_behind) <= 1.0e-12);
         assert!(total_radiance(&img_far) <= 1.0e-12);
         Ok(())
+    }
+
+    #[test]
+    fn xy_disk_stays_horizontally_wider_across_azimuths() -> Result<(), McError> {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut z = Vec::new();
+        for k in 0..16_u32 {
+            let phi = std::f64::consts::TAU * f64::from(k) / 16.0;
+            x.push(5.0 * phi.cos());
+            y.push(5.0 * phi.sin());
+            z.push(0.0);
+        }
+        let n = x.len();
+        let state = GalaxyState {
+            x,
+            y,
+            z,
+            vx: vec![0.0; n],
+            vy: vec![0.0; n],
+            vz: vec![0.0; n],
+            ax: vec![0.0; n],
+            ay: vec![0.0; n],
+            az: vec![0.0; n],
+            pot: vec![0.0; n],
+            mass: vec![1.0; n],
+            kind: vec![ParticleKind::DiskStar; n],
+            temp_k: vec![6_500.0; n],
+            lum: vec![1.5; n],
+            time: 0.0,
+        };
+        let frac = std::f64::consts::FRAC_PI_2;
+        for az in [0.0, frac, std::f64::consts::PI, 3.0 * frac] {
+            let cam = GalaxyCamera {
+                width: 96,
+                height: 96,
+                distance: 26.0,
+                azimuth: az,
+                elevation: 0.52,
+                show_background: false,
+                ..GalaxyCamera::default()
+            };
+            let img = render_galaxy_hdr(&state, &cam)?;
+            let mut min_x = img.width;
+            let mut max_x = 0_usize;
+            let mut min_y = img.height;
+            let mut max_y = 0_usize;
+            for py in 0..img.height {
+                for px in 0..img.width {
+                    let p = img
+                        .rgb_f32
+                        .get(py * img.width + px)
+                        .copied()
+                        .unwrap_or([0.0; 3]);
+                    if p[0] > 0.05 {
+                        min_x = min_x.min(px);
+                        max_x = max_x.max(px);
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                    }
+                }
+            }
+            let x_span = max_x.saturating_sub(min_x);
+            let y_span = max_y.saturating_sub(min_y);
+            assert!(
+                x_span > y_span,
+                "disk tilted vertically at az={az}: x_span={x_span}, y_span={y_span}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pop_weights_scale_inversely_at_high_particle_counts() {
+        let make_state = |n: usize| GalaxyState {
+            x: vec![0.0; n],
+            y: vec![0.0; n],
+            z: vec![0.0; n],
+            vx: vec![0.0; n],
+            vy: vec![0.0; n],
+            vz: vec![0.0; n],
+            ax: vec![0.0; n],
+            ay: vec![0.0; n],
+            az: vec![0.0; n],
+            pot: vec![0.0; n],
+            mass: vec![1.0; n],
+            kind: vec![ParticleKind::DiskStar; n],
+            temp_k: vec![6_000.0; n],
+            lum: vec![1.0; n],
+            time: 0.0,
+        };
+        let w4k = compute_pop_weights(&make_state(4_000), 1.0);
+        let w40k = compute_pop_weights(&make_state(40_000), 1.0);
+        let ratio = w40k.disk / w4k.disk;
+        assert!(
+            (ratio - 0.1).abs() < 1.0e-6,
+            "expected inverse-N ratio ~0.1, got {ratio}"
+        );
     }
 }
