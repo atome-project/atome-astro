@@ -75,6 +75,8 @@ enum Mode {
     Parity,
     Kerr,
     KerrImax,
+    KerrOrbit,
+    KerrConvergence,
     KerrParity,
 }
 
@@ -180,6 +182,8 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "parity" => Mode::Parity,
                 "kerr" => Mode::Kerr,
                 "kerr-imax" => Mode::KerrImax,
+                "kerr-orbit" => Mode::KerrOrbit,
+                "kerr-convergence" => Mode::KerrConvergence,
                 "kerr-parity" => Mode::KerrParity,
                 _ => return Err(format!("unknown mode '{val}'")),
             };
@@ -368,7 +372,8 @@ fn print_usage() {
     println!("atome-astro — verified astrophysics & cosmology Monte Carlo renderer");
     println!(
         "usage: atome-astro [--mode hero|imax|orbit|convergence|parity|\
-         kerr|kerr-imax|kerr-parity] [--width N] [--height N]"
+         kerr|kerr-imax|kerr-orbit|kerr-convergence|kerr-parity] \
+         [--width N] [--height N]"
     );
     println!(
         "                   [--spp N] [--frames N] [--max-steps N] \
@@ -751,8 +756,13 @@ fn run_tiled_still(
 
 fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
     opts.tonemap.unwrap_or(match opts.mode {
-        Mode::Hero | Mode::Imax | Mode::Kerr | Mode::KerrImax => ToneMapMode::LuptonAsinh,
-        Mode::Orbit | Mode::Convergence | Mode::Parity | Mode::KerrParity => {
+        Mode::Hero
+        | Mode::Imax
+        | Mode::Orbit
+        | Mode::Kerr
+        | Mode::KerrImax
+        | Mode::KerrOrbit => ToneMapMode::LuptonAsinh,
+        Mode::Convergence | Mode::Parity | Mode::KerrConvergence | Mode::KerrParity => {
             ToneMapMode::AcesFilmic
         }
     })
@@ -1182,6 +1192,10 @@ fn render_kerr_tile_with_backend(
     clippy::print_stdout,
     reason = "CLI binary prints deterministic Kerr parity report to stdout"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Kerr parity mirrors Schwarzschild run_parity with triptych and manifest"
+)]
 fn run_kerr_parity(
     opts: &CliOptions,
     gpu_ctx: Option<&mut GpuCtx>,
@@ -1193,21 +1207,51 @@ fn run_kerr_parity(
         opts.max_steps
     };
     let cfg = make_kerr_cfg(opts, max_steps);
+    let t_cpu = Instant::now();
     let cpu = render_kerr_frame_cpu(&cfg, &medium).map_err(|e| e.to_string())?;
-    let emu =
-        render_kerr_frame_cuda_emulated(&cfg, &medium).map_err(|e| e.to_string())?;
-    let report = compare_frames_ulp(&cpu, &emu).map_err(|e| e.to_string())?;
-    if report.max_ulp_diff != 0 || report.mismatched_channels != 0 {
+    let cpu_s = t_cpu.elapsed().as_secs_f64();
+
+    let has_gpu = gpu_ctx.is_some();
+    let t_gpu = Instant::now();
+    let gpu = match gpu_ctx {
+        Some(ctx) => {
+            render_kerr_tile_with_backend(&cfg, &medium, opts, Some(ctx), 0, cfg.height)?
+        }
+        None => {
+            render_kerr_frame_cuda_emulated(&cfg, &medium).map_err(|e| e.to_string())?
+        }
+    };
+    let gpu_s = t_gpu.elapsed().as_secs_f64();
+
+    let report = compare_frames_ulp(&cpu, &gpu).map_err(|e| e.to_string())?;
+    if has_gpu {
+        if !report.max_abs_diff.is_finite() || report.max_abs_diff > 1.0e-9 {
+            return Err(format!(
+                "Kerr live GPU parity failed: max_ulp={} max_abs_diff={:.3e}",
+                report.max_ulp_diff, report.max_abs_diff
+            ));
+        }
+    } else if report.max_ulp_diff != 0 || report.mismatched_channels != 0 {
         return Err(format!(
             "Kerr parity failed: max_ulp={} mismatched={}",
             report.max_ulp_diff, report.mismatched_channels
         ));
     }
+
     let cpu_ppm = encode_ppm_p6(&cpu);
     let cpu_sha = sha256_hex(&cpu_ppm);
+    let gpu_ppm = encode_ppm_p6(&gpu);
+    let gpu_sha = sha256_hex(&gpu_ppm);
     let red_bits = cpu.red_channel_sum.to_bits();
+    let gpu_red_bits = gpu.red_channel_sum.to_bits();
     println!("KERR_CPU_PPM_SHA256={cpu_sha}");
     println!("KERR_CPU_RED_BITS=0x{red_bits:016x}");
+    if has_gpu {
+        println!("KERR_GPU_PPM_SHA256={gpu_sha}");
+        println!("KERR_GPU_RED_BITS=0x{gpu_red_bits:016x}");
+        let speedup = if gpu_s > 0.0 { cpu_s / gpu_s } else { 0.0 };
+        println!("KERR_SPEEDUP cpu_s={cpu_s:.4} gpu_s={gpu_s:.4} speedup={speedup:.2}x");
+    }
     println!(
         "KERR_PARITY_ULP={} max_abs_diff={:.3e} spin={:.3} real={} virtual={} \
          boundary={} horizon={}",
@@ -1219,25 +1263,239 @@ fn run_kerr_parity(
         cpu.boundary_events,
         cpu.horizon_absorptions
     );
-    if let Some(ctx) = gpu_ctx {
-        let gpu =
-            render_kerr_tile_with_backend(&cfg, &medium, opts, Some(ctx), 0, cfg.height)?;
-        let gpu_report = compare_frames_ulp(&cpu, &gpu).map_err(|e| e.to_string())?;
-        let gpu_ppm = encode_ppm_p6(&gpu);
-        let gpu_sha = sha256_hex(&gpu_ppm);
-        let gpu_red_bits = gpu.red_channel_sum.to_bits();
-        println!("KERR_GPU_PPM_SHA256={gpu_sha}");
-        println!("KERR_GPU_RED_BITS=0x{gpu_red_bits:016x}");
-        println!(
-            "KERR_GPU_PARITY_ULP={} max_abs_diff={:.3e}",
-            gpu_report.max_ulp_diff, gpu_report.max_abs_diff
-        );
-        if gpu_report.max_abs_diff > 1.0e-9 {
-            return Err(format!(
-                "Kerr live GPU parity failed: max_abs_diff={:.3e}",
-                gpu_report.max_abs_diff
-            ));
+
+    if let Some(dir) = &opts.out_dir {
+        let triptych = encode_parity_triptych_ppm(&cpu, &gpu);
+        let tri_sha = sha256_hex(&triptych);
+        write_ppm_file(&dir.join("kerr_parity_cpu.ppm"), &cpu_ppm)
+            .map_err(|e| e.to_string())?;
+        let mut entries = vec![
+            ManifestEntry {
+                filename: "kerr_parity_cpu.ppm".into(),
+                mode: "kerr-parity".into(),
+                dims: (cfg.width, cfg.height),
+                spp: cfg.spp,
+                seed: cfg.seed,
+                ppm_sha256: cpu_sha,
+                red_bits,
+            },
+            ManifestEntry {
+                filename: "kerr_parity_triptych.ppm".into(),
+                mode: "kerr-parity-triptych".into(),
+                dims: (cfg.width * 3, cfg.height),
+                spp: cfg.spp,
+                seed: cfg.seed,
+                ppm_sha256: tri_sha,
+                red_bits,
+            },
+        ];
+        if has_gpu {
+            write_ppm_file(&dir.join("kerr_parity_gpu.ppm"), &gpu_ppm)
+                .map_err(|e| e.to_string())?;
+            entries.insert(
+                1,
+                ManifestEntry {
+                    filename: "kerr_parity_gpu.ppm".into(),
+                    mode: "kerr-parity-gpu".into(),
+                    dims: (cfg.width, cfg.height),
+                    spp: cfg.spp,
+                    seed: cfg.seed,
+                    ppm_sha256: gpu_sha,
+                    red_bits: gpu_red_bits,
+                },
+            );
         }
+        write_ppm_file(&dir.join("kerr_parity_triptych.ppm"), &triptych)
+            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary reports rendered Kerr orbit digests and ETA to stdout"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Kerr orbit mirrors Schwarzschild run_orbit with resume and telemetry"
+)]
+fn run_kerr_orbit(
+    opts: &CliOptions,
+    mut gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), String> {
+    if opts.frames == 0 {
+        return Err("--frames must be at least 1".into());
+    }
+    let medium = make_kerr_medium(opts)?;
+    let max_steps = opts.max_steps.max(1536);
+    let has_gpu = gpu_ctx.is_some();
+    let total_f = f64::from(opts.frames);
+    let rays_per_frame = f64::from(u32::try_from(opts.width).unwrap_or(1))
+        * f64::from(u32::try_from(opts.height).unwrap_or(1))
+        * f64::from(opts.spp);
+    let mut entries = Vec::with_capacity(usize::try_from(opts.frames).unwrap_or(1));
+    let mut rendered_count = 0_u32;
+    let mut rendered_secs = 0.0_f64;
+
+    for f in 0..opts.frames {
+        let phase = TAU * (f64::from(f) / total_f);
+        let base = KerrRenderConfig::default();
+        let angle = base.camera_azimuth + phase;
+        let elev = opts.cam_el + 0.045 * phase.sin();
+        let filename = format!("kerr_orbit_{f:04}.ppm");
+
+        if opts.resume
+            && let Some(dir) = &opts.out_dir
+            && let Some(sha) =
+                valid_existing_ppm(&dir.join(&filename), opts.width, opts.height)
+        {
+            println!(
+                "KERR_ORBIT frame={f:04}/{} SKIP(resume) sha256={sha}",
+                opts.frames
+            );
+            entries.push(ManifestEntry {
+                filename,
+                mode: if has_gpu {
+                    "kerr-orbit-gpu-resumed".into()
+                } else {
+                    "kerr-orbit-resumed".into()
+                },
+                dims: (opts.width, opts.height),
+                spp: opts.spp,
+                seed: opts.seed,
+                ppm_sha256: sha,
+                red_bits: 0,
+            });
+            continue;
+        }
+
+        let mut cfg = make_kerr_cfg(opts, max_steps);
+        cfg.frame_index = u64::from(f);
+        cfg.camera_azimuth = angle;
+        cfg.camera_elevation = elev;
+        let t0 = Instant::now();
+        let frame = render_kerr_tile_with_backend(
+            &cfg,
+            &medium,
+            opts,
+            gpu_ctx.as_deref_mut(),
+            0,
+            cfg.height,
+        )?;
+        let dt = t0.elapsed().as_secs_f64();
+        rendered_count = rendered_count.saturating_add(1);
+        rendered_secs += dt;
+        let mrays_s = if dt > 0.0 {
+            (rays_per_frame / 1.0e6) / dt
+        } else {
+            0.0
+        };
+        let avg_dt = rendered_secs / f64::from(rendered_count);
+        let rem = opts.frames.saturating_sub(f + 1);
+        let eta_s = avg_dt * f64::from(rem);
+
+        let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
+        let sha = sha256_hex(&ppm);
+        let red_bits = frame.red_channel_sum.to_bits();
+        println!(
+            "KERR_ORBIT frame={f:04}/{} az={angle:.4} el={elev:.4} dt={dt:.2}s \
+             mrays_s={mrays_s:.2} eta={eta_s:.0}s red_bits=0x{red_bits:016x} \
+             sha256={sha}",
+            opts.frames
+        );
+        if let Some(dir) = &opts.out_dir {
+            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
+        }
+        entries.push(ManifestEntry {
+            filename,
+            mode: if has_gpu {
+                "kerr-orbit-gpu".into()
+            } else {
+                "kerr-orbit".into()
+            },
+            dims: (cfg.width, cfg.height),
+            spp: cfg.spp,
+            seed: cfg.seed,
+            ppm_sha256: sha,
+            red_bits,
+        });
+        if let Some(dir) = &opts.out_dir
+            && (f + 1) % 10 == 0
+        {
+            write_results_manifest(&dir.join("manifest.txt"), &entries)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(dir) = &opts.out_dir {
+        write_results_manifest(&dir.join("manifest.txt"), &entries)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary reports Kerr convergence sweep digests to stdout"
+)]
+fn run_kerr_convergence(
+    opts: &CliOptions,
+    mut gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), String> {
+    let medium = make_kerr_medium(opts)?;
+    let max_steps = opts.max_steps.max(1536);
+    let has_gpu = gpu_ctx.is_some();
+    let mut spp_levels = Vec::new();
+    let mut cur = 1_u32;
+    while cur < opts.spp {
+        spp_levels.push(cur);
+        cur = cur.saturating_mul(2);
+    }
+    spp_levels.push(opts.spp.max(1));
+
+    let mut entries = Vec::with_capacity(spp_levels.len());
+    for (idx, &spp) in spp_levels.iter().enumerate() {
+        let mut cfg = make_kerr_cfg(opts, max_steps);
+        cfg.spp = spp;
+        cfg.frame_index = u64::try_from(idx).unwrap_or(0);
+        let frame = render_kerr_tile_with_backend(
+            &cfg,
+            &medium,
+            opts,
+            gpu_ctx.as_deref_mut(),
+            0,
+            cfg.height,
+        )?;
+        let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
+        let sha = sha256_hex(&ppm);
+        let red_bits = frame.red_channel_sum.to_bits();
+        let filename = format!("kerr_convergence_{idx:04}_spp{spp}.ppm");
+        println!(
+            "KERR_CONVERGENCE spp={spp} red_sum={:.9} red_bits=0x{red_bits:016x} \
+             sha256={sha}",
+            frame.red_channel_sum
+        );
+        if let Some(dir) = &opts.out_dir {
+            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
+        }
+        entries.push(ManifestEntry {
+            filename,
+            mode: if has_gpu {
+                "kerr-convergence-gpu".into()
+            } else {
+                "kerr-convergence".into()
+            },
+            dims: (cfg.width, cfg.height),
+            spp,
+            seed: cfg.seed,
+            ppm_sha256: sha,
+            red_bits,
+        });
+    }
+    if let Some(dir) = &opts.out_dir {
+        write_results_manifest(&dir.join("manifest.txt"), &entries)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1461,6 +1719,8 @@ fn main() -> ExitCode {
         Mode::KerrImax => {
             run_kerr_still(&opts, gpu_ctx.as_mut(), "KERR_IMAX", "kerr_imax_18k.ppm")
         }
+        Mode::KerrOrbit => run_kerr_orbit(&opts, gpu_ctx.as_mut()),
+        Mode::KerrConvergence => run_kerr_convergence(&opts, gpu_ctx.as_mut()),
         Mode::KerrParity => run_kerr_parity(&opts, gpu_ctx.as_mut()),
     };
     match res {
@@ -1548,6 +1808,15 @@ mod tests {
         assert_eq!(imax_sm.width, 640);
         assert_eq!(imax_sm.height, 448);
         assert_eq!(imax_sm.tile_height, Some(128));
+
+        let k_orb = parse_cli(&["--mode".into(), "kerr-orbit".into()])?
+            .ok_or_else(|| "expected kerr-orbit".to_string())?;
+        assert_eq!(k_orb.mode, Mode::KerrOrbit);
+        assert_eq!(active_tonemap(&k_orb), ToneMapMode::LuptonAsinh);
+
+        let k_conv = parse_cli(&["--mode".into(), "kerr-convergence".into()])?
+            .ok_or_else(|| "expected kerr-convergence".to_string())?;
+        assert_eq!(k_conv.mode, Mode::KerrConvergence);
         Ok(())
     }
 

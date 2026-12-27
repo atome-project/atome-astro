@@ -17,6 +17,8 @@
 //! - [`integrator`]: symplectic kick-drift-kick (leapfrog) time integration.
 //! - [`gpu`]: optional CUDA backend and host emulation entry points.
 //! - [`render`]: galaxy frame projection and visual rendering pipeline.
+//! - [`hubble`]: Hubble/JWST-grade grand-design spiral and merger renderer with
+//!   resumable 18K IMAX strip tiling.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -27,6 +29,7 @@ pub use atome_mc_cuda::reduce;
 
 pub mod gpu;
 pub mod gravity;
+pub mod hubble;
 pub mod ic;
 pub mod integrator;
 pub mod render;

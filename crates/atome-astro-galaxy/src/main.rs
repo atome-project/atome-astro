@@ -8,6 +8,9 @@
 //!   matching `opgraph/cpp/galaxy_emulation_test.cpp` at `0` ULP.
 //! - `--mode spiral`: isolated multi-component spiral disk galaxy.
 //! - `--mode merger`: prograde two-galaxy major merger with tidal tails.
+//! - `--mode hero`: Hubble/JWST-grade 4K grand-design spiral still.
+//! - `--mode imax`: true `1.43:1` 18K IMAX (`18000x12588`) tiled spiral still.
+//! - `--mode merger-imax`: true `1.43:1` 18K IMAX (`18000x12588`) merger still.
 //! - `--mode plummer`: virialized equilibrium Plummer sphere.
 //! - `--mode snapshot`: static spiral snapshot render without evolution.
 
@@ -15,19 +18,22 @@
 #![deny(clippy::indexing_slicing)]
 
 use atome_astro_galaxy::gravity::compute_conservation;
+use atome_astro_galaxy::hubble::{render_galaxy_hubble_hdr, render_galaxy_hubble_tile};
 use atome_astro_galaxy::ic::{
     GalaxyIcConfig, GalaxyPreset, generate_galaxy, generate_parity_cluster,
 };
 use atome_astro_galaxy::integrator::{advance_steps, initialize_accel, simulate_steps};
 use atome_astro_galaxy::reduce::canonical_reduce_f64;
-use atome_astro_galaxy::render::{GalaxyCamera, render_galaxy_hdr};
+use atome_astro_galaxy::render::GalaxyCamera;
 use atome_astro_galaxy::types::{ConservationReport, GalaxyState, SimParams, SolverKind};
 use atome_astro_rt::ppm::{
-    ManifestEntry, write_hdr_ppm_p6_streaming, write_results_manifest,
+    HdrImage, ManifestEntry, ToneMapMode, write_hdr_downsampled_preview_ppm_mode,
+    write_hdr_ppm_p6_streaming_mode, write_results_manifest,
 };
 use std::env;
 use std::f64::consts::TAU;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -36,6 +42,21 @@ use std::time::Instant;
 
 /// Default optical bright-pass bloom strength when `--bloom` is enabled.
 const DEFAULT_BLOOM_STRENGTH: f64 = 0.55;
+
+/// Default true 1.43:1 IMAX 18K width (pixels).
+const IMAX_DEFAULT_WIDTH: usize = 18_000;
+
+/// Default true 1.43:1 IMAX 18K height (pixels).
+const IMAX_DEFAULT_HEIGHT: usize = 12_588;
+
+/// Default strip height for memory-bounded tiled IMAX stills.
+const AUTO_TILE_HEIGHT: usize = 512;
+
+/// Magic prefix for resumable `.hdrf32` galaxy tile checkpoints.
+const TILE_MAGIC: &[u8; 8] = b"ATOMGF32";
+
+/// Header byte size: magic(8) + w,h,y0,th,n(5*4) + seed(8) = 36 bytes.
+const TILE_HEADER_BYTES: usize = 36;
 
 /// Default particle count for `--mode parity`.
 const PARITY_DEFAULT_PARTICLES: usize = 64;
@@ -55,6 +76,9 @@ enum Mode {
     Parity,
     Spiral,
     Merger,
+    Hero,
+    Imax,
+    MergerImax,
     Plummer,
     Snapshot,
 }
@@ -65,6 +89,9 @@ impl Mode {
             Self::Parity => "parity",
             Self::Spiral => "spiral",
             Self::Merger => "merger",
+            Self::Hero => "galaxy_hero",
+            Self::Imax => "galaxy_imax",
+            Self::MergerImax => "merger_imax",
             Self::Plummer => "plummer",
             Self::Snapshot => "snapshot",
         }
@@ -72,9 +99,11 @@ impl Mode {
 
     fn preset(self) -> GalaxyPreset {
         match self {
-            Self::Merger => GalaxyPreset::MajorMerger,
+            Self::Merger | Self::MergerImax => GalaxyPreset::MajorMerger,
             Self::Plummer => GalaxyPreset::PlummerSphere,
-            Self::Parity | Self::Spiral | Self::Snapshot => GalaxyPreset::IsolatedSpiral,
+            Self::Parity | Self::Spiral | Self::Hero | Self::Imax | Self::Snapshot => {
+                GalaxyPreset::IsolatedSpiral
+            }
         }
     }
 
@@ -82,8 +111,8 @@ impl Mode {
         match self {
             Self::Parity => PARITY_DEFAULT_STEPS,
             Self::Snapshot => 0,
-            Self::Spiral | Self::Plummer => 120,
-            Self::Merger => 240,
+            Self::Spiral | Self::Hero | Self::Imax | Self::Plummer => 120,
+            Self::Merger | Self::MergerImax => 240,
         }
     }
 }
@@ -105,6 +134,10 @@ struct ExecFlags {
 
 /// Parsed command-line options for `atome-galaxy`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent explicit CLI override flags for IMAX/hero presets"
+)]
 struct CliOptions {
     mode: Mode,
     particles: Option<usize>,
@@ -116,11 +149,18 @@ struct CliOptions {
     frames: u32,
     width: usize,
     height: usize,
+    width_set: bool,
+    height_set: bool,
+    tile_height: Option<usize>,
     cam_dist: f64,
     cam_el: f64,
     cam_az: f64,
+    cam_dist_set: bool,
+    cam_el_set: bool,
     fov: f64,
+    fov_set: bool,
     exposure: f64,
+    tonemap: ToneMapMode,
     layers: LayerFlags,
     exec: ExecFlags,
     seed: Option<u64>,
@@ -142,11 +182,18 @@ impl Default for CliOptions {
             frames: 1,
             width: cam.width,
             height: cam.height,
+            width_set: false,
+            height_set: false,
+            tile_height: None,
             cam_dist: cam.distance,
             cam_el: cam.elevation,
             cam_az: cam.azimuth,
+            cam_dist_set: false,
+            cam_el_set: false,
             fov: cam.fov_y_rad,
+            fov_set: false,
             exposure: cam.exposure,
+            tonemap: ToneMapMode::LuptonAsinh,
             layers: LayerFlags {
                 show_dm: cam.show_dark_matter,
                 no_bg: false,
@@ -206,10 +253,14 @@ fn parse_mode(val: &str) -> Result<Mode, String> {
         "parity" => Ok(Mode::Parity),
         "spiral" => Ok(Mode::Spiral),
         "merger" => Ok(Mode::Merger),
+        "hero" => Ok(Mode::Hero),
+        "imax" => Ok(Mode::Imax),
+        "merger-imax" => Ok(Mode::MergerImax),
         "plummer" => Ok(Mode::Plummer),
         "snapshot" => Ok(Mode::Snapshot),
         _ => Err(format!(
-            "unknown --mode '{val}' (expected parity|spiral|merger|plummer|snapshot)"
+            "unknown --mode '{val}' (expected \
+             parity|spiral|merger|hero|imax|merger-imax|plummer|snapshot)"
         )),
     }
 }
@@ -246,18 +297,48 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 opts.solver = Some(parse_solver(&next_arg(args, &mut i, flag)?)?);
             }
             "--frames" => opts.frames = parse_u32(&next_arg(args, &mut i, flag)?, flag)?,
-            "--width" => opts.width = parse_usize(&next_arg(args, &mut i, flag)?, flag)?,
+            "--width" => {
+                opts.width = parse_usize(&next_arg(args, &mut i, flag)?, flag)?;
+                opts.width_set = true;
+            }
             "--height" => {
                 opts.height = parse_usize(&next_arg(args, &mut i, flag)?, flag)?;
+                opts.height_set = true;
+            }
+            "--tile-height" => {
+                let th = parse_usize(&next_arg(args, &mut i, flag)?, flag)?;
+                if th == 0 {
+                    return Err("--tile-height must be positive".into());
+                }
+                opts.tile_height = Some(th);
             }
             "--cam-dist" => {
                 opts.cam_dist = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
+                opts.cam_dist_set = true;
             }
-            "--cam-el" => opts.cam_el = parse_f64(&next_arg(args, &mut i, flag)?, flag)?,
+            "--cam-el" => {
+                opts.cam_el = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
+                opts.cam_el_set = true;
+            }
             "--cam-az" => opts.cam_az = parse_f64(&next_arg(args, &mut i, flag)?, flag)?,
-            "--fov" => opts.fov = parse_f64(&next_arg(args, &mut i, flag)?, flag)?,
+            "--fov" => {
+                opts.fov = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
+                opts.fov_set = true;
+            }
             "--exposure" => {
                 opts.exposure = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
+            }
+            "--tonemap" => {
+                let raw = next_arg(args, &mut i, flag)?;
+                opts.tonemap = match raw.as_str() {
+                    "asinh" => ToneMapMode::LuptonAsinh,
+                    "aces" => ToneMapMode::AcesFilmic,
+                    _ => {
+                        return Err(format!(
+                            "unknown --tonemap '{raw}' (expected asinh|aces)"
+                        ));
+                    }
+                };
             }
             "--show-dm" => opts.layers.show_dm = true,
             "--no-bg" => opts.layers.no_bg = true,
@@ -275,8 +356,64 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         }
         i += 1;
     }
+    apply_mode_defaults(&mut opts);
     validate_options(&opts)?;
     Ok(opts)
+}
+
+/// Applies Hubble/IMAX framing defaults unless explicitly overridden on CLI.
+fn apply_mode_defaults(opts: &mut CliOptions) {
+    match opts.mode {
+        Mode::Hero => {
+            if !opts.width_set {
+                opts.width = 3_840;
+            }
+            if !opts.height_set {
+                opts.height = 2_160;
+            }
+            if !opts.cam_dist_set {
+                opts.cam_dist = 29.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.18;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.72;
+            }
+            opts.layers.bloom = true;
+        }
+        Mode::Imax | Mode::MergerImax => {
+            let is_merger = opts.mode == Mode::MergerImax;
+            if !opts.width_set {
+                opts.width = IMAX_DEFAULT_WIDTH;
+            }
+            if !opts.height_set {
+                opts.height = IMAX_DEFAULT_HEIGHT;
+            }
+            if !opts.cam_dist_set {
+                opts.cam_dist = if is_merger { 32.0 } else { 29.0 };
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = if is_merger { 0.92 } else { 1.18 };
+            }
+            if !opts.fov_set {
+                opts.fov = 0.72;
+            }
+            if opts.particles.is_none() {
+                opts.particles = Some(65_536);
+            }
+            opts.layers.bloom = true;
+        }
+        Mode::Spiral => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 25.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.10;
+            }
+        }
+        Mode::Parity | Mode::Merger | Mode::Plummer | Mode::Snapshot => {}
+    }
 }
 
 /// Validates numeric bounds on parsed [`CliOptions`].
@@ -315,9 +452,11 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
 
 /// Returns concise CLI usage documentation.
 fn usage_text() -> &'static str {
-    "Usage: atome-galaxy [--mode parity|spiral|merger|plummer|snapshot]\n\
+    "Usage: atome-galaxy [--mode parity|spiral|merger|hero|imax|merger-imax|\
+     plummer|snapshot]\n\
      \x20 [--particles N] [--steps N] [--dt F] [--softening F] [--theta F]\n\
      \x20 [--solver direct|tree] [--frames N] [--width N] [--height N]\n\
+     \x20 [--tile-height N] [--tonemap asinh|aces]\n\
      \x20 [--cam-dist F] [--cam-el F] [--cam-az F] [--fov F] [--exposure F]\n\
      \x20 [--show-dm] [--no-bg] [--bloom] [--gpu] [--resume]\n\
      \x20 [--seed HEX|DEC] [--out-dir DIR]"
@@ -617,11 +756,16 @@ fn render_and_record_frame(
     let (sha, red_sum) = if opts.exec.resume && path.exists() {
         (file_sha256_hex(&path)?, 0.0)
     } else {
-        let hdr =
-            render_galaxy_hdr(state, &cam).map_err(|e| format!("render failed: {e}"))?;
+        let hdr = render_galaxy_hubble_hdr(state, &cam, ctx.seed)
+            .map_err(|e| format!("render failed: {e}"))?;
         let red = hdr_red_sum(&hdr)?;
-        let digest = write_hdr_ppm_p6_streaming(&path, &hdr, ctx.bloom_strength)
-            .map_err(|e| format!("write PPM '{}' failed: {e}", path.display()))?;
+        let digest = write_hdr_ppm_p6_streaming_mode(
+            &path,
+            &hdr,
+            ctx.bloom_strength,
+            opts.tonemap,
+        )
+        .map_err(|e| format!("write PPM '{}' failed: {e}", path.display()))?;
         (digest, red)
     };
 
@@ -738,6 +882,264 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn encode_tile_header(
+    width: usize,
+    height: usize,
+    row_start: usize,
+    tile_h: usize,
+    n_particles: usize,
+    seed: u64,
+) -> [u8; TILE_HEADER_BYTES] {
+    let mut hdr = [0_u8; TILE_HEADER_BYTES];
+    if let Some(dst) = hdr.get_mut(0..8) {
+        dst.copy_from_slice(TILE_MAGIC);
+    }
+    let fields = [
+        u32::try_from(width).unwrap_or(0).to_le_bytes(),
+        u32::try_from(height).unwrap_or(0).to_le_bytes(),
+        u32::try_from(row_start).unwrap_or(0).to_le_bytes(),
+        u32::try_from(tile_h).unwrap_or(0).to_le_bytes(),
+        u32::try_from(n_particles).unwrap_or(0).to_le_bytes(),
+    ];
+    for (idx, bytes) in fields.iter().enumerate() {
+        let off = 8 + idx * 4;
+        if let Some(dst) = hdr.get_mut(off..off + 4) {
+            dst.copy_from_slice(bytes);
+        }
+    }
+    if let Some(dst) = hdr.get_mut(28..36) {
+        dst.copy_from_slice(&seed.to_le_bytes());
+    }
+    hdr
+}
+
+fn load_tile_checkpoint(
+    path: &Path,
+    expected_hdr: &[u8; TILE_HEADER_BYTES],
+    dst_slice: &mut [[f32; 3]],
+) -> bool {
+    let expected_payload = dst_slice.len().saturating_mul(12);
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let expected_len = u64::try_from(TILE_HEADER_BYTES + expected_payload).unwrap_or(0);
+    if meta.len() != expected_len {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut hdr = [0_u8; TILE_HEADER_BYTES];
+    if reader.read_exact(&mut hdr).is_err() || &hdr != expected_hdr {
+        return false;
+    }
+    let mut buf = [0_u8; 12];
+    for px in dst_slice.iter_mut() {
+        if reader.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        *px = [
+            f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        ];
+    }
+    true
+}
+
+fn save_tile_checkpoint(
+    path: &Path,
+    hdr: &[u8; TILE_HEADER_BYTES],
+    src_slice: &[[f32; 3]],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("hdrf32.tmp");
+    let file = File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+    writer.write_all(hdr).map_err(|e| e.to_string())?;
+    for px in src_slice {
+        writer
+            .write_all(&px[0].to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(&px[1].to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(&px[2].to_le_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    drop(writer);
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Executes resumable tiled 18K IMAX Hubble rendering (`imax` or `merger-imax`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential tile loop, resume checkpointing, bloom, preview, and manifest"
+)]
+fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
+    let n = opts.particles.unwrap_or(65_536);
+    let total_steps = opts.steps.unwrap_or_else(|| opts.mode.default_steps());
+    let seed = opts.seed.unwrap_or(0xA70E_6A1A_0001_u64);
+    let solver = opts.solver.unwrap_or(if opts.exec.gpu || n <= 512 {
+        SolverKind::Direct
+    } else {
+        SolverKind::Tree
+    });
+    let params = SimParams {
+        g_const: 1.0,
+        softening: opts.softening,
+        dt: opts.dt,
+        theta: opts.theta,
+    };
+    let out_dir = opts
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("export").join(opts.mode.label()));
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create out_dir '{}' failed: {e}", out_dir.display()))?;
+
+    let mut state = generate_galaxy(&GalaxyIcConfig {
+        preset: opts.mode.preset(),
+        n_particles: n,
+        seed,
+    })
+    .map_err(|e| format!("generate_galaxy failed: {e}"))?;
+    let rep = if opts.exec.gpu {
+        let mut gpu = GpuVisualSession::new(&state, &params)?;
+        GpuVisualSession::advance_and_download(
+            &mut gpu,
+            &mut state,
+            &params,
+            total_steps,
+        )?
+    } else {
+        initialize_accel(&mut state, &params, solver)
+            .map_err(|e| format!("init accel failed: {e}"))?;
+        advance_steps(&mut state, &params, solver, total_steps)
+            .map_err(|e| format!("advance_steps failed: {e}"))?
+    };
+
+    let cam = GalaxyCamera {
+        width: opts.width,
+        height: opts.height,
+        distance: opts.cam_dist,
+        azimuth: opts.cam_az,
+        elevation: opts.cam_el,
+        fov_y_rad: opts.fov,
+        exposure: opts.exposure,
+        show_dark_matter: opts.layers.show_dm,
+        show_background: !opts.layers.no_bg,
+    };
+    let tile_h = opts
+        .tile_height
+        .unwrap_or(AUTO_TILE_HEIGHT)
+        .min(cam.height)
+        .max(1);
+    let n_tiles = cam.height.div_ceil(tile_h);
+    let mut img = HdrImage::zeros(cam.width, cam.height);
+    let t_total = Instant::now();
+    let label = opts.mode.label().to_ascii_uppercase();
+
+    for t_idx in 0..n_tiles {
+        let row_start = t_idx * tile_h;
+        let th = tile_h.min(cam.height - row_start);
+        let row_end = row_start + th;
+        let px_start = row_start * cam.width;
+        let px_end = row_end * cam.width;
+        let hdr = encode_tile_header(cam.width, cam.height, row_start, th, n, seed);
+        let ckpt = out_dir
+            .join("tiles")
+            .join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"));
+
+        if opts.exec.resume
+            && let Some(dst) = img.rgb_f32.get_mut(px_start..px_end)
+            && load_tile_checkpoint(&ckpt, &hdr, dst)
+        {
+            out_line(&format!(
+                "{label} tile={:02}/{n_tiles:02} rows={row_start}..{row_end} \
+                 SKIP(resume)",
+                t_idx + 1
+            ));
+            continue;
+        }
+        let t0 = Instant::now();
+        let tile = render_galaxy_hubble_tile(&state, &cam, seed, row_start, th)
+            .map_err(|e| format!("render tile failed: {e}"))?;
+        if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
+            dst.copy_from_slice(&tile.rgb_f32);
+            save_tile_checkpoint(&ckpt, &hdr, dst)?;
+        }
+        out_line(&format!(
+            "{label} tile={:02}/{n_tiles:02} rows={row_start}..{row_end} dt={:.2}s",
+            t_idx + 1,
+            t0.elapsed().as_secs_f64()
+        ));
+    }
+
+    let bloom_strength = if opts.layers.bloom {
+        DEFAULT_BLOOM_STRENGTH
+    } else {
+        0.0
+    };
+    let out_name = format!("{}_18k.ppm", opts.mode.label());
+    let red_bits = hdr_red_sum(&img)?.to_bits();
+    let sha = write_hdr_ppm_p6_streaming_mode(
+        &out_dir.join(&out_name),
+        &img,
+        bloom_strength,
+        opts.tonemap,
+    )
+    .map_err(|e| format!("write PPM failed: {e}"))?;
+    out_line(&format!(
+        "{label} dims={}x{} n={n} steps={total_steps} virial={:.3} \
+         elapsed_s={:.2} red_bits=0x{red_bits:016x} sha256={sha}",
+        cam.width,
+        cam.height,
+        rep.virial_ratio,
+        t_total.elapsed().as_secs_f64()
+    ));
+    let mut entries = vec![ManifestEntry {
+        filename: out_name,
+        mode: opts.mode.label().to_owned(),
+        dims: (cam.width, cam.height),
+        spp: 1,
+        seed,
+        ppm_sha256: sha,
+        red_bits,
+    }];
+    if cam.width > 4_096 {
+        let prev_name = format!("{}_preview_4k.ppm", opts.mode.label());
+        let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+            &out_dir.join(&prev_name),
+            &img,
+            bloom_strength,
+            4_096,
+            opts.tonemap,
+        )
+        .map_err(|e| format!("write preview PPM failed: {e}"))?;
+        out_line(&format!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}"));
+        entries.push(ManifestEntry {
+            filename: prev_name,
+            mode: format!("{}-preview", opts.mode.label()),
+            dims: (pw, ph),
+            spp: 1,
+            seed,
+            ppm_sha256: psha,
+            red_bits,
+        });
+    }
+    write_results_manifest(&out_dir.join("manifest.txt"), &entries)
+        .map_err(|e| format!("write manifest failed: {e}"))?;
+    Ok(())
+}
+
 /// Binary entry point returning structured exit codes.
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -750,7 +1152,8 @@ fn main() -> ExitCode {
     };
     let result = match opts.mode {
         Mode::Parity => run_parity_mode(&opts),
-        Mode::Spiral | Mode::Merger | Mode::Plummer | Mode::Snapshot => {
+        Mode::Imax | Mode::MergerImax => run_imax_mode(&opts),
+        Mode::Spiral | Mode::Merger | Mode::Hero | Mode::Plummer | Mode::Snapshot => {
             run_visual_mode(&opts)
         }
     };
@@ -838,6 +1241,28 @@ mod tests {
         assert!(parsed.layers.bloom);
         assert!(parsed.exec.resume);
         assert_eq!(parsed.seed, Some(0xDEAD_BEEF));
+
+        let hero = parse_args(&args(&["--mode", "hero"]))?;
+        assert_eq!(hero.mode, Mode::Hero);
+        assert_eq!((hero.width, hero.height), (3_840, 2_160));
+        assert!(hero.layers.bloom);
+
+        let imax = parse_args(&args(&["--mode", "imax"]))?;
+        assert_eq!(imax.mode, Mode::Imax);
+        assert_eq!((imax.width, imax.height), (18_000, 12_588));
+        assert!(imax.layers.bloom);
+
+        let mimax = parse_args(&args(&[
+            "--mode",
+            "merger-imax",
+            "--tile-height",
+            "256",
+            "--tonemap",
+            "aces",
+        ]))?;
+        assert_eq!(mimax.mode, Mode::MergerImax);
+        assert_eq!(mimax.tile_height, Some(256));
+        assert_eq!(mimax.tonemap, ToneMapMode::AcesFilmic);
         Ok(())
     }
 
