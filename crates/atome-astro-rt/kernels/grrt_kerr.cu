@@ -360,12 +360,13 @@ astro_disk_texture(const f64 px,
                    const f64 pz,
                    const f64 rho,
                    const f64 r_s,
+                   const f64 phase_shift,
                    f64&      out_density,
                    f64&      out_emit,
                    f64&      out_fbm)
 {
     const f64 r_rs  = rho / r_s;
-    const f64 twist = 13.5 / astro_sqrt(r_rs);
+    const f64 twist = 13.5 / astro_sqrt(r_rs) + phase_shift;
     const f64 ct    = astro_cos(twist);
     const f64 st    = astro_sin(twist);
     const f64 c1    = px / rho;
@@ -943,6 +944,7 @@ struct KerrSceneParams {
     f64 hg_asymmetry;
     f64 t_peak_k;
     f64 r_cam;
+    f64 disk_time;
 };
 
 __device__ __forceinline__ void
@@ -1189,7 +1191,15 @@ kerr_extinction_components(const f64              px,
         const f64 inv_rho_s = astro_sqrt(inv_rho);
         const f64 r_decay   = inv_rho_s * astro_sqrt(inv_rho_s);
         f64       d_tex     = 0.0;
-        astro_disk_texture(px, pz, rho, r_s, d_tex, out_emit_tex, out_fbm);
+        f64       phase     = 0.0;
+        if (sc.disk_time != 0.0) {
+            const f64 sqrt_m = astro_sqrt(sc.mass);
+            const f64 omega  = sqrt_m / (rho * astro_sqrt(rho)
+                                         + (sc.spin * sc.mass) * sqrt_m);
+            phase            = omega * sc.disk_time;
+        }
+        astro_disk_texture(px, pz, rho, r_s, phase, d_tex,
+                           out_emit_tex, out_fbm);
         out_disk = sc.disk_sigma0 * s_in * s_out * r_decay * v_prof * d_tex;
     }
     out_corona = 0.0;
@@ -1466,6 +1476,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
     const atome_astro::f64                    hg_asymmetry,
     const atome_astro::f64                    t_peak_k,
     const atome_astro::f64                    r_cam,
+    const atome_astro::f64                    disk_time,
     const atome_astro::uint32_t               steps_per_launch,
     const atome_astro::uint32_t               n_active)
 {
@@ -1475,7 +1486,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
     }
     const atome_astro::KerrSceneParams sc{
         mass, spin, r_outer, rho_in, rho_out, disk_sigma0, corona_sigma0,
-        albedo, hg_asymmetry, t_peak_k, r_cam};
+        albedo, hg_asymmetry, t_peak_k, r_cam, disk_time};
     const atome_astro::f64 a      = spin * mass;
     const atome_astro::f64 d_hor  = mass * mass - a * a;
     const atome_astro::f64 r_plus = mass + atome_astro::astro_sqrt(

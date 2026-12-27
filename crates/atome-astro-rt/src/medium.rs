@@ -314,8 +314,22 @@ impl TotalXs for SchwarzschildDiskCorona {
 #[inline]
 #[must_use]
 pub(crate) fn disk_texture(px: f64, pz: f64, rho: f64, r_s: f64) -> (f64, f64, f64) {
+    disk_texture_at(px, pz, rho, r_s, 0.0)
+}
+
+/// Evaluates [`disk_texture`] with an additional azimuthal pullback phase
+/// `phase_shift` (radians) for prograde Keplerian plasma advection.
+#[inline]
+#[must_use]
+pub(crate) fn disk_texture_at(
+    px: f64,
+    pz: f64,
+    rho: f64,
+    r_s: f64,
+    phase_shift: f64,
+) -> (f64, f64, f64) {
     let r_rs = rho / r_s;
-    let twist = 13.5 / r_rs.sqrt();
+    let twist = 13.5 / r_rs.sqrt() + phase_shift;
     let ct = twist.cos();
     let st = twist.sin();
     let c1 = px / rho;

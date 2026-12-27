@@ -12,7 +12,7 @@
 //! [`planck_blackbody_rgb`] evaluated at observed temperature `g * T_emit`
 //! where `g` is the exact covariant redshift/Doppler factor.
 
-use crate::medium::{disk_texture, planck_blackbody_rgb};
+use crate::medium::{disk_texture_at, planck_blackbody_rgb};
 use crate::metric::{background_sky_rgb, sample_henyey_greenstein};
 use crate::reduce::{REDUCTION_BLOCK_SIZE, canonical_reduce_f64, scheduled_reduce_f64};
 use crate::render::{CameraBasis, FrameBuffer};
@@ -388,6 +388,9 @@ pub struct KerrDiskCorona {
     pub hg_asymmetry: f64,
     /// Peak rest-frame Novikov-Thorne disk temperature (Kelvin).
     pub t_peak_k: f64,
+    /// Coordinate time `t` (in units of `M`) driving prograde Keplerian
+    /// plasma advection (`0.0` matches the static hero/IMAX reference).
+    pub disk_time: f64,
 }
 
 impl Default for KerrDiskCorona {
@@ -423,7 +426,21 @@ impl KerrDiskCorona {
             albedo: 0.08,
             hg_asymmetry: 0.48,
             t_peak_k,
+            disk_time: 0.0,
         }
+    }
+
+    /// Prograde Keplerian pullback phase `Omega_K(rho) * disk_time` (radians)
+    /// matching the covariant emitter velocity `v_x = +Omega*z, v_z = -Omega*x`.
+    #[inline]
+    #[must_use]
+    pub fn disk_phase_shift(&self, rho: f64) -> f64 {
+        if self.disk_time == 0.0 {
+            return 0.0;
+        }
+        let sqrt_m = self.mass.sqrt();
+        let omega = sqrt_m / (rho * rho.sqrt() + self.a() * sqrt_m);
+        omega * self.disk_time
     }
 
     /// Spin length `a = spin * mass`.
@@ -461,7 +478,8 @@ impl KerrDiskCorona {
             let inv_rho = self.rho_in / rho;
             let inv_rho_s = inv_rho.sqrt();
             let r_decay = inv_rho_s * inv_rho_s.sqrt();
-            let (d_tex, _, _) = disk_texture(pos[0], pos[2], rho, r_s);
+            let (d_tex, _, _) =
+                disk_texture_at(pos[0], pos[2], rho, r_s, self.disk_phase_shift(rho));
             self.disk_sigma0 * s_in * s_out * r_decay * v_prof * d_tex
         } else {
             0.0
@@ -561,7 +579,8 @@ impl KerrDiskCorona {
             let f_nt = if f_nt_raw > 0.0 { f_nt_raw } else { 0.0 };
             let t_norm = (f_nt / NOVIKOV_THORNE_PEAK).clamp(0.0, 1.0).sqrt().sqrt();
             let g = kerr_redshift_factor(pos, p, self.mass, self.a(), r_cam);
-            let (_, emit_tex, fbm) = disk_texture(pos[0], pos[2], rho, r_s);
+            let (_, emit_tex, fbm) =
+                disk_texture_at(pos[0], pos[2], rho, r_s, self.disk_phase_shift(rho));
             let t_emit = self.t_peak_k * (0.20 + 0.80 * t_norm) * (0.76 + 0.34 * fbm);
             let t_obs = t_emit * g;
             let bb = planck_blackbody_rgb(t_obs);
@@ -1192,6 +1211,49 @@ mod tests {
         };
         let tcmp = compare_frames_ulp(&cpu, &stitched)?;
         assert_eq!(tcmp.max_ulp_diff, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn kerr_disk_time_advects_prograde_and_preserves_majorant() -> Result<(), McError> {
+        let mut medium = KerrDiskCorona::default();
+        assert!(medium.disk_phase_shift(6.0).abs() <= 1.0e-15);
+        let rho = 6.0_f64;
+        let phi0 = 0.7_f64;
+        let r_s = 2.0 * medium.mass;
+        medium.disk_time = 25.0;
+        let dphi = medium.disk_phase_shift(rho);
+        assert!(dphi > 0.0);
+        let base = disk_texture_at(rho * phi0.cos(), rho * phi0.sin(), rho, r_s, 0.0);
+        let adv = disk_texture_at(
+            rho * (phi0 - dphi).cos(),
+            rho * (phi0 - dphi).sin(),
+            rho,
+            r_s,
+            dphi,
+        );
+        assert!((base.0 - adv.0).abs() < 1.0e-12);
+        assert!((base.1 - adv.1).abs() < 1.0e-12);
+        assert!((base.2 - adv.2).abs() < 1.0e-12);
+
+        let p = [rho, 0.01, 0.5];
+        let sig = medium.total(&Point::new(p[0], p[1], p[2]), 1.0)?;
+        let maj = medium.segment_majorant(p, 0.5);
+        assert!(sig <= maj, "advected Kerr majorant violated: {sig} > {maj}");
+
+        let cfg = KerrRenderConfig {
+            width: 16,
+            height: 12,
+            spp: 2,
+            max_steps: 512,
+            ..KerrRenderConfig::default()
+        };
+        let f0 = render_kerr_frame_cpu(&cfg, &KerrDiskCorona::default())?;
+        let f1 = render_kerr_frame_cpu(&cfg, &medium)?;
+        assert_ne!(
+            sha256_hex(&encode_ppm_p6(&f0)),
+            sha256_hex(&encode_ppm_p6(&f1))
+        );
         Ok(())
     }
 }

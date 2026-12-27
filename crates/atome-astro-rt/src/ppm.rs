@@ -25,6 +25,9 @@ pub enum ToneMapMode {
     /// Lupton et al. (2004) astronomical `asinh` stretch preserving Planckian
     /// blue and crimson chromaticity across `> 12` stops of dynamic range.
     LuptonAsinh,
+    /// Warm clamped Gargantua orange-gold regrade (Planck temperature inversion
+    /// into the pre-blue-tail ramp, soft highlight compression, and ACES).
+    GargantuaOrange,
 }
 
 /// Narrow isolated `f64 -> f32` cast for compact linear HDR storage.
@@ -405,6 +408,128 @@ pub fn tonemap_rgb_u8_mode(rgb: [f64; 3], mode: ToneMapMode) -> [u8; 3] {
     match mode {
         ToneMapMode::AcesFilmic => tonemap_rgb_u8(rgb),
         ToneMapMode::LuptonAsinh => tonemap_lupton_asinh_u8(rgb),
+        ToneMapMode::GargantuaOrange => tonemap_rgb_u8(regrade_gargantua_orange_rgb(rgb)),
+    }
+}
+
+/// Planck spectral constants matching `medium.rs` (`650 nm` red, `450 nm` blue).
+const ORANGE_PLANCK_C_R: f64 = 22_135.028_876_923_076;
+const ORANGE_PLANCK_C_B: f64 = 31_972.819_488_888_887;
+const ORANGE_PLANCK_REF_R: f64 = 39.011_682_720_672;
+const ORANGE_PLANCK_REF_B: f64 = 205.191_066_901_27;
+
+/// Smooth cubic Hermite ramp on `[edge0, edge1]`.
+#[inline]
+#[must_use]
+fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates `ln(B/R)` for a Planckian blackbody at temperature `temp_k` (K).
+#[inline]
+#[must_use]
+fn planck_log_br(temp_k: f64) -> f64 {
+    let r = ORANGE_PLANCK_REF_R / (ORANGE_PLANCK_C_R / temp_k).exp_m1();
+    let b = ORANGE_PLANCK_REF_B / (ORANGE_PLANCK_C_B / temp_k).exp_m1();
+    (b / r).ln()
+}
+
+/// Monotonic 24-step bisection inverting `ln(B/R)` to Planck temperature `T`
+/// inside `[400, 120_000] K` (zero `as`, zero `powf`).
+#[inline]
+#[must_use]
+fn invert_planck_temp_k(log_br: f64) -> f64 {
+    let mut lo = 400.0_f64.ln();
+    let mut hi = 120_000.0_f64.ln();
+    if log_br <= planck_log_br(400.0) {
+        return 400.0;
+    }
+    if log_br >= planck_log_br(120_000.0) {
+        return 120_000.0;
+    }
+    for _ in 0..24_u32 {
+        let mid = f64::midpoint(lo, hi);
+        if planck_log_br(mid.exp()) < log_br {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi).exp()
+}
+
+/// Regrades a linear HDR RGB pixel from unclamped blue-Doppler Planck radiance
+/// into the warm clamped Gargantua orange-gold palette (`t_scale=9200 K`,
+/// `t_clamp=1.28`, `exposure=1.12`, `compress_k=0.05`, sky blend `[0.002, 0.015]`).
+#[inline]
+#[must_use]
+pub fn regrade_gargantua_orange_rgb(rgb: [f64; 3]) -> [f64; 3] {
+    let r = if rgb[0] > 0.0 && rgb[0].is_finite() {
+        rgb[0]
+    } else {
+        0.0
+    };
+    let g = if rgb[1] > 0.0 && rgb[1].is_finite() {
+        rgb[1]
+    } else {
+        0.0
+    };
+    let b = if rgb[2] > 0.0 && rgb[2].is_finite() {
+        rgb[2]
+    } else {
+        0.0
+    };
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let exposure = 1.12_f64;
+    if lum <= 0.002 {
+        return [r * exposure, g * exposure, b * exposure];
+    }
+    let log_br = ((b + 1.0e-9) / (r + 1.0e-9)).ln();
+    let t_obs = invert_planck_temp_k(log_br);
+    let x = (t_obs / 9_200.0).clamp(0.0, 1.28);
+    let (rr, rg, rb) = if x < 0.15 {
+        let u = x / 0.15;
+        (0.65 * u, 0.08 * u, 0.01 * u)
+    } else if x < 0.55 {
+        let u = (x - 0.15) / 0.40;
+        (0.65 + 0.35 * u, 0.08 + 0.26 * u, 0.01 + 0.03 * u)
+    } else if x < 0.95 {
+        let u = (x - 0.55) / 0.40;
+        (1.00, 0.34 + 0.38 * u, 0.04 + 0.26 * u)
+    } else {
+        let u = (x - 0.95) / 0.40;
+        (1.00, 0.72 + 0.22 * u, 0.30 + 0.52 * u)
+    };
+    let y_ramp = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb;
+    let lum_eff = lum / (1.0 + 0.05 * lum);
+    let scale = lum_eff / (y_ramp + 1.0e-12);
+    let w_disk = smoothstep_f64(0.002, 0.015, lum);
+    let inv_w = 1.0 - w_disk;
+    [
+        (rr * scale * w_disk + r * inv_w) * exposure,
+        (rg * scale * w_disk + g * inv_w) * exposure,
+        (rb * scale * w_disk + b * inv_w) * exposure,
+    ]
+}
+
+/// Regrades a full [`HdrImage`] into the warm clamped Gargantua orange-gold
+/// linear HDR space so downstream pyramid bloom glows molten gold-orange.
+#[must_use]
+fn regrade_hdr_gargantua_orange(img: &HdrImage) -> HdrImage {
+    let mut rgb_f32 = Vec::with_capacity(img.rgb_f32.len());
+    for &px in &img.rgb_f32 {
+        let rg = regrade_gargantua_orange_rgb([
+            f64::from(px[0]),
+            f64::from(px[1]),
+            f64::from(px[2]),
+        ]);
+        rgb_f32.push([f64_to_f32(rg[0]), f64_to_f32(rg[1]), f64_to_f32(rg[2])]);
+    }
+    HdrImage {
+        width: img.width,
+        height: img.height,
+        rgb_f32,
     }
 }
 
@@ -472,14 +597,28 @@ pub fn encode_ppm_p6_with_mode(
     bloom_strength: f64,
     mode: ToneMapMode,
 ) -> Vec<u8> {
+    let (hdr_opt, out_mode) = if mode == ToneMapMode::GargantuaOrange {
+        let raw = HdrImage::from_frame_buffer(frame);
+        (
+            Some(regrade_hdr_gargantua_orange(&raw)),
+            ToneMapMode::AcesFilmic,
+        )
+    } else {
+        (None, mode)
+    };
     let use_bloom = bloom_strength.is_finite()
         && bloom_strength > 0.0
         && frame.width > 0
         && frame.height > 0
         && frame.rgb.len() == frame.width.saturating_mul(frame.height);
     let bloom = if use_bloom {
-        let img = HdrImage::from_frame_buffer(frame);
-        compute_pyramid_bloom(&img, bloom_strength)
+        hdr_opt.as_ref().map_or_else(
+            || {
+                let img = HdrImage::from_frame_buffer(frame);
+                compute_pyramid_bloom(&img, bloom_strength)
+            },
+            |warm| compute_pyramid_bloom(warm, bloom_strength),
+        )
     } else {
         None
     };
@@ -493,7 +632,13 @@ pub fn encode_ppm_p6_with_mode(
     for y in 0..h {
         let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / hf;
         for x in 0..w {
-            let base = frame.rgb.get(y * w + x).copied().unwrap_or([0.0; 3]);
+            let base = hdr_opt.as_ref().map_or_else(
+                || frame.rgb.get(y * w + x).copied().unwrap_or([0.0; 3]),
+                |warm| {
+                    let p = warm.rgb_f32.get(y * w + x).copied().unwrap_or([0.0; 3]);
+                    [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
+                },
+            );
             let combined = if let Some(b) = &bloom {
                 let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5) / wf;
                 let glow = sample_bilinear(&b.rgb, b.width, b.height, u, v);
@@ -505,7 +650,7 @@ pub fn encode_ppm_p6_with_mode(
             } else {
                 base
             };
-            out.extend_from_slice(&tonemap_rgb_u8_mode(combined, mode));
+            out.extend_from_slice(&tonemap_rgb_u8_mode(combined, out_mode));
         }
     }
     out
@@ -547,6 +692,15 @@ pub fn write_hdr_ppm_p6_streaming_mode(
     bloom_strength: f64,
     mode: ToneMapMode,
 ) -> io::Result<String> {
+    if mode == ToneMapMode::GargantuaOrange {
+        let warm = regrade_hdr_gargantua_orange(img);
+        return write_hdr_ppm_p6_streaming_mode(
+            path,
+            &warm,
+            bloom_strength,
+            ToneMapMode::AcesFilmic,
+        );
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -916,6 +1070,25 @@ mod tests {
         assert!(
             sky_u8[0] < 8 && sky_u8[1] < 8 && sky_u8[2] < 8,
             "expected dark deep sky, got {sky_u8:?}"
+        );
+    }
+
+    #[test]
+    fn gargantua_orange_clamps_hot_blue_to_warm_ivory() {
+        let hot = crate::medium::planck_blackbody_rgb(18_000.0);
+        let warm = regrade_gargantua_orange_rgb(hot);
+        let warm_u8 = tonemap_rgb_u8(warm);
+        assert!(
+            warm_u8[0] >= warm_u8[1] && warm_u8[1] >= warm_u8[2],
+            "expected warm ivory for 18000K, got {warm_u8:?}"
+        );
+        let sky = tonemap_rgb_u8_mode(
+            [0.00018, 0.00024, 0.00055],
+            ToneMapMode::GargantuaOrange,
+        );
+        assert!(
+            sky[0] < 16 && sky[1] < 16 && sky[2] < 16,
+            "expected dark deep sky under orange grade, got {sky:?}"
         );
     }
 }

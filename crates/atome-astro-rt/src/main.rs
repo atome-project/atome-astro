@@ -76,6 +76,7 @@ enum Mode {
     Kerr,
     KerrImax,
     KerrOrbit,
+    KerrLive,
     KerrConvergence,
     KerrParity,
 }
@@ -94,6 +95,7 @@ struct CliOptions {
     height_set: bool,
     spp: u32,
     frames: u32,
+    frames_set: bool,
     max_steps: u32,
     seed: u64,
     gpu: bool,
@@ -109,6 +111,8 @@ struct CliOptions {
     cam_radius_set: bool,
     fov_set: bool,
     spin: f64,
+    duration: f64,
+    disk_time: f64,
     t_peak_k: Option<f64>,
     tonemap: Option<ToneMapMode>,
     out_dir: Option<PathBuf>,
@@ -125,6 +129,7 @@ impl Default for CliOptions {
             height_set: false,
             spp: rc.spp,
             frames: 8,
+            frames_set: false,
             max_steps: rc.max_steps,
             seed: rc.seed,
             gpu: false,
@@ -140,6 +145,8 @@ impl Default for CliOptions {
             cam_radius_set: false,
             fov_set: false,
             spin: 0.998,
+            duration: 50.0,
+            disk_time: 0.0,
             t_peak_k: None,
             tonemap: None,
             out_dir: None,
@@ -183,6 +190,7 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "kerr" => Mode::Kerr,
                 "kerr-imax" => Mode::KerrImax,
                 "kerr-orbit" => Mode::KerrOrbit,
+                "kerr-live" => Mode::KerrLive,
                 "kerr-convergence" => Mode::KerrConvergence,
                 "kerr-parity" => Mode::KerrParity,
                 _ => return Err(format!("unknown mode '{val}'")),
@@ -219,6 +227,7 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
             opts.frames = val
                 .parse::<u32>()
                 .map_err(|_| format!("invalid --frames '{val}'"))?;
+            opts.frames_set = true;
         }
         "--max-steps" => {
             opts.max_steps = val
@@ -270,6 +279,16 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
             }
             opts.spin = s;
         }
+        "--duration" => {
+            let d = parse_f64("--duration", val)?;
+            if d < 0.0 {
+                return Err("--duration must be >= 0".into());
+            }
+            opts.duration = d;
+        }
+        "--disk-time" => {
+            opts.disk_time = parse_f64("--disk-time", val)?;
+        }
         "--t-peak" => {
             let t = parse_f64("--t-peak", val)?;
             if t <= 100.0 {
@@ -281,9 +300,10 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
             opts.tonemap = Some(match val {
                 "asinh" => ToneMapMode::LuptonAsinh,
                 "aces" => ToneMapMode::AcesFilmic,
+                "orange" => ToneMapMode::GargantuaOrange,
                 _ => {
                     return Err(format!(
-                        "unknown --tonemap '{val}' (expected asinh|aces)"
+                        "unknown --tonemap '{val}' (expected asinh|aces|orange)"
                     ));
                 }
             });
@@ -348,7 +368,7 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
             };
         }
         opts.bloom = true;
-    } else if opts.mode == Mode::Kerr {
+    } else if matches!(opts.mode, Mode::Kerr | Mode::KerrLive) {
         if !opts.cam_radius_set {
             opts.cam_radius = 36.0;
         }
@@ -357,6 +377,9 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
         }
         if !opts.fov_set {
             opts.fov_y_rad = 0.72;
+        }
+        if opts.mode == Mode::KerrLive && !opts.frames_set {
+            opts.frames = 240;
         }
     }
     Ok(Some(opts))
@@ -372,7 +395,7 @@ fn print_usage() {
     println!("atome-astro — verified astrophysics & cosmology Monte Carlo renderer");
     println!(
         "usage: atome-astro [--mode hero|imax|orbit|convergence|parity|\
-         kerr|kerr-imax|kerr-orbit|kerr-convergence|kerr-parity] \
+         kerr|kerr-imax|kerr-orbit|kerr-live|kerr-convergence|kerr-parity] \
          [--width N] [--height N]"
     );
     println!(
@@ -384,8 +407,8 @@ fn print_usage() {
          [--steps-per-launch N] [--cam-el F] [--cam-radius F] [--fov F]"
     );
     println!(
-        "                   [--spin F] [--t-peak K] [--tonemap asinh|aces] \
-         [--out-dir DIR]"
+        "                   [--spin F] [--duration T] [--disk-time T] \
+         [--t-peak K] [--tonemap asinh|aces|orange] [--out-dir DIR]"
     );
 }
 
@@ -761,7 +784,8 @@ fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
         | Mode::Orbit
         | Mode::Kerr
         | Mode::KerrImax
-        | Mode::KerrOrbit => ToneMapMode::LuptonAsinh,
+        | Mode::KerrOrbit
+        | Mode::KerrLive => ToneMapMode::LuptonAsinh,
         Mode::Convergence | Mode::Parity | Mode::KerrConvergence | Mode::KerrParity => {
             ToneMapMode::AcesFilmic
         }
@@ -1134,6 +1158,7 @@ fn make_kerr_medium(opts: &CliOptions) -> Result<KerrDiskCorona, String> {
     if let Some(t) = opts.t_peak_k {
         medium.t_peak_k = t;
     }
+    medium.disk_time = opts.disk_time;
     Ok(medium)
 }
 
@@ -1414,6 +1439,121 @@ fn run_kerr_orbit(
                 "kerr-orbit-gpu".into()
             } else {
                 "kerr-orbit".into()
+            },
+            dims: (cfg.width, cfg.height),
+            spp: cfg.spp,
+            seed: cfg.seed,
+            ppm_sha256: sha,
+            red_bits,
+        });
+        if let Some(dir) = &opts.out_dir
+            && (f + 1) % 10 == 0
+        {
+            write_results_manifest(&dir.join("manifest.txt"), &entries)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(dir) = &opts.out_dir {
+        write_results_manifest(&dir.join("manifest.txt"), &entries)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary reports rendered Kerr live frames and ETA to stdout"
+)]
+fn run_kerr_live(
+    opts: &CliOptions,
+    mut gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), String> {
+    if opts.frames == 0 {
+        return Err("--frames must be at least 1".into());
+    }
+    let mut medium = make_kerr_medium(opts)?;
+    let max_steps = opts.max_steps.max(1536);
+    let has_gpu = gpu_ctx.is_some();
+    let total_f = f64::from(opts.frames);
+    let rays_per_frame = f64::from(u32::try_from(opts.width).unwrap_or(1))
+        * f64::from(u32::try_from(opts.height).unwrap_or(1))
+        * f64::from(opts.spp);
+    let mut entries = Vec::with_capacity(usize::try_from(opts.frames).unwrap_or(1));
+    let mut rendered_count = 0_u32;
+    let mut rendered_secs = 0.0_f64;
+
+    for f in 0..opts.frames {
+        let disk_t = opts.disk_time + opts.duration * (f64::from(f) / total_f);
+        medium.disk_time = disk_t;
+        let filename = format!("kerr_live_{f:04}.ppm");
+
+        if opts.resume
+            && let Some(dir) = &opts.out_dir
+            && let Some(sha) =
+                valid_existing_ppm(&dir.join(&filename), opts.width, opts.height)
+        {
+            println!(
+                "KERR_LIVE frame={f:04}/{} t={disk_t:.3} SKIP(resume) sha256={sha}",
+                opts.frames
+            );
+            entries.push(ManifestEntry {
+                filename,
+                mode: if has_gpu {
+                    "kerr-live-gpu-resumed".into()
+                } else {
+                    "kerr-live-resumed".into()
+                },
+                dims: (opts.width, opts.height),
+                spp: opts.spp,
+                seed: opts.seed,
+                ppm_sha256: sha,
+                red_bits: 0,
+            });
+            continue;
+        }
+
+        // Fixed camera and frame_index=0 lock background stars and shadow RNG.
+        let mut cfg = make_kerr_cfg(opts, max_steps);
+        cfg.frame_index = 0;
+        let t0 = Instant::now();
+        let frame = render_kerr_tile_with_backend(
+            &cfg,
+            &medium,
+            opts,
+            gpu_ctx.as_deref_mut(),
+            0,
+            cfg.height,
+        )?;
+        let dt = t0.elapsed().as_secs_f64();
+        rendered_count = rendered_count.saturating_add(1);
+        rendered_secs += dt;
+        let mrays_s = if dt > 0.0 {
+            (rays_per_frame / 1.0e6) / dt
+        } else {
+            0.0
+        };
+        let avg_dt = rendered_secs / f64::from(rendered_count);
+        let rem = opts.frames.saturating_sub(f + 1);
+        let eta_s = avg_dt * f64::from(rem);
+
+        let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
+        let sha = sha256_hex(&ppm);
+        let red_bits = frame.red_channel_sum.to_bits();
+        println!(
+            "KERR_LIVE frame={f:04}/{} t={disk_t:.3} dt={dt:.2}s \
+             mrays_s={mrays_s:.2} eta={eta_s:.0}s red_bits=0x{red_bits:016x} \
+             sha256={sha}",
+            opts.frames
+        );
+        if let Some(dir) = &opts.out_dir {
+            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
+        }
+        entries.push(ManifestEntry {
+            filename,
+            mode: if has_gpu {
+                "kerr-live-gpu".into()
+            } else {
+                "kerr-live".into()
             },
             dims: (cfg.width, cfg.height),
             spp: cfg.spp,
@@ -1720,6 +1860,7 @@ fn main() -> ExitCode {
             run_kerr_still(&opts, gpu_ctx.as_mut(), "KERR_IMAX", "kerr_imax_18k.ppm")
         }
         Mode::KerrOrbit => run_kerr_orbit(&opts, gpu_ctx.as_mut()),
+        Mode::KerrLive => run_kerr_live(&opts, gpu_ctx.as_mut()),
         Mode::KerrConvergence => run_kerr_convergence(&opts, gpu_ctx.as_mut()),
         Mode::KerrParity => run_kerr_parity(&opts, gpu_ctx.as_mut()),
     };
@@ -1817,6 +1958,27 @@ mod tests {
         let k_conv = parse_cli(&["--mode".into(), "kerr-convergence".into()])?
             .ok_or_else(|| "expected kerr-convergence".to_string())?;
         assert_eq!(k_conv.mode, Mode::KerrConvergence);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_kerr_live_and_orange_tonemap_flags() -> Result<(), String> {
+        let k_live = parse_cli(&[
+            "--mode".into(),
+            "kerr-live".into(),
+            "--duration".into(),
+            "60".into(),
+            "--disk-time".into(),
+            "12.5".into(),
+            "--tonemap".into(),
+            "orange".into(),
+        ])?
+        .ok_or_else(|| "expected kerr-live".to_string())?;
+        assert_eq!(k_live.mode, Mode::KerrLive);
+        assert_eq!(k_live.frames, 240);
+        assert!((k_live.duration - 60.0).abs() < 1.0e-12);
+        assert!((k_live.disk_time - 12.5).abs() < 1.0e-12);
+        assert_eq!(active_tonemap(&k_live), ToneMapMode::GargantuaOrange);
         Ok(())
     }
 

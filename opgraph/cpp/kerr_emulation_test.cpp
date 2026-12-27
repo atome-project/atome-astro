@@ -211,7 +211,8 @@ struct EmulatedResult {
 EmulatedResult render_kerr_tile(const bool     reversed_cta,
                                 const uint32_t steps_per_launch,
                                 const uint32_t row_start,
-                                const uint32_t tile_height)
+                                const uint32_t tile_height,
+                                const double   disk_time = 0.0)
 {
     constexpr uint32_t width     = 16U;
     constexpr uint32_t height    = 12U;
@@ -234,7 +235,8 @@ EmulatedResult render_kerr_tile(const bool     reversed_cta,
         0.08,
         0.48,
         6500.0 + 4000.0 * spin,
-        36.0};
+        36.0,
+        disk_time};
 
     constexpr double cam_az = 1.5707963267948966;
     constexpr double cam_el = 0.045;
@@ -297,7 +299,8 @@ EmulatedResult render_kerr_tile(const bool     reversed_cta,
                            keep_flags.data(), ray_err.data(), sc.mass, sc.spin,
                            sc.r_outer, sc.rho_in, sc.rho_out, sc.disk_sigma0,
                            sc.corona_sigma0, sc.albedo, sc.hg_asymmetry,
-                           sc.t_peak_k, sc.r_cam, sub, n_active);
+                           sc.t_peak_k, sc.r_cam, sc.disk_time, sub,
+                           n_active);
         });
         std::vector<uint32_t> bt(n_blocks), bo(n_blocks), go(n_active + 1U);
         uint32_t kept = 0U, sst = 0U;
@@ -394,6 +397,17 @@ int main()
     if (asc1.ppm_sha256 != tsha) {
         std::fprintf(stderr, "FAIL: Kerr tiled SHA-256 mismatch (%s vs %s)\n",
                      asc1.ppm_sha256.c_str(), tsha.c_str());
+        return 1;
+    }
+    const EmulatedResult live_a = render_kerr_tile(false, 16U, 0U, 12U, 25.0);
+    const EmulatedResult live_b = render_kerr_tile(true, 16U, 0U, 12U, 25.0);
+    if (live_a.ppm_sha256 != live_b.ppm_sha256
+        || live_a.red_bits != live_b.red_bits) {
+        std::fprintf(stderr, "FAIL: Kerr live CTA mismatch\n");
+        return 1;
+    }
+    if (live_a.ppm_sha256 == asc1.ppm_sha256) {
+        std::fprintf(stderr, "FAIL: Kerr live disk_time=25 matched t=0\n");
         return 1;
     }
     std::printf("KERR_CUDA_PPM_SHA256=%s\n", asc1.ppm_sha256.c_str());

@@ -114,7 +114,7 @@ pub const GRRT_KERR_INIT_RAYS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     ],
 };
 
-/// Static [`KernelDescriptor`] matching `grrt_kerr_step` (31 parameters).
+/// Static [`KernelDescriptor`] matching `grrt_kerr_step` (32 parameters).
 #[rustfmt::skip]
 pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     module: "grrt_kerr",
@@ -130,7 +130,7 @@ pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
         MutF64, MutF64, MutF64,
         ConstU64, MutU64, U64,
         MutU8, MutU32,
-        F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64,
+        F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64,
         U32, U32,
     ],
 };
@@ -988,6 +988,7 @@ mod live {
             .f64(&m.hg_asymmetry)
             .f64(&m.t_peak_k)
             .f64(&p.r_cam)
+            .f64(&m.disk_time)
             .u32(&p.sub_steps)
             .u32(&p.n_active)
             .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
@@ -1470,6 +1471,10 @@ mod tests {
     #[allow(
         clippy::print_stderr,
         reason = "GPU test logs graceful skips and Kerr CPU vs GPU parity"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "live GPU Kerr parity test checks chunks, batching, remainder, and tiles"
     )]
     #[test]
     fn gpu_grrt_kerr_matches_cpu_parity() -> Result<(), McError> {
