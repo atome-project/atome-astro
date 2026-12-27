@@ -385,8 +385,8 @@ int main()
     Sha256 tiled_sha;
     tiled_sha.update(reinterpret_cast<const uint8_t*>(header.data()),
                      header.size());
-    for (uint32_t y0 = 0U; y0 < 12U; y0 += 5U) {
-        const uint32_t th = (5U < (12U - y0)) ? 5U : (12U - y0);
+    for (atome_astro::uint32_t y0 = 0U; y0 < 12U; y0 += 5U) {
+        const atome_astro::uint32_t th = (5U < (12U - y0)) ? 5U : (12U - y0);
         const EmulatedResult strip = render_kerr_tile(false, 16U, y0, th);
         tiled_sha.update(strip.rgb_u8.data(), strip.rgb_u8.size());
     }

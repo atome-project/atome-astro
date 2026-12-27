@@ -215,8 +215,8 @@ EmulatedResult run_emulation(const uint32_t n_particles,
 
 int main()
 {
-    constexpr uint64_t seed  = 0x6A1A4701ULL;
-    constexpr uint32_t steps = 8U;
+    constexpr atome_astro::uint64_t seed  = 0x6A1A4701ULL;
+    constexpr atome_astro::uint32_t steps = 8U;
 
     const EmulatedResult asc = run_emulation(64U, seed, steps, false);
     const EmulatedResult rev = run_emulation(64U, seed, steps, true);
