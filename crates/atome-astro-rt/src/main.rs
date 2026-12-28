@@ -1947,7 +1947,8 @@ fn run_kerr_grmhd(opts: &CliOptions) -> Result<(), String> {
     let t0 = Instant::now();
     let frame = render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?;
     let dt = t0.elapsed().as_secs_f64();
-    let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
+    let tm = active_tonemap(opts);
+    let ppm = encode_display_ppm(&frame, opts.bloom, tm);
     let sha = sha256_hex(&ppm);
     let red_bits = frame.red_channel_sum.to_bits();
     let src_tag = if opts.grmhd_grid.is_some() {
@@ -1962,7 +1963,7 @@ fn run_kerr_grmhd(opts: &CliOptions) -> Result<(), String> {
     );
     if let Some(dir) = &opts.out_dir {
         write_ppm_file(&dir.join("kerr_grmhd.ppm"), &ppm).map_err(|e| e.to_string())?;
-        let entries = [ManifestEntry {
+        let mut entries = vec![ManifestEntry {
             filename: "kerr_grmhd.ppm".into(),
             mode: "kerr-grmhd".into(),
             dims: (cfg.width, cfg.height),
@@ -1971,6 +1972,27 @@ fn run_kerr_grmhd(opts: &CliOptions) -> Result<(), String> {
             ppm_sha256: sha,
             red_bits,
         }];
+        if opts.dual_tonemap {
+            let (alt_tm, alt_tag) = if tm == ToneMapMode::GargantuaOrange {
+                (ToneMapMode::LuptonAsinh, "asinh")
+            } else {
+                (ToneMapMode::GargantuaOrange, "orange")
+            };
+            let alt_name = format!("kerr_grmhd_{alt_tag}.ppm");
+            let alt_ppm = encode_display_ppm(&frame, opts.bloom, alt_tm);
+            let alt_sha = sha256_hex(&alt_ppm);
+            write_ppm_file(&dir.join(&alt_name), &alt_ppm).map_err(|e| e.to_string())?;
+            println!("KERR_GRMHD_DUAL tm={alt_tag} file={alt_name} sha256={alt_sha}");
+            entries.push(ManifestEntry {
+                filename: alt_name,
+                mode: format!("kerr-grmhd-{alt_tag}"),
+                dims: (cfg.width, cfg.height),
+                spp: cfg.spp,
+                seed: cfg.seed,
+                ppm_sha256: alt_sha,
+                red_bits,
+            });
+        }
         write_results_manifest(&dir.join("manifest.txt"), &entries)
             .map_err(|e| e.to_string())?;
     }

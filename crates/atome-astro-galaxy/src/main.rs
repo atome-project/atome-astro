@@ -169,6 +169,7 @@ struct LayerFlags {
     bloom: bool,
     volrt: bool,
     imax: bool,
+    dual_tonemap: bool,
 }
 
 /// Backend execution and checkpointing toggles.
@@ -248,6 +249,7 @@ impl Default for CliOptions {
                 bloom: false,
                 volrt: false,
                 imax: false,
+                dual_tonemap: false,
             },
             exec: ExecFlags::default(),
             seed: None,
@@ -338,6 +340,7 @@ fn parse_solver(val: &str) -> Result<SolverKind, String> {
 }
 
 /// Parses CLI arguments into validated [`CliOptions`].
+#[allow(clippy::too_many_lines, reason = "flat CLI flag dispatch table")]
 fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
     let mut i = 0_usize;
@@ -408,6 +411,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--bloom" => opts.layers.bloom = true,
             "--volrt" => opts.layers.volrt = true,
             "--imax" => opts.layers.imax = true,
+            "--dual-tonemap" => opts.layers.dual_tonemap = true,
             "--volrt-preset" => {
                 let raw = next_arg(args, &mut i, flag)?;
                 opts.volrt_preset = Some(match raw.as_str() {
@@ -598,7 +602,7 @@ fn usage_text() -> &'static str {
      sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|bench]\n\
      \x20 [--particles N] [--steps N] [--dt F] [--softening F] [--theta F]\n\
      \x20 [--solver direct|tree|lbvh|sph] [--frames N] [--width N] [--height N]\n\
-     \x20 [--tile-height N] [--tonemap asinh|aces] [--imax]\n\
+     \x20 [--tile-height N] [--tonemap asinh|aces] [--dual-tonemap] [--imax]\n\
      \x20 [--volrt] [--volrt-preset tiny|medium|standard|high]\n\
      \x20 [--cam-dist F] [--cam-el F] [--cam-az F] [--fov F] [--exposure F]\n\
      \x20 [--show-dm] [--no-bg] [--bloom] [--gpu] [--resume]\n\
@@ -961,7 +965,22 @@ fn prepare_volrt_inputs(
     Ok(tree)
 }
 
+/// Companion tone-mapping mode emitted alongside the primary when `--dual-tonemap`
+/// is set (single GPU/CPU render pass -> both `asinh` and `aces` PPMs).
+fn companion_tonemap(tm: ToneMapMode) -> (ToneMapMode, &'static str) {
+    match tm {
+        ToneMapMode::LuptonAsinh => (ToneMapMode::AcesFilmic, "aces"),
+        ToneMapMode::AcesFilmic | ToneMapMode::GargantuaOrange => {
+            (ToneMapMode::LuptonAsinh, "asinh")
+        }
+    }
+}
+
 /// Renders one frame (or resumes existing PPM), prints telemetry, and builds manifest.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass render with optional resume and dual-tonemap manifest emission"
+)]
 fn render_and_record_frame(
     state: &GalaxyState,
     gas: &mut GasState,
@@ -969,7 +988,8 @@ fn render_and_record_frame(
     gpu_session: &mut Option<GpuVisualSession>,
     frame_idx: u32,
     rep: &ConservationReport,
-) -> Result<ManifestEntry, String> {
+    entries: &mut Vec<ManifestEntry>,
+) -> Result<(), String> {
     let opts = ctx.opts;
     let filename = if opts.frames == 1 {
         format!("{}.ppm", opts.mode.label())
@@ -977,6 +997,12 @@ fn render_and_record_frame(
         format!("galaxy_{frame_idx:04}.ppm")
     };
     let path = ctx.out_dir.join(&filename);
+    let (alt_tm, alt_tag) = companion_tonemap(opts.tonemap);
+    let alt_filename = filename.strip_suffix(".ppm").map_or_else(
+        || format!("{filename}_{alt_tag}.ppm"),
+        |stem| format!("{stem}_{alt_tag}.ppm"),
+    );
+    let alt_path = ctx.out_dir.join(&alt_filename);
     let frac = if opts.frames > 1 {
         f64::from(frame_idx) / f64::from(opts.frames)
     } else {
@@ -994,8 +1020,16 @@ fn render_and_record_frame(
         show_background: !opts.layers.no_bg,
     };
 
-    let (sha, red_sum) = if opts.exec.resume && path.exists() {
-        (file_sha256_hex(&path)?, 0.0)
+    let can_resume = opts.exec.resume
+        && path.exists()
+        && (!opts.layers.dual_tonemap || alt_path.exists());
+    let (sha, red_sum, alt_sha_opt) = if can_resume {
+        let alt_s = if opts.layers.dual_tonemap {
+            Some(file_sha256_hex(&alt_path)?)
+        } else {
+            None
+        };
+        (file_sha256_hex(&path)?, 0.0, alt_s)
     } else {
         let hdr = if opts.layers.volrt {
             let preset = resolve_volrt_preset(opts);
@@ -1021,7 +1055,22 @@ fn render_and_record_frame(
             opts.tonemap,
         )
         .map_err(|e| format!("write PPM '{}' failed: {e}", path.display()))?;
-        (digest, red)
+        let alt_s = if opts.layers.dual_tonemap {
+            let a = write_hdr_ppm_p6_streaming_mode(
+                &alt_path,
+                &hdr,
+                ctx.bloom_strength,
+                alt_tm,
+            )
+            .map_err(|e| format!("write PPM '{}' failed: {e}", alt_path.display()))?;
+            out_line(&format!(
+                "ALT_TONEMAP file={alt_filename} mode={alt_tag} sha256={a}"
+            ));
+            Some(a)
+        } else {
+            None
+        };
+        (digest, red, alt_s)
     };
 
     let de_rel = if ctx.init_energy.abs() > 1.0e-30 {
@@ -1034,15 +1083,28 @@ fn render_and_record_frame(
         rep.virial_ratio
     ));
 
-    Ok(ManifestEntry {
+    let red_bits = red_sum.to_bits();
+    entries.push(ManifestEntry {
         filename,
         mode: opts.mode.label().to_owned(),
         dims: (opts.width, opts.height),
         spp: 1,
         seed: ctx.seed,
         ppm_sha256: sha,
-        red_bits: red_sum.to_bits(),
-    })
+        red_bits,
+    });
+    if let Some(alt_sha) = alt_sha_opt {
+        entries.push(ManifestEntry {
+            filename: alt_filename,
+            mode: format!("{}-{alt_tag}", opts.mode.label()),
+            dims: (opts.width, opts.height),
+            spp: 1,
+            seed: ctx.seed,
+            ppm_sha256: alt_sha,
+            red_bits,
+        });
+    }
+    Ok(())
 }
 
 /// Dispatches a full `VolRT` frame on GPU when available, else CPU.
@@ -1158,14 +1220,15 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
             last_rep = rep;
             steps_done = target;
         }
-        entries.push(render_and_record_frame(
+        render_and_record_frame(
             &state,
             &mut gas,
             &ctx,
             &mut gpu_session,
             frame_idx,
             &last_rep,
-        )?);
+            &mut entries,
+        )?;
     }
 
     write_results_manifest(&ctx.out_dir.join("manifest.txt"), &entries)
@@ -1523,6 +1586,52 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
             ppm_sha256: psha,
             red_bits,
         });
+    }
+    if opts.layers.dual_tonemap {
+        let (alt_tm, alt_tag) = companion_tonemap(opts.tonemap);
+        let alt_out_name = format!("{stem}_{alt_tag}_18k.ppm");
+        let alt_sha = write_hdr_ppm_p6_streaming_mode(
+            &out_dir.join(&alt_out_name),
+            &img,
+            bloom_strength,
+            alt_tm,
+        )
+        .map_err(|e| format!("write alt PPM failed: {e}"))?;
+        out_line(&format!(
+            "{label}_ALT_TONEMAP mode={alt_tag} file={alt_out_name} sha256={alt_sha}"
+        ));
+        entries.push(ManifestEntry {
+            filename: alt_out_name,
+            mode: format!("{}-{alt_tag}", opts.mode.label()),
+            dims: (cam.width, cam.height),
+            spp: 1,
+            seed,
+            ppm_sha256: alt_sha,
+            red_bits,
+        });
+        if cam.width > 4_096 {
+            let alt_prev_name = format!("{stem}_{alt_tag}_preview_4k.ppm");
+            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+                &out_dir.join(&alt_prev_name),
+                &img,
+                bloom_strength,
+                4_096,
+                alt_tm,
+            )
+            .map_err(|e| format!("write alt preview PPM failed: {e}"))?;
+            out_line(&format!(
+                "{label}_ALT_PREVIEW mode={alt_tag} dims={pw}x{ph} sha256={psha}"
+            ));
+            entries.push(ManifestEntry {
+                filename: alt_prev_name,
+                mode: format!("{}-{alt_tag}-preview", opts.mode.label()),
+                dims: (pw, ph),
+                spp: 1,
+                seed,
+                ppm_sha256: psha,
+                red_bits,
+            });
+        }
     }
     write_results_manifest(&out_dir.join("manifest.txt"), &entries)
         .map_err(|e| format!("write manifest failed: {e}"))?;
@@ -2449,10 +2558,12 @@ mod tests {
             "256",
             "--tonemap",
             "aces",
+            "--dual-tonemap",
         ]))?;
         assert_eq!(mimax.mode, Mode::MergerImax);
         assert_eq!(mimax.tile_height, Some(256));
         assert_eq!(mimax.tonemap, ToneMapMode::AcesFilmic);
+        assert!(mimax.layers.dual_tonemap);
         Ok(())
     }
 
