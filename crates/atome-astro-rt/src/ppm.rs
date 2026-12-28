@@ -796,14 +796,19 @@ pub fn regrade_jwst_infrared_rgb(rgb: [f64; 3]) -> [f64; 3] {
     let t_warm = smoothstep_f64(-0.06, 0.42, warmth);
     let t_cool = smoothstep_f64(0.06, -0.38, warmth);
     let t_mid = (1.0 - t_warm - t_cool).max(0.0);
-    let (wr, wg, wb) = if r > 1.35 * g {
-        (1.92, 0.54, 0.12)
+    let (wr, wg, wb) = if r > 1.48 * g {
+        (1.85, 0.58, 0.14)
     } else {
-        (1.82, 0.64, 0.10)
+        (1.32, 0.98, 0.64)
     };
-    let pr = t_warm * wr + t_mid * 1.10 + t_cool * 0.36;
-    let pg = t_warm * wg + t_mid * 1.02 + t_cool * 0.90;
-    let pb = t_warm * wb + t_mid * 0.94 + t_cool * 1.56;
+    let mut pr = t_warm * wr + t_mid * 1.10 + t_cool * 0.42;
+    let mut pg = t_warm * wg + t_mid * 1.02 + t_cool * 0.92;
+    let mut pb = t_warm * wb + t_mid * 0.94 + t_cool * 1.54;
+    let core_w = smoothstep_f64(1.2, 6.0, lum) * 0.45;
+    let icw = 1.0 - core_w;
+    pr = pr * icw + 1.06 * core_w;
+    pg = pg * icw + 1.01 * core_w;
+    pb = pb * icw + 0.94 * core_w;
     let y_pal = 0.2126 * pr + 0.7152 * pg + 0.0722 * pb;
     let scale = (lum * (1.18 + 0.24 * t_warm)) / (y_pal + 1.0e-12);
     [

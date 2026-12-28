@@ -228,7 +228,7 @@ impl SpiralModel {
         Self {
             m_smbh: 0.04,
             m_bulge: 0.95,
-            a_bulge: 1.30,
+            a_bulge: 1.05,
             m_disk: 0.55,
             r_disk: 3.4,
             m_gas: 0.22,
@@ -485,9 +485,18 @@ fn append_gas(
         let range = frame.alloc.allocate(frame.batch, *idx)?;
         let mut rng = SplitMix64::from_range(frame.seed, &range)?;
         let (r, phi, z) = if ring_mode {
-            let r_ring = 6.2 + 4.0 * rng.next_f64()?;
+            let u_zone = rng.next_f64()?;
+            let r_ring = if u_zone < 0.82 {
+                // Razor-thin peaked outer M104 dust belt (r ~ 7.4..10.1 kpc).
+                let u1 = rng.next_f64()?;
+                let u2 = rng.next_f64()?;
+                7.4 + 2.7 * f64::midpoint(u1, u2)
+            } else {
+                // Delicate backlit translucent inner dust disk (r ~ 4.6..7.4 kpc).
+                4.6 + 2.8 * rng.next_f64()?
+            };
             let phi_ring = TAU * rng.next_f64()?;
-            let z_ring = 0.024 * sample_normal(&mut rng)?;
+            let z_ring = 0.016 * sample_normal(&mut rng)?;
             (r_ring, phi_ring, z_ring)
         } else {
             let r_s = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk * 1.04)
@@ -755,6 +764,207 @@ fn generate_plummer(n: usize, seed: u64) -> Result<GalaxyState, McError> {
 
 // - public api section                                                               - //
 
+/// Asymmetric Cartwheel spoke definition:
+/// `(base_phi, pitch, spread, r_min, r_max, kink_phase, fork_prob)`.
+const CARTWHEEL_SPOKES: [(f64, f64, f64, f64, f64, f64, f64); 6] = [
+    (0.15, 0.21, 0.10, 1.9, 6.9, 0.4, 0.35),
+    (1.12, 0.32, 0.14, 2.0, 6.8, 1.8, 0.25),
+    (2.28, 0.17, 0.11, 2.1, 6.6, 3.1, 0.40),
+    (3.18, 0.29, 0.16, 1.9, 6.7, 4.5, 0.30),
+    (4.42, 0.15, 0.09, 2.2, 6.5, 5.2, 0.22),
+    (5.48, 0.34, 0.15, 2.0, 6.9, 0.9, 0.38),
+];
+
+/// Evaluates the elliptical Cartwheel outer ring radius at azimuth `phi`.
+#[inline]
+fn cartwheel_ring_radius(phi: f64) -> f64 {
+    6.8 * (1.0 + 0.08 * (phi - 0.55).cos() + 0.035 * (2.0 * phi + 1.1).cos())
+}
+
+/// Converts a uniform draw `u in [0, 1)` into an index in `[0, max_idx]`.
+#[inline]
+fn uniform_index(u: f64, len: usize) -> usize {
+    let mut idx = 0_usize;
+    while idx + 1 < len {
+        let next = u32::try_from(idx + 1).unwrap_or(0);
+        let total = u32::try_from(len).unwrap_or(1);
+        if u * f64::from(total) >= f64::from(next) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+/// Samples a point along one of the 6 organic, variable-width, forking spokes.
+fn sample_cartwheel_spoke(rng: &mut SplitMix64) -> Result<(f64, f64), McError> {
+    let si = uniform_index(rng.next_f64()?, CARTWHEEL_SPOKES.len());
+    let sp = CARTWHEEL_SPOKES
+        .get(si)
+        .copied()
+        .unwrap_or(CARTWHEEL_SPOKES[0]);
+    let (base_phi, pitch, spread, r_min, r_max, kink_phase, fork_prob) = sp;
+    let rr = r_min + (r_max - r_min) * rng.next_f64()?;
+    let kink = 0.14 * (1.25 * rr + kink_phase).sin();
+    let fork = if rr > 4.0 && rng.next_f64()? < fork_prob {
+        let sign = if rng.next_f64()? < 0.5 { 1.0 } else { -1.0 };
+        sign * 0.11 * (rr - 4.0)
+    } else {
+        0.0
+    };
+    let w_scale = 0.75 + 0.55 * ((rr - r_min) / (r_max - r_min).max(0.1));
+    let pp = base_phi + pitch * rr + kink + fork + spread * w_scale * sample_normal(rng)?;
+    Ok((rr, pp))
+}
+
+/// Appends the structured tilted miniature spiral companion galaxy for Cartwheel.
+#[allow(
+    clippy::too_many_lines,
+    reason = "builds compact bulge, 2-arm mini-spiral disk, and dust lane"
+)]
+fn append_cartwheel_companion(
+    s: &mut GalaxyState,
+    n_intruder: usize,
+    seed: u64,
+    m_target_disk: f64,
+) -> Result<(), McError> {
+    if n_intruder == 0 {
+        return Ok(());
+    }
+    let n_u64 = u64::try_from(n_intruder)
+        .map_err(|_| McError::Rng("intruder count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let n_core = (n_intruder * 28 / 100).max(1);
+    let n_gas = n_intruder * 15 / 100;
+    let n_disk = n_intruder.saturating_sub(n_core + n_gas);
+    let m_tot = 0.35 * m_target_disk;
+    let m_core = m_tot * 0.42 / usize_to_f64(n_core)?;
+    let m_disk = if n_disk > 0 {
+        m_tot * 0.46 / usize_to_f64(n_disk)?
+    } else {
+        0.0
+    };
+    let m_gas = if n_gas > 0 {
+        m_tot * 0.12 / usize_to_f64(n_gas)?
+    } else {
+        0.0
+    };
+    let offset = [8.2, -4.3, -1.0];
+    let vel_off = [0.0, 0.0, 0.70];
+    let incl_x = 0.72_f64;
+    let incl_z = -0.48_f64;
+    let mut idx = 0_u64;
+    let v_vir = (m_tot / 0.72).max(0.02).sqrt();
+
+    for _ in 0..n_core {
+        let range = alloc.allocate(0, idx)?;
+        let mut rng = SplitMix64::from_range(seed ^ 0xCA47_0101, &range)?;
+        let r = sample_hernquist_radius(rng.next_f64()?, 0.22).min(0.95);
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        let sig = 0.42 * v_vir;
+        let pl = rotate_xz([r * dir[0], r * dir[1], 0.78 * r * dir[2]], incl_x, incl_z);
+        let vl = rotate_xz(
+            [
+                sig * sample_normal(&mut rng)?,
+                sig * sample_normal(&mut rng)?,
+                sig * sample_normal(&mut rng)?,
+            ],
+            incl_x,
+            incl_z,
+        );
+        push_particle(
+            s,
+            ParticleInit {
+                pos: [pl[0] + offset[0], pl[1] + offset[1], pl[2] + offset[2]],
+                vel: [vl[0] + vel_off[0], vl[1] + vel_off[1], vl[2] + vel_off[2]],
+                mass: m_core,
+                kind: ParticleKind::Bulge,
+                temp_k: 4_600.0 + 1_000.0 * rng.next_f64()?,
+                lum: 1.1 + 0.9 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    for k in 0..n_disk {
+        let range = alloc.allocate(0, idx)?;
+        let mut rng = SplitMix64::from_range(seed ^ 0xCA47_0101, &range)?;
+        let u_r = rng.next_f64()?;
+        let r = sample_exp_disk_radius(u_r * 0.85, 0.58).clamp(0.06, 1.75);
+        let arm = if k % 2 == 0 { 0.0 } else { PI };
+        let in_arm = rng.next_f64()? < 0.58;
+        let sp_phi = ((r + 0.30) / 0.30).ln() * 1.95 + arm;
+        let phi = if in_arm {
+            sp_phi + 0.42 * sample_normal(&mut rng)?
+        } else {
+            TAU * rng.next_f64()?
+        };
+        let z = (0.045 + 0.025 * r) * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let vc = {
+            let xd = r / 0.58;
+            let m_enc =
+                m_tot * (0.42 * r / (r + 0.22) + 0.58 * (1.0 - (1.0 + xd) * (-xd).exp()));
+            (m_enc / (r + 0.15)).max(0.01).sqrt()
+        };
+        let pl = rotate_xz([r * cp, r * sp, z], incl_x, incl_z);
+        let vl = rotate_xz(
+            [-vc * sp, vc * cp, 0.05 * vc * sample_normal(&mut rng)?],
+            incl_x,
+            incl_z,
+        );
+        let u_s = rng.next_f64()?;
+        let temp_k = if in_arm && r > 0.45 && u_s < 0.42 {
+            7_500.0 + 7_500.0 * (u_s / 0.42)
+        } else {
+            4_300.0 + 2_200.0 * u_s
+        };
+        push_particle(
+            s,
+            ParticleInit {
+                pos: [pl[0] + offset[0], pl[1] + offset[1], pl[2] + offset[2]],
+                vel: [vl[0] + vel_off[0], vl[1] + vel_off[1], vl[2] + vel_off[2]],
+                mass: m_disk,
+                kind: ParticleKind::DiskStar,
+                temp_k,
+                lum: 0.75 + 1.05 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    for k in 0..n_gas {
+        let range = alloc.allocate(0, idx)?;
+        let mut rng = SplitMix64::from_range(seed ^ 0xCA47_0101, &range)?;
+        let r = 0.18 + 1.15 * rng.next_f64()?;
+        let arm = if k % 2 == 0 { 0.0 } else { PI };
+        let phi = ((r + 0.30) / 0.30).ln() * 1.95 + arm - 0.10
+            + 0.22 * sample_normal(&mut rng)?;
+        let z = 0.025 * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let vc = {
+            let xd = r / 0.58;
+            let m_enc =
+                m_tot * (0.42 * r / (r + 0.22) + 0.58 * (1.0 - (1.0 + xd) * (-xd).exp()));
+            (m_enc / (r + 0.15)).max(0.01).sqrt()
+        };
+        let pl = rotate_xz([r * cp, r * sp, z], incl_x, incl_z);
+        let vl = rotate_xz([-vc * sp, vc * cp, 0.0], incl_x, incl_z);
+        push_particle(
+            s,
+            ParticleInit {
+                pos: [pl[0] + offset[0], pl[1] + offset[1], pl[2] + offset[2]],
+                vel: [vl[0] + vel_off[0], vl[1] + vel_off[1], vl[2] + vel_off[2]],
+                mass: m_gas,
+                kind: ParticleKind::GasNebula,
+                temp_k: 12_000.0 + 12_000.0 * rng.next_f64()?,
+                lum: 1.5 + 1.4 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    Ok(())
+}
+
 /// Generates a deterministic galaxy initial condition for the requested preset.
 ///
 /// # Errors
@@ -953,49 +1163,84 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 true,
                 false,
             )?;
-            // Flatten Sombrero bulge into incandescent golden-ivory oblate
-            // spheroid and tuck disk inside the outer razor-thin M104 dust ring.
+            // Smooth two-zone oblate spheroid (no sharp cutoff) with outer
+            // globular clusters and razor-thin disk/rim stars behind dust ring.
             for i in 0..s.len() {
                 match s.kind.get(i).copied() {
                     Some(ParticleKind::Bulge) => {
+                        let i_u64 = u64::try_from(i).unwrap_or(0);
+                        let mut brng = SplitMix64::from_state(
+                            cfg.seed
+                                ^ i_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ 0x5018_BEEF,
+                        );
+                        let u_rad = brng.next_f64()?;
+                        let sr = (0.002 + 0.90 * u_rad).clamp(0.002, 0.902).sqrt();
+                        let r_new = (model.a_bulge * sr / (1.0 - sr)).min(14.0);
+                        let px = s.x.get(i).copied().unwrap_or(0.0);
+                        let py = s.y.get(i).copied().unwrap_or(0.0);
+                        let pz = s.z.get(i).copied().unwrap_or(0.0);
+                        let r_old = (px * px + py * py + pz * pz).sqrt().max(1.0e-6);
+                        let sc = r_new / r_old;
+                        if let Some(x) = s.x.get_mut(i) {
+                            *x = px * sc;
+                        }
+                        if let Some(y) = s.y.get_mut(i) {
+                            *y = py * sc;
+                        }
                         if let Some(z) = s.z.get_mut(i) {
-                            *z *= 0.60;
+                            *z = pz * sc * 0.52;
                         }
                         if let Some(vz) = s.vz.get_mut(i) {
-                            *vz *= 0.72;
+                            *vz *= 0.65;
                         }
-                        if let Some(tk) = s.temp_k.get_mut(i) {
-                            *tk = 4_100.0 + (*tk - 3_400.0).clamp(0.0, 1_900.0) * 0.74;
-                        }
-                        if let Some(lm) = s.lum.get_mut(i) {
-                            *lm *= 1.55;
+                        let taper = (1.0 - ((r_new - 9.0) / 5.5).clamp(0.0, 1.0)).powi(2);
+                        let u_gc = brng.next_f64()?;
+                        let u_t = brng.next_f64()?;
+                        if r_new > 3.2 && u_gc < 0.035 {
+                            if let Some(tk) = s.temp_k.get_mut(i) {
+                                *tk = 4_800.0 + 600.0 * u_t;
+                            }
+                            if let Some(lm) = s.lum.get_mut(i) {
+                                *lm = 3.0 + 2.2 * u_t;
+                            }
+                        } else {
+                            if let Some(tk) = s.temp_k.get_mut(i) {
+                                *tk = 4_300.0 + 1_200.0 * u_t;
+                            }
+                            if let Some(lm) = s.lum.get_mut(i) {
+                                *lm = (*lm) * 1.45 * taper.max(0.04);
+                            }
                         }
                     }
                     Some(ParticleKind::DiskStar) => {
                         let px = s.x.get(i).copied().unwrap_or(0.0);
                         let py = s.y.get(i).copied().unwrap_or(0.0);
                         let mut r = px.hypot(py);
-                        if r > 9.4 {
-                            let r_new = 0.6 + (r - 9.4) * 0.42;
-                            let r_clamped = r_new.min(9.35);
-                            let sc = r_clamped / r.max(1.0e-6);
+                        if r > 9.6 {
+                            let r_new = (1.2 + (r - 9.6) * 0.45).min(9.55);
+                            let sc = r_new / r.max(1.0e-6);
                             if let Some(x) = s.x.get_mut(i) {
                                 *x *= sc;
                             }
                             if let Some(y) = s.y.get_mut(i) {
                                 *y *= sc;
                             }
-                            r = r_clamped;
+                            r = r_new;
                         }
                         if let Some(z) = s.z.get_mut(i) {
-                            *z *= 0.28;
+                            *z *= 0.14;
                         }
                         if let Some(vz) = s.vz.get_mut(i) {
-                            *vz *= 0.35;
+                            *vz *= 0.22;
                         }
                         if let Some(tk) = s.temp_k.get_mut(i) {
-                            let rim = ((r - 5.5) / 3.9).clamp(0.0, 1.0);
-                            *tk = 4_600.0 + 2_600.0 * (1.0 - rim) + 5_600.0 * rim;
+                            if r >= 7.8 {
+                                let rim = ((r - 7.8) / 1.8).clamp(0.0, 1.0);
+                                *tk = 6_200.0 + 3_300.0 * rim;
+                            } else {
+                                *tk = 4_600.0 + 1_600.0 * (r / 7.8).clamp(0.0, 1.0);
+                            }
                         }
                     }
                     _ => {}
@@ -1005,12 +1250,14 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             s
         }
         GalaxyPreset::CartwheelRing => {
-            // Cartwheel: collisional ring galaxy (golden core + expanding OB/H-alpha
-            // starburst ring + 8 radial spokes + compact plunging companion).
+            // Cartwheel: eccentric golden core + inner dusty ring + clumpy
+            // elliptical OB/H-alpha outer ring + 6 organic forking spokes +
+            // faint inter-ring disk + structured tilted mini-spiral companion.
             let n_disk = (cfg.n_particles * 85 / 100).max(1);
             let n_intruder = cfg.n_particles.saturating_sub(n_disk);
             let mut s = empty_state(cfg.n_particles);
-            let model = SpiralModel::standard();
+            let mut model = SpiralModel::standard();
+            model.a_bulge = 0.42;
             let n_u64 = u64::try_from(n_disk)
                 .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
             let alloc = StreamAllocator::new(16, n_u64)?;
@@ -1061,41 +1308,103 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             } else {
                 0.0
             };
+            // Precompute 24 deterministic OB super-star-cluster knots on outer ring.
+            let mut knot_phi = [0.0_f64; 24];
+            let mut knot_r = [6.8_f64; 24];
+            let mut krng = SplitMix64::from_state(cfg.seed ^ 0xCA47_B007);
+            for (ki, (kp, kr)) in knot_phi.iter_mut().zip(&mut knot_r).enumerate() {
+                let ku = f64::from(u32::try_from(ki).unwrap_or(0));
+                let phi = (ku / 24.0) * TAU + 0.14 * (krng.next_f64()? - 0.5);
+                *kp = phi;
+                *kr = cartwheel_ring_radius(phi) + 0.22 * (krng.next_f64()? - 0.5);
+            }
             append_bulge(&mut s, &frame, n_bulge, m_bulge_i, &mut idx)?;
-            for k in 0..n_disk_s {
+            for _ in 0..n_disk_s {
                 let range = alloc.allocate(0, idx)?;
                 let mut rng = SplitMix64::from_range(cfg.seed, &range)?;
                 let u_pop = rng.next_f64()?;
-                let (r, phi, temp_k, lum, v_rad) = if u_pop < 0.62 {
-                    // Crisp luminous outer starburst shock ring.
-                    let rr = 6.8 + 0.34 * sample_normal(&mut rng)?;
+                let (px, py, temp_k, lum, v_rad) = if u_pop < 0.44 {
+                    let u_k = rng.next_f64()?;
+                    let (rr, pp, tk, lm) = if u_k < 0.45 {
+                        let ki = uniform_index(rng.next_f64()?, 24);
+                        let phi_c = knot_phi.get(ki).copied().unwrap_or(0.0);
+                        let r_c = knot_r.get(ki).copied().unwrap_or(6.8);
+                        let dr = 0.16 * sample_normal(&mut rng)?;
+                        let dp = (0.16 / r_c.max(1.0)) * sample_normal(&mut rng)?;
+                        (
+                            (r_c + dr).max(2.5),
+                            phi_c + dp,
+                            16_000.0 + 12_000.0 * rng.next_f64()?,
+                            2.4 + 2.2 * rng.next_f64()?,
+                        )
+                    } else {
+                        let pp = TAU * rng.next_f64()?;
+                        let w_phi = 0.28 + 0.24 * (0.5 + 0.5 * (pp + 0.8).sin());
+                        let rr =
+                            cartwheel_ring_radius(pp) + w_phi * sample_normal(&mut rng)?;
+                        let arc = (pp - 0.5).cos().max(0.0);
+                        (
+                            rr.max(2.5),
+                            pp,
+                            11_000.0 + 14_000.0 * rng.next_f64()?,
+                            1.5 + 1.2 * rng.next_f64()? + 0.9 * arc,
+                        )
+                    };
+                    let (sp, cp) = pp.sin_cos();
+                    (rr * cp, rr * sp, tk, lm, 0.06)
+                } else if u_pop < 0.50 {
+                    let rr = 7.2 + 1.6 * rng.next_f64()?;
                     let pp = TAU * rng.next_f64()?;
-                    let tk = 13_500.0 + 14_500.0 * rng.next_f64()?;
-                    (rr.max(2.5), pp, tk, 1.9 + 1.8 * rng.next_f64()?, 0.06)
-                } else if u_pop < 0.74 {
-                    // Crisp warm-blue inner resonance ring.
-                    let rr = 1.9 + 0.22 * sample_normal(&mut rng)?;
+                    let (sp, cp) = pp.sin_cos();
+                    (
+                        rr * cp,
+                        rr * sp,
+                        6_500.0 + 4_500.0 * rng.next_f64()?,
+                        0.35 + 0.30 * rng.next_f64()?,
+                        0.04,
+                    )
+                } else if u_pop < 0.58 {
                     let pp = TAU * rng.next_f64()?;
-                    let tk = 6_200.0 + 5_800.0 * rng.next_f64()?;
-                    (rr.max(0.8), pp, tk, 1.1 + 0.8 * rng.next_f64()?, 0.03)
+                    let rr = (1.92 + 0.20 * sample_normal(&mut rng)?).clamp(1.2, 2.5);
+                    let (sp, cp) = pp.sin_cos();
+                    (
+                        0.28 + 1.08 * rr * cp,
+                        -0.16 + 0.92 * rr * sp,
+                        5_600.0 + 6_200.0 * rng.next_f64()?,
+                        1.0 + 0.9 * rng.next_f64()?,
+                        0.03,
+                    )
+                } else if u_pop < 0.80 {
+                    let (rr, pp) = sample_cartwheel_spoke(&mut rng)?;
+                    let (sp, cp) = pp.sin_cos();
+                    (
+                        rr * cp,
+                        rr * sp,
+                        5_800.0 + 5_800.0 * rng.next_f64()?,
+                        0.85 + 0.75 * rng.next_f64()?,
+                        0.03,
+                    )
                 } else {
-                    // 8 fine curved radial spokes linking inner to outer ring.
-                    let spoke = f64::from(u32::try_from(k % 8).unwrap_or(0));
-                    let rr = 2.0 + 4.8 * rng.next_f64()?;
-                    let pp = spoke * (TAU / 8.0)
-                        + 0.24 * rr
-                        + 0.045 * sample_normal(&mut rng)?;
-                    let tk = 5_800.0 + 6_200.0 * rng.next_f64()?;
-                    (rr, pp, tk, 1.0 + 0.7 * rng.next_f64()?, 0.03)
+                    let rr = 2.1 + 4.5 * rng.next_f64()?;
+                    let pp = TAU * rng.next_f64()?;
+                    let (sp, cp) = pp.sin_cos();
+                    (
+                        rr * cp,
+                        rr * sp,
+                        4_800.0 + 3_700.0 * rng.next_f64()?,
+                        0.45 + 0.40 * rng.next_f64()?,
+                        0.02,
+                    )
                 };
-                let z = 0.06 * sample_normal(&mut rng)?;
-                let (sp, cp) = phi.sin_cos();
+                let z = 0.055 * sample_normal(&mut rng)?;
+                let r = px.hypot(py).max(1.0e-4);
+                let (cp, sp) = (px / r, py / r);
                 let vc = model.v_circ(r.hypot(z));
                 let vr = v_rad * vc;
                 push_particle(
                     &mut s,
                     ParticleInit {
-                        pos: [r * cp, r * sp, z],
+                        pos: [px, py, z],
                         vel: [vr * cp - vc * sp, vr * sp + vc * cp, 0.0],
                         mass: m_disk_i,
                         kind: ParticleKind::DiskStar,
@@ -1105,28 +1414,51 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 );
                 idx += 1;
             }
-            for k in 0..n_gas {
+            for _ in 0..n_gas {
                 let range = alloc.allocate(0, idx)?;
                 let mut rng = SplitMix64::from_range(cfg.seed, &range)?;
-                let (r, phi) = if k % 4 == 0 {
-                    let spoke = f64::from(u32::try_from(k % 8).unwrap_or(0));
-                    let rr = 2.0 + 4.8 * rng.next_f64()?;
-                    let pp = spoke * (TAU / 8.0)
-                        + 0.24 * rr
-                        + 0.045 * sample_normal(&mut rng)?;
-                    (rr, pp)
+                let u_g = rng.next_f64()?;
+                let (px, py) = if u_g < 0.58 {
+                    if rng.next_f64()? < 0.50 {
+                        let ki = uniform_index(rng.next_f64()?, 24);
+                        let phi_c = knot_phi.get(ki).copied().unwrap_or(0.0);
+                        let r_c = knot_r.get(ki).copied().unwrap_or(6.8);
+                        let rr = (r_c + 0.14 * sample_normal(&mut rng)?).max(2.5);
+                        let pp = phi_c + (0.14 / r_c.max(1.0)) * sample_normal(&mut rng)?;
+                        let (sp, cp) = pp.sin_cos();
+                        (rr * cp, rr * sp)
+                    } else {
+                        let pp = TAU * rng.next_f64()?;
+                        let rr = (cartwheel_ring_radius(pp)
+                            + 0.24 * sample_normal(&mut rng)?)
+                        .max(2.5);
+                        let (sp, cp) = pp.sin_cos();
+                        (rr * cp, rr * sp)
+                    }
+                } else if u_g < 0.82 {
+                    let (rr, pp) = sample_cartwheel_spoke(&mut rng)?;
+                    let (sp, cp) = pp.sin_cos();
+                    (rr * cp, rr * sp)
+                } else if u_g < 0.88 {
+                    let pp = TAU * rng.next_f64()?;
+                    let rr = (1.92 + 0.18 * sample_normal(&mut rng)?).clamp(1.2, 2.5);
+                    let (sp, cp) = pp.sin_cos();
+                    (0.28 + 1.08 * rr * cp, -0.16 + 0.92 * rr * sp)
                 } else {
-                    let rr = (6.8 + 0.24 * sample_normal(&mut rng)?).max(2.5);
-                    (rr, TAU * rng.next_f64()?)
+                    let rr = 2.1 + 4.5 * rng.next_f64()?;
+                    let pp = TAU * rng.next_f64()?;
+                    let (sp, cp) = pp.sin_cos();
+                    (rr * cp, rr * sp)
                 };
-                let z = 0.035 * sample_normal(&mut rng)?;
-                let (sp, cp) = phi.sin_cos();
+                let z = 0.032 * sample_normal(&mut rng)?;
+                let r = px.hypot(py).max(1.0e-4);
+                let (cp, sp) = (px / r, py / r);
                 let vc = model.v_circ(r.hypot(z));
                 let vr = 0.05 * vc;
                 push_particle(
                     &mut s,
                     ParticleInit {
-                        pos: [r * cp, r * sp, z],
+                        pos: [px, py, z],
                         vel: [vr * cp - vc * sp, vr * sp + vc * cp, 0.0],
                         mass: m_gas_i,
                         kind: ParticleKind::GasNebula,
@@ -1137,48 +1469,12 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 idx += 1;
             }
             append_halo(&mut s, &frame, n_halo, m_halo_i, &mut idx)?;
-            let m_target_disk = model.m_disk + model.m_gas * 2.2;
-            if n_intruder > 0 {
-                let mut intruder = generate_plummer(n_intruder, cfg.seed ^ 0xCA47_0001)?;
-                let m_int_cur: f64 = intruder.mass.iter().copied().sum();
-                let m_scale = if m_int_cur > 0.0 {
-                    (0.35 * m_target_disk) / m_int_cur
-                } else {
-                    1.0
-                };
-                let v_vir = (m_scale / 0.55).max(0.01).sqrt();
-                for i in 0..intruder.len() {
-                    let mut ix = intruder.x.get(i).copied().unwrap_or(0.0) * 0.55;
-                    let mut iy = intruder.y.get(i).copied().unwrap_or(0.0) * 0.55;
-                    let mut iz = intruder.z.get(i).copied().unwrap_or(0.0) * 0.55;
-                    let ir = (ix * ix + iy * iy + iz * iz).sqrt();
-                    if ir > 2.2 {
-                        let sc = 2.2 / ir;
-                        ix *= sc;
-                        iy *= sc;
-                        iz *= sc;
-                    }
-                    let pos = [ix + 7.8, iy - 4.0, iz - 1.2];
-                    let vel = [
-                        intruder.vx.get(i).copied().unwrap_or(0.0) * v_vir,
-                        intruder.vy.get(i).copied().unwrap_or(0.0) * v_vir,
-                        intruder.vz.get(i).copied().unwrap_or(0.0) * v_vir + 0.70,
-                    ];
-                    let m = intruder.mass.get(i).copied().unwrap_or(0.0) * m_scale;
-                    push_particle(
-                        &mut s,
-                        ParticleInit {
-                            pos,
-                            vel,
-                            mass: m,
-                            kind: ParticleKind::Bulge,
-                            temp_k: 4_800.0,
-                            lum: 0.72,
-                        },
-                    );
-                }
-                let _ = &mut intruder;
-            }
+            append_cartwheel_companion(
+                &mut s,
+                n_intruder,
+                cfg.seed,
+                model.m_disk + model.m_gas * 2.2,
+            )?;
             recenter_com(&mut s);
             s
         }

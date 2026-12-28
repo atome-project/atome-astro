@@ -321,28 +321,29 @@ volrt_dust_filament_mod(const f64 px, const f64 py, const f64 pz)
     const f64 st = astro_sin(twist);
     const f64 rx = px * ct + py * st;
     const f64 ry = -px * st + py * ct;
+    const f64 pz_s = pz * 0.52;
     // 2-stage domain-warped zero-contour continuous filament web.
-    const f64 wx1 = 0.85 * astro_sin(ry * 0.55 + pz * 1.10)
-                  + 0.42 * astro_cos(px * 0.82 - py * 0.61 + pz * 1.65);
-    const f64 wy1 = 0.85 * astro_cos(rx * 0.60 - pz * 1.25)
-                  + 0.42 * astro_sin(px * 0.58 + py * 0.86 - pz * 1.50);
+    const f64 wx1 = 0.85 * astro_sin(ry * 0.55 + pz_s * 1.10)
+                  + 0.42 * astro_cos(px * 0.82 - py * 0.61 + pz_s * 1.65);
+    const f64 wy1 = 0.85 * astro_cos(rx * 0.60 - pz_s * 1.25)
+                  + 0.42 * astro_sin(px * 0.58 + py * 0.86 - pz_s * 1.50);
     const f64 ux = rx + wx1;
     const f64 uy = ry + wy1;
-    const f64 wx2 = 0.28 * astro_sin(uy * 1.85 + pz * 2.40);
-    const f64 wy2 = 0.28 * astro_cos(ux * 1.92 - pz * 2.15);
+    const f64 wx2 = 0.28 * astro_sin(uy * 1.85 + pz_s * 2.40);
+    const f64 wy2 = 0.28 * astro_cos(ux * 1.92 - pz_s * 2.15);
     const f64 fx = ux + wx2;
     const f64 fy = uy + wy2;
-    const f64 p1 = volrt_fbm4_smooth(fx, fy, pz, 0.92);
+    const f64 p1 = volrt_fbm4_smooth(fx, fy, pz_s, 0.92);
     const f64 q1 = p1 / 0.145;
     const f64 v1 = astro_exp(-(q1 * q1));
-    const f64 p2 = volrt_fbm4_smooth(fx + 4.31, fy - 2.87, pz + 1.53, 2.25);
+    const f64 p2 = volrt_fbm4_smooth(fx + 4.31, fy - 2.87, pz_s + 1.53, 2.25);
     const f64 q2 = p2 / 0.155;
     const f64 v2 = astro_exp(-(q2 * q2));
-    const f64 p3 = volrt_fbm4_smooth(fx - 3.17, fy + 5.19, pz - 2.41, 5.40);
+    const f64 p3 = volrt_fbm4_smooth(fx - 3.17, fy + 5.19, pz_s - 2.41, 5.40);
     const f64 q3 = p3 / 0.170;
     const f64 v3 = astro_exp(-(q3 * q3));
     const f64 web = 1.0 - (1.0 - v1) * (1.0 - 0.72 * v2) * (1.0 - 0.45 * v3);
-    return astro_clamp(0.03 + 5.6 * web * web, 0.03, 5.63);
+    return astro_clamp(0.24 + 3.40 * web * web, 0.24, 3.64);
 }
 
 [[nodiscard]] __device__ __forceinline__ f64
@@ -510,20 +511,22 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
     const atome_astro::f64 n_eff = (n_f > 4096.0) ? n_f : 4096.0;
     const atome_astro::f64 n_fac = atome_astro::astro_clamp(
         atome_astro::astro_sqrt(65536.0 / n_eff), 0.48, 2.05);
+    const atome_astro::f64 n_fac_bulge = (n_fac > 0.85) ? n_fac : 0.85;
     const atome_astro::f64 r_base = 0.22 + 0.045 * d_c;
     const atome_astro::f64 r_star_min = 1.40 * max_v;
     const atome_astro::f64 r_star_max =
         (1.15 > r_star_min) ? 1.15 : r_star_min;
     const atome_astro::f64 r_star =
         atome_astro::astro_clamp(r_base * n_fac, r_star_min, r_star_max);
-    const atome_astro::f64 r_bulge_base = 0.42 + 0.095 * d_c;
+    const atome_astro::f64 r_bulge_base = 0.38 + 0.22 * d_c;
     const atome_astro::f64 r_bulge_min = 1.85 * max_v;
     const atome_astro::f64 r_bulge_max =
-        (2.20 > r_bulge_min) ? 2.20 : r_bulge_min;
+        (3.00 > r_bulge_min) ? 3.00 : r_bulge_min;
     const atome_astro::f64 r_bulge = atome_astro::astro_clamp(
-        r_bulge_base * n_fac, r_bulge_min, r_bulge_max);
+        r_bulge_base * n_fac_bulge, r_bulge_min, r_bulge_max);
     const atome_astro::f64 r_gas_min = 1.10 * max_v;
-    const atome_astro::f64 r_gas_cap = (0.50 > r_gas_min) ? 0.50 : r_gas_min;
+    const atome_astro::f64 r_gas_cap = (0.45 > r_gas_min) ? 0.45 : r_gas_min;
+    const atome_astro::f64 r_z_min = 1.15 * vsz;
     const atome_astro::f64 k_norm = 15.0 / (2.0 * atome_astro::kPi);
     const atome_astro::f64 inv_norm_star =
         k_norm / (r_star * r_star * r_star);
@@ -568,7 +571,6 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
                 const atome_astro::f64 dx = atome_astro::ro_load(x + j) - cx;
                 const atome_astro::f64 dy = atome_astro::ro_load(y + j) - cy;
                 const atome_astro::f64 dz = atome_astro::ro_load(z + j) - cz;
-                const atome_astro::f64 r2 = dx * dx + dy * dy + dz * dz;
                 const atome_astro::uint8_t pk = atome_astro::ro_load(kind + j);
                 const atome_astro::uint32_t gi =
                     atome_astro::ro_load(particle_to_gas + j);
@@ -576,21 +578,30 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
                     (gi != atome_astro::kVolrtEmpty && gi < n_gas);
                 const atome_astro::f64 h_j =
                     has_g ? atome_astro::ro_load(gas_h + gi) : 0.0;
-                const atome_astro::f64 r_eff =
+                const atome_astro::f64 r_xy =
                     (pk == atome_astro::kVolrtGas)
                         ? atome_astro::astro_clamp(0.70 * h_j,
                                                    r_gas_min, r_gas_cap)
                         : ((pk == atome_astro::kVolrtBulge)
                                ? r_bulge : r_star);
-                if (r2 >= r_eff * r_eff) {
+                const atome_astro::f64 rz_raw = 0.28 * r_xy;
+                const atome_astro::f64 rz_cap =
+                    (rz_raw > r_z_min) ? rz_raw : r_z_min;
+                const atome_astro::f64 r_z =
+                    (pk == atome_astro::kVolrtGas)
+                        ? ((rz_cap < r_xy) ? rz_cap : r_xy)
+                        : r_xy;
+                const atome_astro::f64 q2 =
+                    (dx * dx + dy * dy) / (r_xy * r_xy)
+                    + (dz * dz) / (r_z * r_z);
+                if (q2 >= 1.0) {
                     continue;
                 }
-                const atome_astro::f64 q =
-                    atome_astro::astro_sqrt(r2) / r_eff;
+                const atome_astro::f64 q = atome_astro::astro_sqrt(q2);
                 const atome_astro::f64 omq = 1.0 - q;
                 const atome_astro::f64 inv_n =
                     (pk == atome_astro::kVolrtGas)
-                        ? (k_norm / (r_eff * r_eff * r_eff))
+                        ? (k_norm / (r_xy * r_xy * r_z))
                         : ((pk == atome_astro::kVolrtBulge)
                                ? inv_norm_bulge
                                : inv_norm_star);
@@ -616,10 +627,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
                     if (h_act > 0.0 && q < 0.50) {
                         const atome_astro::f64 q_ha = q / 0.50;
                         const atome_astro::f64 omq_ha = 1.0 - q_ha;
-                        const atome_astro::f64 r_ha = 0.50 * r_eff;
+                        const atome_astro::f64 r_ha_xy = 0.50 * r_xy;
+                        const atome_astro::f64 r_ha_z = 0.50 * r_z;
                         const atome_astro::f64 w_ha =
                             (omq_ha * omq_ha)
-                            * (k_norm / (r_ha * r_ha * r_ha));
+                            * (k_norm / (r_ha_xy * r_ha_xy * r_ha_z));
                         const atome_astro::f64 e_ha = 10.0 * mj * h_act * w_ha;
                         jr = jr + e_ha * 1.00;
                         jg = jg + e_ha * 0.16;
@@ -639,7 +651,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
                     atome_astro::volrt_planck_chroma_rgb(
                         atome_astro::astro_clamp(tj, 3800.0, 28000.0),
                         pr, pg, pb);
-                    const atome_astro::f64 e = 26.0 * mj * lj * w;
+                    const atome_astro::f64 e = 21.0 * mj * lj * w;
                     jr = jr + e * pr;
                     jg = jg + e * pg;
                     jb = jb + e * pb;
@@ -1471,7 +1483,7 @@ __launch_bounds__(256, 1) void galaxy_volrt_render_nested(
         const atome_astro::f64 j_sum = jrv + jgv + jbv;
         if (j_sum > 0.0) {
             const atome_astro::f64 arm_wt = atome_astro::astro_clamp(
-                ((jbv - 0.88 * jrv) / (j_sum + 1.0e-6)) * 2.6, 0.0, 1.0);
+                ((jbv - 0.96 * jrv) / (j_sum + 1.0e-6)) * 2.6, 0.0, 1.0);
             const atome_astro::f64 sc_raw =
                 atome_astro::volrt_star_cloud_mod(px, py, pz);
             const atome_astro::f64 sc_mod = 1.0 + arm_wt * (sc_raw - 1.0);

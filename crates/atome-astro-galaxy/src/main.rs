@@ -535,15 +535,15 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         }
         Mode::Sombrero => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 34.0;
+                opts.cam_dist = 32.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 0.105;
+                opts.cam_el = 0.115;
             }
             if !opts.fov_set {
-                opts.fov = 0.60;
+                opts.fov = 0.58;
             }
-            opts.hii_scale = 0.06;
+            opts.hii_scale = 0.0;
         }
         Mode::Antennae => {
             if !opts.cam_dist_set {
@@ -562,10 +562,10 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         }
         Mode::Cartwheel => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 23.0;
+                opts.cam_dist = 24.5;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 1.18;
+                opts.cam_el = 1.15;
             }
             if !opts.fov_set {
                 opts.fov = 0.66;

@@ -588,27 +588,28 @@ pub fn dust_filament_mod(px: f64, py: f64, pz: f64) -> f64 {
     let st = twist.sin();
     let rx = px * ct + py * st;
     let ry = -px * st + py * ct;
-    let wx1 = 0.85 * (ry * 0.55 + pz * 1.10).sin()
-        + 0.42 * (px * 0.82 - py * 0.61 + pz * 1.65).cos();
-    let wy1 = 0.85 * (rx * 0.60 - pz * 1.25).cos()
-        + 0.42 * (px * 0.58 + py * 0.86 - pz * 1.50).sin();
+    let pz_s = pz * 0.52;
+    let wx1 = 0.85 * (ry * 0.55 + pz_s * 1.10).sin()
+        + 0.42 * (px * 0.82 - py * 0.61 + pz_s * 1.65).cos();
+    let wy1 = 0.85 * (rx * 0.60 - pz_s * 1.25).cos()
+        + 0.42 * (px * 0.58 + py * 0.86 - pz_s * 1.50).sin();
     let ux = rx + wx1;
     let uy = ry + wy1;
-    let wx2 = 0.28 * (uy * 1.85 + pz * 2.40).sin();
-    let wy2 = 0.28 * (ux * 1.92 - pz * 2.15).cos();
+    let wx2 = 0.28 * (uy * 1.85 + pz_s * 2.40).sin();
+    let wy2 = 0.28 * (ux * 1.92 - pz_s * 2.15).cos();
     let fx = ux + wx2;
     let fy = uy + wy2;
-    let p1 = fbm4_smooth(fx, fy, pz, 0.92);
+    let p1 = fbm4_smooth(fx, fy, pz_s, 0.92);
     let q1 = p1 / 0.145;
     let v1 = (-(q1 * q1)).exp();
-    let p2 = fbm4_smooth(fx + 4.31, fy - 2.87, pz + 1.53, 2.25);
+    let p2 = fbm4_smooth(fx + 4.31, fy - 2.87, pz_s + 1.53, 2.25);
     let q2 = p2 / 0.155;
     let v2 = (-(q2 * q2)).exp();
-    let p3 = fbm4_smooth(fx - 3.17, fy + 5.19, pz - 2.41, 5.40);
+    let p3 = fbm4_smooth(fx - 3.17, fy + 5.19, pz_s - 2.41, 5.40);
     let q3 = p3 / 0.170;
     let v3 = (-(q3 * q3)).exp();
     let web = 1.0 - (1.0 - v1) * (1.0 - 0.72 * v2) * (1.0 - 0.45 * v3);
-    (0.03 + 5.6 * web * web).clamp(0.03, 5.63)
+    (0.24 + 3.40 * web * web).clamp(0.24, 3.64)
 }
 
 /// Crisp clumpy cloud multiplier in `[0.42, 1.72]` applied strictly to blue
@@ -752,8 +753,10 @@ pub fn deposit_to_single_grid(
     let n_f = usize_to_f64(state.len());
     let n_eff = n_f.max(4_096.0);
     let n_fac = (65_536.0 / n_eff).sqrt().clamp(0.48, 2.05);
+    let n_fac_bulge = n_fac.max(0.85);
     let r_gas_min = 1.10 * max_v;
-    let r_gas_cap = 0.50_f64.max(r_gas_min);
+    let r_gas_cap = 0.45_f64.max(r_gas_min);
+    let r_z_min = 1.15 * vs[2];
     let k_norm = 15.0 / (2.0 * std::f64::consts::PI);
     let n_vox = grid.len();
     let dims = grid.dims;
@@ -775,10 +778,10 @@ pub fn deposit_to_single_grid(
         let r_star_min = 1.40 * max_v;
         let r_star_max = 1.15_f64.max(r_star_min);
         let r_star = (r_base * n_fac).clamp(r_star_min, r_star_max);
-        let r_bulge_base = 0.42 + 0.095 * d_c;
+        let r_bulge_base = 0.38 + 0.22 * d_c;
         let r_bulge_min = 1.85 * max_v;
-        let r_bulge_max = 2.20_f64.max(r_bulge_min);
-        let r_bulge = (r_bulge_base * n_fac).clamp(r_bulge_min, r_bulge_max);
+        let r_bulge_max = 3.00_f64.max(r_bulge_min);
+        let r_bulge = (r_bulge_base * n_fac_bulge).clamp(r_bulge_min, r_bulge_max);
         let inv_norm_star = k_norm / (r_star * r_star * r_star);
         let inv_norm_bulge = k_norm / (r_bulge * r_bulge * r_bulge);
 
@@ -832,30 +835,33 @@ pub fn deposit_to_single_grid(
                     let dx = px - cx;
                     let dy = py - cy;
                     let dz = pz - cz;
-                    let r2 = dx * dx + dy * dy + dz * dz;
                     let kind = state.kind.get(j).copied();
                     let gi_opt = particle_to_gas
                         .get(j)
                         .copied()
                         .filter(|&g| g != u32::MAX)
                         .and_then(|g| usize::try_from(g).ok());
-                    let r_eff = match kind {
+                    let (r_xy, r_z) = match kind {
                         Some(ParticleKind::GasNebula) => {
                             let h_j = gi_opt
                                 .and_then(|gi| gas.h_smooth.get(gi).copied())
                                 .unwrap_or(0.0);
-                            (0.70 * h_j).clamp(r_gas_min, r_gas_cap)
+                            let rx = (0.70 * h_j).clamp(r_gas_min, r_gas_cap);
+                            let rz = (0.28 * rx).max(r_z_min).min(rx);
+                            (rx, rz)
                         }
-                        Some(ParticleKind::Bulge) => r_bulge,
-                        _ => r_star,
+                        Some(ParticleKind::Bulge) => (r_bulge, r_bulge),
+                        _ => (r_star, r_star),
                     };
-                    if r2 >= r_eff * r_eff {
+                    let q2 =
+                        (dx * dx + dy * dy) / (r_xy * r_xy) + (dz * dz) / (r_z * r_z);
+                    if q2 >= 1.0 {
                         continue;
                     }
-                    let q = r2.sqrt() / r_eff;
+                    let q = q2.sqrt();
                     let omq = 1.0 - q;
                     let inv_norm = match kind {
-                        Some(ParticleKind::GasNebula) => k_norm / (r_eff * r_eff * r_eff),
+                        Some(ParticleKind::GasNebula) => k_norm / (r_xy * r_xy * r_z),
                         Some(ParticleKind::Bulge) => inv_norm_bulge,
                         _ => inv_norm_star,
                     };
@@ -887,9 +893,10 @@ pub fn deposit_to_single_grid(
                             if h_act > 0.0 && q < 0.50 {
                                 let q_ha = q / 0.50;
                                 let omq_ha = 1.0 - q_ha;
-                                let r_ha = 0.50 * r_eff;
-                                let w_ha =
-                                    (omq_ha * omq_ha) * (k_norm / (r_ha * r_ha * r_ha));
+                                let r_ha_xy = 0.50 * r_xy;
+                                let r_ha_z = 0.50 * r_z;
+                                let w_ha = (omq_ha * omq_ha)
+                                    * (k_norm / (r_ha_xy * r_ha_xy * r_ha_z));
                                 let e_ha = 10.0 * m * h_act * w_ha;
                                 jr += e_ha * 1.00;
                                 jg += e_ha * 0.16;
@@ -905,7 +912,7 @@ pub fn deposit_to_single_grid(
                         }
                         Some(ParticleKind::DiskStar) => {
                             let rgb = planck_chroma_rgb(temp_k.clamp(3800.0, 28_000.0));
-                            let e = 26.0 * m * lum * w;
+                            let e = 21.0 * m * lum * w;
                             jr += e * rgb[0];
                             jg += e * rgb[1];
                             jb += e * rgb[2];
@@ -1433,7 +1440,7 @@ pub fn trace_nested_ray(
         let j_sum = j_rgb[0] + j_rgb[1] + j_rgb[2];
         if j_sum > 0.0 {
             let arm_wt =
-                (((j_rgb[2] - 0.88 * j_rgb[0]) / (j_sum + 1.0e-6)) * 2.6).clamp(0.0, 1.0);
+                (((j_rgb[2] - 0.96 * j_rgb[0]) / (j_sum + 1.0e-6)) * 2.6).clamp(0.0, 1.0);
             let sc_raw = star_cloud_mod(pos[0], pos[1], pos[2]);
             let sc_mod = 1.0 + arm_wt * (sc_raw - 1.0);
             j_rgb[0] *= sc_mod;
@@ -2473,7 +2480,26 @@ fn splat_visible_particle(
             let k_sub = ctx.k_bulge;
             let lum_norm = (lum / 1.5).clamp(0.35, 3.0);
             let flux_base =
-                0.025 * lum_norm * ctx.density_norm * ctx.exposure / ctx.star_px_scale;
+                0.028 * lum_norm * ctx.density_norm * ctx.exposure / ctx.star_px_scale;
+            if lum > 2.4 && px * px + py * py + pz * pz > 4.84 {
+                let g_rgb = planck_chroma_rgb(temp_k.clamp(4_200.0, 5_600.0));
+                let g_flux = 0.45 * lum_norm * ctx.exposure / ctx.star_px_scale;
+                splat_gaussian_dot_band(
+                    band,
+                    ctx.w,
+                    band_y0,
+                    band_h,
+                    sx0,
+                    sy0,
+                    0.42 * ctx.star_px_scale,
+                    [
+                        g_flux * g_rgb[0] * tr[0],
+                        g_flux * g_rgb[1] * tr[1],
+                        g_flux * g_rgb[2] * tr[2],
+                    ],
+                    0.0,
+                );
+            }
             for sub_k in 0..k_sub {
                 let sk = u64::try_from(sub_k).unwrap_or(0);
                 let hk1 = sky_hash(h_p ^ sk.wrapping_mul(0xD6E8_FEB8_6659_FD93));
@@ -2495,7 +2521,7 @@ fn splat_visible_particle(
                 let imf = 0.4 + 4.5 * u_b2 * u_b2;
                 let dt = (sky_u01(sky_hash(hk4)) - 0.5) * 900.0;
                 let rgb = planck_chroma_rgb((temp_k + dt).clamp(3_700.0, 5_600.0));
-                let sigma = 0.36 * ctx.star_px_scale;
+                let sigma = 0.34 * ctx.star_px_scale;
                 let flux = flux_base * imf;
                 splat_gaussian_dot_band(
                     band,
@@ -2529,7 +2555,7 @@ fn splat_visible_particle(
             let k_sub = ctx.k_disk;
             let lum_norm = (lum / 1.5).clamp(0.35, 3.0);
             let flux_base =
-                0.010 * lum_norm * ctx.density_norm * ctx.exposure / ctx.star_px_scale;
+                0.019 * lum_norm * ctx.density_norm * ctx.exposure / ctx.star_px_scale;
             for sub_k in 0..k_sub {
                 let sk = u64::try_from(sub_k).unwrap_or(0);
                 let hk1 = sky_hash(h_p ^ sk.wrapping_mul(0xD6E8_FEB8_6659_FD93));
@@ -2565,8 +2591,8 @@ fn splat_visible_particle(
                     continue;
                 };
                 let tau_sub = if tau_v > 0.02 {
-                    let f_loc = (dust_filament_mod(p_sub[0], p_sub[1], p_sub[2]) / 1.4)
-                        .clamp(0.03, 3.8);
+                    let f_loc = (dust_filament_mod(p_sub[0], p_sub[1], p_sub[2]) / 1.2)
+                        .clamp(0.18, 3.2);
                     tau_v * (0.20 + 1.05 * f_loc)
                 } else {
                     tau_v
@@ -2577,23 +2603,23 @@ fn splat_visible_particle(
                 let u_b = sky_u01(hk4);
                 let (imf, sigma, halo_w) = if u_b < 0.72 {
                     (
-                        0.45 + 1.2 * u_b,
-                        (0.34 + 0.08 * u_b) * ctx.star_px_scale,
+                        0.40 + 0.95 * u_b,
+                        (0.26 + 0.06 * u_b) * ctx.star_px_scale,
                         0.0,
                     )
                 } else if u_b < 0.965 {
                     let t = (u_b - 0.72) / 0.245;
                     (
-                        2.0 + 18.0 * t * t,
-                        (0.38 + 0.12 * t) * ctx.star_px_scale,
+                        1.6 + 10.0 * t * t,
+                        (0.30 + 0.08 * t) * ctx.star_px_scale,
                         0.0,
                     )
                 } else {
                     let t = (u_b - 0.965) / 0.035;
                     (
-                        24.0 + 75.0 * t * t,
-                        (0.48 + 0.16 * t) * ctx.star_px_scale,
-                        0.04,
+                        12.0 + 38.0 * t * t,
+                        (0.36 + 0.10 * t) * ctx.star_px_scale,
+                        0.02,
                     )
                 };
                 let dt = (sky_u01(sky_hash(hk4)) - 0.5) * 4_500.0;
