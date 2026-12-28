@@ -541,8 +541,8 @@ pub fn planck_chroma_rgb(temp_k: f64) -> [f64; 3] {
     }
 }
 
-/// Pure-trig 3D ridged filament multiplier in `[0.25, 2.20]` wrapping along
-/// the galactic spiral pitch to break smooth dust blobs into sharp lanes.
+/// Pure-trig multi-angle domain-warped cellular filament multiplier in
+/// `[0.08, 3.48]` for organic branching dust lanes with zero parallel grooves.
 #[inline]
 #[must_use]
 #[allow(
@@ -551,18 +551,50 @@ pub fn planck_chroma_rgb(temp_k: f64) -> [f64; 3] {
 )]
 pub fn dust_filament_mod(px: f64, py: f64, pz: f64) -> f64 {
     let r = (px * px + py * py).sqrt();
-    let twist = (r + 0.65).ln() * 2.35;
+    let twist = (r + 0.65).ln() * 2.15;
     let ct = twist.cos();
     let st = twist.sin();
-    let rx = px * ct + py * st;
-    let ry = -px * st + py * ct;
-    let n1 = (rx * 1.15 + (ry * 0.85 + pz * 2.2).sin() * 1.3).sin();
-    let n2 = (ry * 2.35 - (rx * 1.90 - pz * 3.8).cos() * 1.1).sin();
-    let n3 = ((rx + ry) * 3.90 + (rx - ry) * 2.40).sin();
-    let ridge =
-        0.50 * (1.0 - n1.abs()) + 0.32 * (1.0 - n2.abs()) + 0.18 * (0.5 + 0.5 * n3);
-    let sharp = ridge * ridge * (3.0 - 2.0 * ridge);
-    (0.25 + 1.95 * sharp).clamp(0.25, 2.20)
+    let rx0 = px * ct + py * st;
+    let ry0 = -px * st + py * ct;
+    let w1x = 0.75 * (ry0 * 0.58 + pz * 1.15).sin()
+        + 0.40 * (px * 0.72 - py * 0.49 + pz * 1.85).cos();
+    let w1y = 0.75 * (rx0 * 0.63 - pz * 1.30).cos()
+        + 0.40 * (px * 0.45 + py * 0.81 - pz * 1.65).sin();
+    let ax = rx0 + w1x;
+    let ay = ry0 + w1y;
+    let b1 = 0.5 + 0.5 * (ax * 0.95 + pz * 1.40).sin() * (ay * 0.88 - pz * 1.10).cos();
+    let c1 = 0.5
+        + 0.5
+            * (px * 1.75 + py * 1.32 + w1y * 1.65).sin()
+            * (px * 1.18 - py * 1.84 + w1x * 1.50).cos();
+    let d1 = 0.5
+        + 0.5
+            * (px * 3.15 - py * 2.45 + w1x * 2.10 + pz * 2.60).sin()
+            * (px * 2.25 + py * 3.30 - w1y * 1.95 - pz * 2.20).cos();
+    let f = 0.44 * b1 + 0.34 * c1 + 0.22 * d1;
+    let ridge = 1.0 - (2.0 * f - 1.0).abs();
+    let s = ridge * ridge * (3.0 - 2.0 * ridge);
+    let s2 = s * s;
+    (0.08 + 3.40 * s2).clamp(0.08, 3.48)
+}
+
+/// Pure-trig isotropic domain-warped cloud multiplier in `[0.74, 1.30]`
+/// adding delicate wispy arm texture with zero concentric striping.
+#[inline]
+#[must_use]
+pub fn star_cloud_mod(px: f64, py: f64, pz: f64) -> f64 {
+    let wx = 0.65 * (py * 0.55 + pz * 0.90).sin();
+    let wy = 0.65 * (px * 0.52 - pz * 0.85).cos();
+    let c1 = 0.5
+        + 0.5
+            * ((px + wx) * 1.10 + pz * 0.70).sin()
+            * ((py + wy) * 1.05 - pz * 0.80).cos();
+    let c2 = 0.5
+        + 0.5
+            * ((px - wy) * 2.35 + (py + wx) * 1.65).sin()
+            * ((px + wx) * 1.55 - (py - wy) * 2.20).cos();
+    let f = 0.60 * c1 + 0.40 * c2;
+    (0.74 + 0.56 * f).clamp(0.74, 1.30)
 }
 
 /// 8-corner scalar trilinear sample of `(kappa, [jr, jg, jb])` plus min voxel size.
@@ -691,10 +723,12 @@ pub fn deposit_to_single_grid(
 ) {
     let vs = grid.voxel_size();
     let max_v = vs[0].max(vs[1]).max(vs[2]);
-    let r_star = (1.75 * max_v).max(0.45);
-    let r_gas_min = 1.35 * max_v;
-    let r_gas_cap = 1.55_f64.max(r_gas_min);
-    let inv_norm_star = 3.0 / (std::f64::consts::PI * r_star * r_star * r_star);
+    let n_f = usize_to_f64(state.len());
+    let n_eff = n_f.max(4_096.0);
+    let n_fac = (65_536.0 / n_eff).sqrt().clamp(0.72, 1.45);
+    let r_gas_min = 1.15 * max_v;
+    let r_gas_cap = 0.72_f64.max(r_gas_min);
+    let k_norm = 15.0 / (2.0 * std::f64::consts::PI);
     let n_vox = grid.len();
     let dims = grid.dims;
     let center = grid.center;
@@ -707,6 +741,19 @@ pub fn deposit_to_single_grid(
         let cx = (center[0] - half[0]) + (usize_to_f64(vx) + 0.5) * vs[0];
         let cy = (center[1] - half[1]) + (usize_to_f64(vy) + 0.5) * vs[1];
         let cz = (center[2] - half[2]) + (usize_to_f64(vz) + 0.5) * vs[2];
+        let dc_x = cx - center[0];
+        let dc_y = cy - center[1];
+        let dc_z = cz - center[2];
+        let d_c = (dc_x * dc_x + dc_y * dc_y + dc_z * dc_z).sqrt();
+        let r_base = 0.34 + 0.065 * d_c;
+        let r_star_min = 1.55 * max_v;
+        let r_star_max = 2.25_f64.max(r_star_min);
+        let r_star = (r_base * n_fac).clamp(r_star_min, r_star_max);
+        let r_bulge_min = 1.85 * max_v;
+        let r_bulge_max = 2.85_f64.max(r_bulge_min);
+        let r_bulge = (r_star * 1.45).clamp(r_bulge_min, r_bulge_max);
+        let inv_norm_star = k_norm / (r_star * r_star * r_star);
+        let inv_norm_bulge = k_norm / (r_bulge * r_bulge * r_bulge);
 
         let mut kappa = 0.0_f64;
         let mut jr = 0.0_f64;
@@ -724,8 +771,8 @@ pub fn deposit_to_single_grid(
                 break;
             };
             let node_mh = tree.max_h_smooth.get(ni).copied().unwrap_or(0.0);
-            let sr_gas = (1.25 * node_mh).clamp(r_gas_min, r_gas_cap);
-            let sr = r_star.max(sr_gas);
+            let sr_gas = (0.85 * node_mh).clamp(r_gas_min, r_gas_cap);
+            let sr = r_bulge.max(sr_gas);
             if tree.aabb_dist2(ni, cx, cy, cz) > sr * sr {
                 cur = skip;
                 continue;
@@ -765,23 +812,29 @@ pub fn deposit_to_single_grid(
                         .copied()
                         .filter(|&g| g != u32::MAX)
                         .and_then(|g| usize::try_from(g).ok());
-                    let r_eff = if kind == Some(ParticleKind::GasNebula) {
-                        let h_j = gi_opt
-                            .and_then(|gi| gas.h_smooth.get(gi).copied())
-                            .unwrap_or(0.0);
-                        (1.25 * h_j).clamp(r_gas_min, r_gas_cap)
-                    } else {
-                        r_star
+                    let r_eff = match kind {
+                        Some(ParticleKind::GasNebula) => {
+                            let h_j = gi_opt
+                                .and_then(|gi| gas.h_smooth.get(gi).copied())
+                                .unwrap_or(0.0);
+                            (0.85 * h_j).clamp(r_gas_min, r_gas_cap)
+                        }
+                        Some(ParticleKind::Bulge) => r_bulge,
+                        _ => r_star,
                     };
                     if r2 >= r_eff * r_eff {
                         continue;
                     }
-                    let inv_norm = if (r_eff - r_star).abs() <= 0.0 {
-                        inv_norm_star
-                    } else {
-                        3.0 / (std::f64::consts::PI * r_eff * r_eff * r_eff)
+                    let q = r2.sqrt() / r_eff;
+                    let omq = 1.0 - q;
+                    let inv_norm = match kind {
+                        Some(ParticleKind::GasNebula) => {
+                            k_norm / (r_eff * r_eff * r_eff)
+                        }
+                        Some(ParticleKind::Bulge) => inv_norm_bulge,
+                        _ => inv_norm_star,
                     };
-                    let w = (1.0 - r2.sqrt() / r_eff) * inv_norm;
+                    let w = (omq * omq) * inv_norm;
                     let lum = state.lum.get(j).copied().unwrap_or(1.0);
                     let temp_k = state.temp_k.get(j).copied().unwrap_or(5000.0);
                     match kind {
@@ -794,26 +847,40 @@ pub fn deposit_to_single_grid(
                                         gas.sfr.get(gi).copied().unwrap_or(0.0),
                                     )
                                 });
-                            kappa += 55_000.0 * m * dust_z * w;
-                            let h_act = sfr_g * 160.0 + (rho_g - 0.0012).max(0.0) * 180.0;
-                            if h_act > 0.0 {
-                                // H-alpha crimson emission knot.
-                                let e_ha = 95.0 * m * h_act.min(4.0) * w;
+                            kappa += 135_000.0 * m * dust_z * w;
+                            let h_sg = if sfr_g > 0.0015 {
+                                (sfr_g - 0.0015) * 90.0
+                            } else {
+                                0.0
+                            };
+                            let h_rg = if rho_g > 0.025 {
+                                (rho_g - 0.025) * 45.0
+                            } else {
+                                0.0
+                            };
+                            let h_act = (h_sg + h_rg).min(2.5);
+                            if h_act > 0.0 && q < 0.55 {
+                                let q_ha = q / 0.55;
+                                let omq_ha = 1.0 - q_ha;
+                                let r_ha = 0.55 * r_eff;
+                                let w_ha = (omq_ha * omq_ha)
+                                    * (k_norm / (r_ha * r_ha * r_ha));
+                                let e_ha = 22.0 * m * h_act * w_ha;
                                 jr += e_ha * 1.00;
-                                jg += e_ha * 0.18;
-                                jb += e_ha * 0.32;
+                                jg += e_ha * 0.16;
+                                jb += e_ha * 0.30;
                             }
                         }
                         Some(ParticleKind::Bulge) => {
-                            let rgb = planck_chroma_rgb(temp_k.clamp(3200.0, 5200.0));
-                            let e = 95.0 * m * lum * w;
+                            let rgb = planck_chroma_rgb(temp_k.clamp(3600.0, 5600.0));
+                            let e = 115.0 * m * lum * w;
                             jr += e * rgb[0];
                             jg += e * rgb[1];
                             jb += e * rgb[2];
                         }
                         Some(ParticleKind::DiskStar) => {
-                            let rgb = planck_chroma_rgb(temp_k.clamp(3500.0, 28_000.0));
-                            let e = 78.0 * m * lum * w;
+                            let rgb = planck_chroma_rgb(temp_k.clamp(3800.0, 28_000.0));
+                            let e = 92.0 * m * lum * w;
                             jr += e * rgb[0];
                             jg += e * rgb[1];
                             jb += e * rgb[2];
@@ -1196,7 +1263,8 @@ pub fn trace_nested_ray(
             origin[1] + t * dir[1],
             origin[2] + t * dir[2],
         ];
-        let Some((kappa_raw, j_rgb, h_vox)) = sample_nested_trilinear(grid, pos) else {
+        let Some((kappa_raw, mut j_rgb, h_vox)) = sample_nested_trilinear(grid, pos)
+        else {
             break;
         };
         let kappa = if kappa_raw > 0.0 {
@@ -1204,7 +1272,13 @@ pub fn trace_nested_ray(
         } else {
             0.0
         };
-        let step = (h_vox * 0.75).min(t_end - t).max(1.0e-4);
+        if j_rgb[0] + j_rgb[1] + j_rgb[2] > 0.0 {
+            let sc_mod = star_cloud_mod(pos[0], pos[1], pos[2]);
+            j_rgb[0] *= sc_mod;
+            j_rgb[1] *= sc_mod;
+            j_rgb[2] *= sc_mod;
+        }
+        let step = (h_vox * 0.55).min(t_end - t).max(1.0e-4);
         let tr0 = (-tau[0]).exp();
         let tr1 = (-tau[1]).exp();
         let tr2 = (-tau[2]).exp();
@@ -1231,14 +1305,32 @@ pub fn trace_nested_ray(
         rad[1] += tr1 * j_rgb[1] * step * att1;
         rad[2] += tr2 * j_rgb[2] * step * att2;
 
-        // Single-scatter blue reflection nebula proxy weighted by HG albedo.
+        // Bounded optically-attenuated reflection sheen (dark lane cores stay dark).
         if kappa > 1.0e-5
             && let Ok(u) = rng.next_f64()
         {
-            let scat = DUST_ALBEDO * (0.25 + 0.1 * u);
-            rad[0] += tr0 * j_rgb[0] * step * dtau0 * scat * 0.70;
-            rad[1] += tr1 * j_rgb[1] * step * dtau1 * scat * 0.90;
-            rad[2] += tr2 * j_rgb[2] * step * dtau2 * scat * 1.25;
+            let scat_w = DUST_ALBEDO * 0.10 * (0.85 + 0.15 * u) * (-0.55 * tau[1]).exp();
+            rad[0] += tr0
+                * j_rgb[0]
+                * step
+                * att0
+                * (1.0 - (-dtau0).exp())
+                * scat_w
+                * 0.55;
+            rad[1] += tr1
+                * j_rgb[1]
+                * step
+                * att1
+                * (1.0 - (-dtau1).exp())
+                * scat_w
+                * 0.80;
+            rad[2] += tr2
+                * j_rgb[2]
+                * step
+                * att2
+                * (1.0 - (-dtau2).exp())
+                * scat_w
+                * 1.25;
         }
 
         tau[0] += dtau0;
@@ -1406,17 +1498,301 @@ pub fn render_volrt_tile_raw(
     (rad_out, tau_out)
 }
 
-/// Composites dust-attenuated deep-field background sky and subtle foreground
-/// 4-point Hubble diffraction-spike stars onto a rendered `VolRT` tile.
+/// Fast deterministic `SplitMix64` mixing helper for procedural sky fields.
+#[inline]
+#[must_use]
+fn sky_hash(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Converts a hashed `u64` into `[0, 1)`.
+#[inline]
+#[must_use]
+fn sky_u01(h: u64) -> f64 {
+    f64::from_bits(0x3FF0_0000_0000_0000 | (h >> 12)) - 1.0
+}
+
+/// Projects a unit direction `(dx, dy, dz)` onto `(face, u, v)` in `[-1, 1]`.
+#[inline]
+#[must_use]
+fn sky_cubemap_project(d: [f64; 3]) -> (u64, f64, f64) {
+    let ax = d[0].abs();
+    let ay = d[1].abs();
+    let az = d[2].abs();
+    if ax >= ay && ax >= az {
+        if d[0] >= 0.0 {
+            (0, -d[2] / ax, -d[1] / ax)
+        } else {
+            (1, d[2] / ax, -d[1] / ax)
+        }
+    } else if ay >= az {
+        if d[1] >= 0.0 {
+            (2, d[0] / ay, d[2] / ay)
+        } else {
+            (3, d[0] / ay, -d[2] / ay)
+        }
+    } else if d[2] >= 0.0 {
+        (4, d[0] / az, -d[1] / az)
+    } else {
+        (5, -d[0] / az, -d[1] / az)
+    }
+}
+
+/// Unprojects cube-map `(face, u, v)` back to a unit direction vector.
+#[inline]
+#[must_use]
+fn sky_cubemap_unproject(face: u64, u: f64, v: f64) -> [f64; 3] {
+    let raw = match face {
+        0 => [1.0, -v, -u],
+        1 => [-1.0, -v, u],
+        2 => [u, 1.0, v],
+        3 => [u, -1.0, -v],
+        4 => [u, -v, 1.0],
+        _ => [-u, -v, -1.0],
+    };
+    let inv = 1.0
+        / (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2])
+            .sqrt()
+            .max(1.0e-12);
+    [raw[0] * inv, raw[1] * inv, raw[2] * inv]
+}
+
+/// Layer configuration for cube-map background field stars.
+#[derive(Clone, Copy)]
+struct SkyStarLayerSpec {
+    grid_n: u32,
+    prob: f64,
+    sigma_rad: f64,
+    gain: f64,
+    seed: u64,
+}
+
+/// Evaluates one cube-map layer of sharp pinpoint O/B/A/F/G/K/M field stars.
+#[inline]
+#[must_use]
+fn sky_star_layer(
+    d: [f64; 3],
+    face: u64,
+    u: f64,
+    v: f64,
+    spec: SkyStarLayerSpec,
+) -> [f64; 3] {
+    let gn_f = f64::from(spec.grid_n);
+    let fu = f64::midpoint(u, 1.0) * gn_f;
+    let fv = f64::midpoint(v, 1.0) * gn_f;
+    let ix0 = floor_idx(
+        fu,
+        usize::try_from(spec.grid_n.saturating_sub(1)).unwrap_or(0),
+    );
+    let iy0 = floor_idx(
+        fv,
+        usize::try_from(spec.grid_n.saturating_sub(1)).unwrap_or(0),
+    );
+    let inv_2s2 = 0.5 / (spec.sigma_rad * spec.sigma_rad);
+    let max_ch2 = 16.0 * spec.sigma_rad * spec.sigma_rad;
+    let mut out = [0.0_f64; 3];
+    let ix0_i = u32::try_from(ix0).unwrap_or(0);
+    let iy0_i = u32::try_from(iy0).unwrap_or(0);
+    for oy in 0_u32..3_u32 {
+        if (oy == 0 && iy0_i == 0) || (oy == 2 && iy0_i + 1 >= spec.grid_n) {
+            continue;
+        }
+        let iy = iy0_i + oy - 1;
+        for ox in 0_u32..3_u32 {
+            if (ox == 0 && ix0_i == 0) || (ox == 2 && ix0_i + 1 >= spec.grid_n) {
+                continue;
+            }
+            let ix = ix0_i + ox - 1;
+            let key = (face << 40) ^ (u64::from(ix) << 20) ^ u64::from(iy) ^ spec.seed;
+            let h0 = sky_hash(key);
+            if sky_u01(h0) >= spec.prob {
+                continue;
+            }
+            let h1 = sky_hash(key.wrapping_add(0x9E37_79B9_7F4A_7C15));
+            let h2 = sky_hash(key.wrapping_add(0x3C6E_F372_FE94_F82A));
+            let cx = 0.14 + 0.72 * sky_u01(h1);
+            let cy = 0.14 + 0.72 * sky_u01(h2);
+            let su = 2.0 * (f64::from(ix) + cx) / gn_f - 1.0;
+            let sv = 2.0 * (f64::from(iy) + cy) / gn_f - 1.0;
+            let sdir = sky_cubemap_unproject(face, su, sv);
+            let dx = d[0] - sdir[0];
+            let dy = d[1] - sdir[1];
+            let dz = d[2] - sdir[2];
+            let ch2 = dx * dx + dy * dy + dz * dz;
+            if ch2 >= max_ch2 {
+                continue;
+            }
+            let h3 = sky_hash(h1 ^ h2);
+            let u_b = sky_u01(h3);
+            let mag = spec.gain * (0.18 + 1.85 * u_b * u_b * u_b);
+            let wt = (-ch2 * inv_2s2).exp();
+            let temp = 3_400.0 + 18_000.0 * sky_u01(sky_hash(h3)).powi(2);
+            let rgb = planck_chroma_rgb(temp);
+            out[0] += mag * wt * rgb[0];
+            out[1] += mag * wt * rgb[1];
+            out[2] += mag * wt * rgb[2];
+        }
+    }
+    out
+}
+
+/// Evaluates sparse tiny distant background galaxies for Hubble Deep Field depth.
+#[inline]
+#[must_use]
+fn sky_distant_galaxies(d: [f64; 3], face: u64, u: f64, v: f64) -> [f64; 3] {
+    let grid_n = 72_u32;
+    let gn_f = f64::from(grid_n);
+    let ix0 = floor_idx(
+        f64::midpoint(u, 1.0) * gn_f,
+        usize::try_from(grid_n - 1).unwrap_or(0),
+    );
+    let iy0 = floor_idx(
+        f64::midpoint(v, 1.0) * gn_f,
+        usize::try_from(grid_n - 1).unwrap_or(0),
+    );
+    let ix0_i = u32::try_from(ix0).unwrap_or(0);
+    let iy0_i = u32::try_from(iy0).unwrap_or(0);
+    let mut out = [0.0_f64; 3];
+    for oy in 0_u32..3_u32 {
+        if (oy == 0 && iy0_i == 0) || (oy == 2 && iy0_i + 1 >= grid_n) {
+            continue;
+        }
+        let iy = iy0_i + oy - 1;
+        for ox in 0_u32..3_u32 {
+            if (ox == 0 && ix0_i == 0) || (ox == 2 && ix0_i + 1 >= grid_n) {
+                continue;
+            }
+            let ix = ix0_i + ox - 1;
+            let key = (face << 40)
+                ^ (u64::from(ix) << 20)
+                ^ u64::from(iy)
+                ^ 0x4844_465F_4741_4C58;
+            if sky_u01(sky_hash(key)) >= 0.045 {
+                continue;
+            }
+            let h1 = sky_hash(key.wrapping_add(0x9E37_79B9_7F4A_7C15));
+            let h2 = sky_hash(h1);
+            let h3 = sky_hash(h2);
+            let cx = 0.22 + 0.56 * sky_u01(h1);
+            let cy = 0.22 + 0.56 * sky_u01(h2);
+            let su = 2.0 * (f64::from(ix) + cx) / gn_f - 1.0;
+            let sv = 2.0 * (f64::from(iy) + cy) / gn_f - 1.0;
+            let gd = sky_cubemap_unproject(face, su, sv);
+            let dx = d[0] - gd[0];
+            let dy = d[1] - gd[1];
+            let dz = d[2] - gd[2];
+            let ch2 = dx * dx + dy * dy + dz * dz;
+            if ch2 >= 1.2e-5 {
+                continue;
+            }
+            let (t1x, t1y, t1z) = if gd[1].abs() < 0.9 {
+                let bx = -gd[2];
+                let bz = gd[0];
+                let inv = 1.0 / bx.hypot(bz);
+                (bx * inv, 0.0, bz * inv)
+            } else {
+                let by = gd[2];
+                let bz = -gd[1];
+                let inv = 1.0 / by.hypot(bz);
+                (0.0, by * inv, bz * inv)
+            };
+            let t2x = gd[1] * t1z - gd[2] * t1y;
+            let t2y = gd[2] * t1x - gd[0] * t1z;
+            let t2z = gd[0] * t1y - gd[1] * t1x;
+            let px = dx * t1x + dy * t1y + dz * t1z;
+            let py = dx * t2x + dy * t2y + dz * t2z;
+            let ang = std::f64::consts::TAU * sky_u01(h3);
+            let (sa, ca) = ang.sin_cos();
+            let q = 0.28 + 0.45 * sky_u01(sky_hash(h3));
+            let r_gal = 4.2e-4 + 4.8e-4 * sky_u01(sky_hash(h3.wrapping_add(7)));
+            let rx = px * ca - py * sa;
+            let ry = (px * sa + py * ca) / q;
+            let nr = rx.hypot(ry) / r_gal;
+            if nr > 4.2 {
+                continue;
+            }
+            let prof = 0.35 * (-nr).exp() + 0.65 * (-3.6 * nr).exp();
+            let mag = (0.09 + 0.16 * sky_u01(sky_hash(h3.wrapping_add(19)))) * prof;
+            let (cr, cg, cb) = if sky_u01(sky_hash(h3.wrapping_add(31))) < 0.60 {
+                (1.00, 0.84, 0.62)
+            } else {
+                (0.76, 0.86, 1.00)
+            };
+            out[0] += mag * cr;
+            out[1] += mag * cg;
+            out[2] += mag * cb;
+        }
+    }
+    out
+}
+
+/// Clean extragalactic Hubble/JWST deep-field sky (zero muddy Milky Way haze).
+#[inline]
+#[must_use]
+fn extragalactic_deep_field_sky_rgb(d: [f64; 3]) -> [f64; 3] {
+    let (face, u, v) = sky_cubemap_project(d);
+    let l1 = sky_star_layer(
+        d,
+        face,
+        u,
+        v,
+        SkyStarLayerSpec {
+            grid_n: 96,
+            prob: 0.22,
+            sigma_rad: 4.2e-4,
+            gain: 0.45,
+            seed: 0xA1B2_0001,
+        },
+    );
+    let l2 = sky_star_layer(
+        d,
+        face,
+        u,
+        v,
+        SkyStarLayerSpec {
+            grid_n: 192,
+            prob: 0.28,
+            sigma_rad: 2.5e-4,
+            gain: 0.28,
+            seed: 0xA1B2_0002,
+        },
+    );
+    let l3 = sky_star_layer(
+        d,
+        face,
+        u,
+        v,
+        SkyStarLayerSpec {
+            grid_n: 320,
+            prob: 0.24,
+            sigma_rad: 1.6e-4,
+            gain: 0.18,
+            seed: 0xA1B2_0003,
+        },
+    );
+    let gal = sky_distant_galaxies(d, face, u, v);
+    [
+        0.0005 + l1[0] + l2[0] + l3[0] + gal[0],
+        0.0007 + l1[1] + l2[1] + l3[1] + gal[1],
+        0.0012 + l1[2] + l2[2] + l3[2] + gal[2],
+    ]
+}
+
+/// Composites dust-attenuated deep-field background sky and 4 seed-derived
+/// perimeter Hubble 4-point diffraction-spike stars onto a rendered `VolRT` tile.
+#[allow(
+    clippy::too_many_lines,
+    reason = "composites parallel sky background plus 4 perimeter diffraction stars"
+)]
 pub fn composite_volrt_background_and_stars(
     img: &mut HdrImage,
     tau_rgb: &[[f64; 3]],
     cam: &GalaxyCamera,
     y0: usize,
+    seed: u64,
 ) {
-    use atome_astro_rt::metric::background_sky_rgb;
-    use atome_mc_kernel::geometry::Direction;
-
     if !cam.show_background || img.width == 0 || img.height == 0 {
         return;
     }
@@ -1444,8 +1820,7 @@ pub fn composite_volrt_background_and_stars(
                     let lx = offset % w;
                     let gy = y0 + ly;
                     let d = volrt_ray_dir(&basis, lx, gy, w, h);
-                    let sky = Direction::new(d[0], d[1], d[2])
-                        .map_or([0.0; 3], |dir| background_sky_rgb(&dir));
+                    let sky = extragalactic_deep_field_sky_rgb(d);
                     let tr0 = (-tau[0]).exp();
                     let tr1 = (-tau[1]).exp();
                     let tr2 = (-tau[2]).exp();
@@ -1462,24 +1837,38 @@ pub fn composite_volrt_background_and_stars(
         }
     });
 
-    // Foreground Milky Way 4-point diffraction-spike stars scaled to frame height.
+    // Seed-derived foreground Milky Way 4-point diffraction-spike stars placed
+    // strictly outside the central galaxy silhouette (r > 0.34 from center).
     let w_f = usize_to_f64(w);
     let h_f = usize_to_f64(h);
-    let scale = (h_f / 1000.0).sqrt().clamp(0.7, 3.6);
-    let anchors: [(f64, f64, f64, [f64; 3]); 4] = [
-        (0.14, 0.76, 1.00, [0.88, 0.94, 1.00]),
-        (0.62, 0.56, 0.78, [0.96, 0.98, 1.00]),
-        (0.84, 0.24, 0.62, [1.00, 0.90, 0.72]),
-        (0.28, 0.20, 0.48, [0.82, 0.90, 1.00]),
+    let scale = (h_f / 1080.0).powf(0.35).clamp(0.75, 2.2);
+    let palettes: [[f64; 3]; 4] = [
+        [0.86, 0.93, 1.00],
+        [1.00, 0.96, 0.88],
+        [1.00, 0.86, 0.66],
+        [0.80, 0.89, 1.00],
     ];
     let y0_f = usize_to_f64(y0);
     let y1_f = usize_to_f64(y0.saturating_add(th));
-    for (u, v, mag, rgb) in anchors {
+    for si in 0_usize..4_usize {
+        let si_u = u64::try_from(si).unwrap_or(0);
+        let h_a = sky_hash(seed ^ si_u.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let h_r = sky_hash(h_a.wrapping_add(0xBF58_476D_1CE4_E5B9));
+        let h_m = sky_hash(h_r.wrapping_add(0x94D0_49BB_1331_11EB));
+        // Distribute one star per quadrant perimeter, avoiding galaxy core/arms.
+        let quad =
+            f64::from(u32::try_from(si).unwrap_or(0)) * (std::f64::consts::PI * 0.5);
+        let ang = quad + 0.24 + 1.05 * sky_u01(h_a);
+        let rad = 0.36 + 0.11 * sky_u01(h_r);
+        let u = (0.5 + rad * ang.cos()).clamp(0.05, 0.95);
+        let v = (0.5 + rad * ang.sin()).clamp(0.06, 0.94);
+        let mag = 0.42 + 0.52 * sky_u01(h_m);
+        let rgb = palettes.get(si).copied().unwrap_or([0.92, 0.95, 1.0]);
         let sx = u * w_f;
         let sy = v * h_f;
-        let core_sigma = (1.05 + 0.55 * mag) * scale;
-        let spike_len = (10.0 + 14.0 * mag) * scale;
-        let intensity = (4.5 + 8.5 * mag) * cam.exposure;
+        let core_sigma = (0.95 + 0.45 * mag) * scale;
+        let spike_len = (10.0 + 13.0 * mag) * scale;
+        let intensity = (4.0 + 7.5 * mag) * cam.exposure;
         let reach = spike_len * 1.15;
         if sy + reach < y0_f || sy - reach >= y1_f {
             continue;
@@ -1489,7 +1878,7 @@ pub fn composite_volrt_background_and_stars(
         let px0 = floor_idx((sx - reach).max(0.0), w.saturating_sub(1));
         let px1 = floor_idx((sx + reach).ceil().min(w_f - 1.0), w.saturating_sub(1));
         let inv_2cs2 = 0.5 / (core_sigma * core_sigma);
-        let spike_w = (core_sigma * 0.24).max(0.42);
+        let spike_w = (core_sigma * 0.19).max(0.36);
         let inv_2sw2 = 0.5 / (spike_w * spike_w);
         for py in py0..=py1 {
             let dy = usize_to_f64(py) + 0.5 - sy;
@@ -1500,12 +1889,12 @@ pub fn composite_volrt_background_and_stars(
                 let dx2 = dx * dx;
                 let r2 = dx2 + dy2;
                 let core = (-r2 * inv_2cs2).exp();
-                let halo = 0.10 * (-r2 * inv_2cs2 * 0.12).exp();
+                let halo = 0.08 * (-r2 * inv_2cs2 * 0.10).exp();
                 let sp_h =
-                    (-dy2 * inv_2sw2).exp() * (-(dx.abs()) / (spike_len * 0.72)).exp();
+                    (-dy2 * inv_2sw2).exp() * (-(dx.abs()) / (spike_len * 0.68)).exp();
                 let sp_v =
-                    (-dx2 * inv_2sw2).exp() * (-(dy.abs()) / (spike_len * 0.72)).exp();
-                let total = (core + halo + 0.34 * (sp_h + sp_v)) * intensity;
+                    (-dx2 * inv_2sw2).exp() * (-(dy.abs()) / (spike_len * 0.68)).exp();
+                let total = (core + halo + 0.30 * (sp_h + sp_v)) * intensity;
                 if total > 1.0e-6
                     && let Some(dst) = img.rgb_f32.get_mut(row + px)
                 {
@@ -1729,11 +2118,99 @@ impl DustVolume {
     }
 }
 
-/// Composites crisp 3D dust-attenuated pinpoint stars, compact H-II crimson
-/// knots, and incandescent SMBH cores onto strip `[y0, y0 + img.height)`.
+/// Splats a soft Gaussian point (optional faint micro-halo) onto strip `[y0, y0+th)`.
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "low-level Gaussian splat helper takes strip bounds and PSF parameters"
+)]
+fn splat_gaussian_dot(
+    img: &mut HdrImage,
+    w: usize,
+    y0: usize,
+    th: usize,
+    sx: f64,
+    sy: f64,
+    sigma: f64,
+    c_rgb: [f64; 3],
+    halo_w: f64,
+) {
+    if c_rgb[0] + c_rgb[1] + c_rgb[2] < 1.0e-5 {
+        return;
+    }
+    let w_f = usize_to_f64(w);
+    let y0_f = usize_to_f64(y0);
+    let y1_f = usize_to_f64(y0.saturating_add(th));
+    let reach = (sigma * if halo_w > 0.0 { 7.5 } else { 3.5 }).max(1.25);
+    if sy + reach < y0_f || sy - reach >= y1_f || sx + reach < 0.0 || sx - reach >= w_f {
+        return;
+    }
+    let py0 = floor_idx((sy - reach).max(0.0), y0 + th - 1).max(y0);
+    let py1 = floor_idx((sy + reach).ceil().min(y1_f - 1.0), y0 + th - 1);
+    let px0 = floor_idx((sx - reach).max(0.0), w.saturating_sub(1));
+    let px1 = floor_idx((sx + reach).ceil().min(w_f - 1.0), w.saturating_sub(1));
+    let inv_2s2 = 0.5 / (sigma * sigma);
+    let inv_2h2 = inv_2s2 * 0.16;
+    for py_i in py0..=py1 {
+        let dy = usize_to_f64(py_i) + 0.5 - sy;
+        let dy2 = dy * dy;
+        let row = (py_i - y0) * w;
+        for px_i in px0..=px1 {
+            let dx = usize_to_f64(px_i) + 0.5 - sx;
+            let r2 = dx * dx + dy2;
+            let wt = (-r2 * inv_2s2).exp()
+                + if halo_w > 0.0 {
+                    halo_w * (-r2 * inv_2h2).exp()
+                } else {
+                    0.0
+                };
+            if wt > 1.0e-5
+                && let Some(dst) = img.rgb_f32.get_mut(row + px_i)
+            {
+                dst[0] = f64_to_f32_lossy(f64::from(dst[0]) + c_rgb[0] * wt);
+                dst[1] = f64_to_f32_lossy(f64::from(dst[1]) + c_rgb[1] * wt);
+                dst[2] = f64_to_f32_lossy(f64::from(dst[2]) + c_rgb[2] * wt);
+            }
+        }
+    }
+}
+
+/// Projects a 3D world point to screen pixels `(sx, sy, z_cam)`.
+#[inline]
+#[must_use]
+fn project_world_pt(
+    p: [f64; 3],
+    basis: &VolRtCamBasis,
+    w_f: f64,
+    h_f: f64,
+) -> Option<(f64, f64, f64)> {
+    let rx = p[0] - basis.eye[0];
+    let ry = p[1] - basis.eye[1];
+    let rz = p[2] - basis.eye[2];
+    let z_cam = rx * basis.fwd[0] + ry * basis.fwd[1] + rz * basis.fwd[2];
+    if z_cam <= 0.5 || !z_cam.is_finite() {
+        return None;
+    }
+    let x_cam = rx * basis.right[0] + ry * basis.right[1] + rz * basis.right[2];
+    let y_cam = rx * basis.up[0] + ry * basis.up[1] + rz * basis.up[2];
+    let ndc_x = x_cam / (z_cam * basis.half_w);
+    let ndc_y = y_cam / (z_cam * basis.half_h);
+    if ndc_x.abs() > 1.25 || ndc_y.abs() > 1.25 {
+        return None;
+    }
+    Some((
+        f64::midpoint(ndc_x, 1.0) * w_f,
+        0.5 * (1.0 - ndc_y) * h_f,
+        z_cam,
+    ))
+}
+
+/// Composites dense dust-attenuated sparkling star sub-clusters, discrete
+/// multi-lobe ruby H-II rosettes with embedded O-stars, and incandescent SMBH
+/// cores onto strip `[y0, y0 + img.height)`.
 #[allow(
     clippy::too_many_lines,
-    reason = "single-pass projection with strip culling and dust attenuation"
+    reason = "single-pass cluster projection with shared dust lookup and H-II rosettes"
 )]
 pub fn composite_volrt_resolved_particles(
     img: &mut HdrImage,
@@ -1754,10 +2231,29 @@ pub fn composite_volrt_resolved_particles(
     let h_f = usize_to_f64(h);
     let y0_f = usize_to_f64(y0);
     let y1_f = usize_to_f64(y0.saturating_add(th));
-    let px_scale = (h_f / 1080.0).sqrt().clamp(0.7, 3.2);
-    let n_f = usize_to_f64(state.len()).max(1.0);
-    let n_boost = (n_f / 16_384.0).sqrt().clamp(0.5, 4.0);
-    let star_scale = n_boost / px_scale;
+    let star_px_scale = (h_f / 1080.0).powf(0.30).clamp(0.75, 2.0);
+    let n_total = state.len().max(1);
+    let k_disk = (440_000_usize / n_total).clamp(5, 16);
+    let k_bulge = (k_disk / 3).clamp(1, 4);
+    let n_f = usize_to_f64(n_total);
+    let n_boost = (n_f / 32_768.0).sqrt().clamp(0.6, 3.0);
+    let base_flux = n_boost * cam.exposure / star_px_scale;
+
+    // Adaptive H-II knot thresholds from live SPH density/SFR peaks so every
+    // galaxy gets ~75 delicate ruby H-II jewels dotted along arms & rings.
+    let rho_max = gas.rho.iter().copied().fold(0.0_f64, f64::max);
+    let sfr_max = gas.sfr.iter().copied().fold(0.0_f64, f64::max);
+    let rho_thr = 0.14 * rho_max;
+    let sfr_thr = 0.12 * sfr_max;
+    let mut n_hii_cand = 0_usize;
+    for gi in 0..gas.len() {
+        let rg = gas.rho.get(gi).copied().unwrap_or(0.0);
+        let sg = gas.sfr.get(gi).copied().unwrap_or(0.0);
+        if (sfr_max > 0.0 && sg >= sfr_thr) || (rho_max > 0.0 && rg >= rho_thr) {
+            n_hii_cand = n_hii_cand.saturating_add(1);
+        }
+    }
+    let hii_prob = (75.0 / usize_to_f64(n_hii_cand.max(1))).clamp(0.012, 0.25);
 
     for i in 0..state.len() {
         let Some(&kind) = state.kind.get(i) else {
@@ -1774,66 +2270,112 @@ pub fn composite_volrt_resolved_particles(
         ) else {
             continue;
         };
-        let rx = px - basis.eye[0];
-        let ry = py - basis.eye[1];
-        let rz = pz - basis.eye[2];
-        let z_cam = rx * basis.fwd[0] + ry * basis.fwd[1] + rz * basis.fwd[2];
-        if z_cam <= 0.5 || !z_cam.is_finite() {
+        let Some((sx0, sy0, z_cam)) = project_world_pt([px, py, pz], &basis, w_f, h_f)
+        else {
+            continue;
+        };
+        let px_per_kpc = h_f / (2.0 * z_cam * basis.half_h).max(1.0e-6);
+        let cluster_px = (0.42 * px_per_kpc).max(24.0);
+        if sy0 + cluster_px < y0_f
+            || sy0 - cluster_px >= y1_f
+            || sx0 + cluster_px < 0.0
+            || sx0 - cluster_px >= w_f
+        {
             continue;
         }
-        let x_cam = rx * basis.right[0] + ry * basis.right[1] + rz * basis.right[2];
-        let y_cam = rx * basis.up[0] + ry * basis.up[1] + rz * basis.up[2];
-        let ndc_x = x_cam / (z_cam * basis.half_w);
-        let ndc_y = y_cam / (z_cam * basis.half_h);
-        if ndc_x.abs() > 1.15 || ndc_y.abs() > 1.15 {
-            continue;
-        }
-        let sx = f64::midpoint(ndc_x, 1.0) * w_f;
-        let sy = 0.5 * (1.0 - ndc_y) * h_f;
-
-        // Deterministic per-particle sparkle factor so OB giants pop organically.
-        let mut h_u = (u64::try_from(i).unwrap_or(0)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h_u = (h_u ^ (h_u >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let u_var = f64::from_bits(0x3FF0_0000_0000_0000 | (h_u >> 12)) - 1.0;
-
+        let i_u64 = u64::try_from(i).unwrap_or(0);
+        let h_p = sky_hash(i_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let u_var = sky_u01(h_p);
         let lum = state.lum.get(i).copied().unwrap_or(1.0);
         let temp_k = state.temp_k.get(i).copied().unwrap_or(5500.0);
-        let (sigma, flux, rgb) = match kind {
-            ParticleKind::Smbh => (
-                1.15 * px_scale,
-                3.2 * cam.exposure / px_scale,
-                [1.0, 0.94, 0.80],
-            ),
-            ParticleKind::Bulge => {
-                if u_var < 0.72 {
-                    continue;
-                }
-                let rgb = planck_chroma_rgb(temp_k.clamp(3200.0, 5200.0));
-                let boost = if u_var > 0.97 { 4.2 } else { 1.0 };
-                let s = (0.58 + 0.18 * u_var) * px_scale;
-                let f = 1_400.0 * m * lum * boost * cam.exposure * star_scale;
-                (s, f, rgb)
+
+        match kind {
+            ParticleKind::Smbh => {
+                let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
+                let c = [
+                    3.6 * cam.exposure * (-CCM_EXTINCTION_RGB[0] * tau_v).exp(),
+                    3.35 * cam.exposure * (-CCM_EXTINCTION_RGB[1] * tau_v).exp(),
+                    2.85 * cam.exposure * (-CCM_EXTINCTION_RGB[2] * tau_v).exp(),
+                ];
+                splat_gaussian_dot(
+                    img,
+                    w,
+                    y0,
+                    th,
+                    sx0,
+                    sy0,
+                    1.35 * star_px_scale,
+                    c,
+                    0.20,
+                );
             }
-            ParticleKind::DiskStar => {
-                let is_hot = temp_k > 11_000.0;
-                if !is_hot && u_var < 0.65 {
-                    continue;
+            ParticleKind::Bulge | ParticleKind::DiskStar => {
+                let is_disk = kind == ParticleKind::DiskStar;
+                let k_sub = if is_disk { k_disk } else { k_bulge };
+                let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
+                let tr = [
+                    (-CCM_EXTINCTION_RGB[0] * tau_v).exp(),
+                    (-CCM_EXTINCTION_RGB[1] * tau_v).exp(),
+                    (-CCM_EXTINCTION_RGB[2] * tau_v).exp(),
+                ];
+                let r_xy_max = if is_disk { 0.30 } else { 0.24 };
+                let z_max = if is_disk { 0.035 } else { 0.16 };
+                let flux_unit = if is_disk { 920.0 } else { 640.0 }
+                    * m
+                    * lum
+                    * base_flux
+                    / usize_to_f64(k_sub).sqrt();
+                for sub_k in 0..k_sub {
+                    let sk = u64::try_from(sub_k).unwrap_or(0);
+                    let hk1 = sky_hash(h_p ^ sk.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+                    let hk2 = sky_hash(hk1.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                    let hk3 = sky_hash(hk2.wrapping_add(0x3C6E_F372_FE94_F82A));
+                    let hk4 = sky_hash(hk3.wrapping_add(0xBF58_476D_1CE4_E5B9));
+                    let u_r = sky_u01(hk1).sqrt();
+                    let ang = std::f64::consts::TAU * sky_u01(hk2);
+                    let (sa, ca) = ang.sin_cos();
+                    let r_off = r_xy_max * u_r;
+                    let z_off = z_max * (2.0 * sky_u01(hk3) - 1.0);
+                    let p_sub = [px + r_off * ca, py + r_off * sa, pz + z_off];
+                    let Some((sx_s, sy_s, _)) =
+                        project_world_pt(p_sub, &basis, w_f, h_f)
+                    else {
+                        continue;
+                    };
+                    let u_b = sky_u01(hk4);
+                    // Power-law IMF: fine stardust + rare bright OB supergiants.
+                    let imf = 0.22 + 7.5 * (u_b * u_b * u_b * u_b);
+                    let dt = (sky_u01(sky_hash(hk4)) - 0.5) * 4_500.0;
+                    let t_sub = if is_disk {
+                        (temp_k + dt).clamp(3_600.0, 28_000.0)
+                    } else {
+                        (temp_k + dt * 0.25).clamp(3_500.0, 5_600.0)
+                    };
+                    let rgb = planck_chroma_rgb(t_sub);
+                    let is_super = u_b > 0.965;
+                    let sigma = if is_super {
+                        0.78 * star_px_scale
+                    } else {
+                        (0.46 + 0.16 * u_b) * star_px_scale
+                    };
+                    let flux = flux_unit * imf;
+                    let c = [
+                        flux * rgb[0] * tr[0],
+                        flux * rgb[1] * tr[1],
+                        flux * rgb[2] * tr[2],
+                    ];
+                    splat_gaussian_dot(
+                        img,
+                        w,
+                        y0,
+                        th,
+                        sx_s,
+                        sy_s,
+                        sigma,
+                        c,
+                        if is_super { 0.12 } else { 0.0 },
+                    );
                 }
-                let rgb = planck_chroma_rgb(temp_k.clamp(3500.0, 28_000.0));
-                let boost = if u_var > 0.985 {
-                    6.5
-                } else if is_hot && u_var > 0.82 {
-                    3.2
-                } else {
-                    1.0
-                };
-                let s = if u_var > 0.985 {
-                    0.85 * px_scale
-                } else {
-                    (0.55 + 0.18 * u_var) * px_scale
-                };
-                let f = 1_850.0 * m * lum * boost * cam.exposure * star_scale;
-                (s, f, rgb)
             }
             ParticleKind::GasNebula => {
                 let gi_opt = gas
@@ -1848,63 +2390,93 @@ pub fn composite_volrt_resolved_particles(
                         gas.sfr.get(gi).copied().unwrap_or(0.0),
                     )
                 });
-                let act = sfr_g * 160.0 + (rho_g - 0.0012).max(0.0) * 180.0;
-                if act <= 0.08 || u_var < 0.72 {
+                // Adaptive discrete H-II knot gate (~95 knots on live gas peaks).
+                let is_peak = (sfr_max > 0.0 && sfr_g >= sfr_thr)
+                    || (rho_max > 0.0 && rho_g >= rho_thr);
+                if !is_peak || u_var >= hii_prob {
                     continue;
                 }
-                let col = if u_var > 0.92 {
-                    [1.00, 0.28, 0.44]
+                let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
+                // Realistically attenuate knots buried deep inside dark dust lanes.
+                let t_eff = tau_v * 0.85;
+                let tr = [
+                    (-CCM_EXTINCTION_RGB[0] * t_eff).exp(),
+                    (-CCM_EXTINCTION_RGB[1] * t_eff).exp(),
+                    (-CCM_EXTINCTION_RGB[2] * t_eff).exp(),
+                ];
+                let norm_r = if rho_max > 1.0e-12 {
+                    rho_g / rho_max
                 } else {
-                    [1.00, 0.14, 0.28]
+                    0.5
                 };
-                let s = (1.10 + 0.85 * u_var) * px_scale;
-                let f = 1_450.0 * m * act.min(3.0) * cam.exposure * star_scale;
-                (s, f, col)
-            }
-            ParticleKind::DarkMatter => continue,
-        };
-
-        let reach = (sigma * 3.8).max(2.0);
-        if sy + reach < y0_f
-            || sy - reach >= y1_f
-            || sx + reach < 0.0
-            || sx - reach >= w_f
-        {
-            continue;
-        }
-        let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
-        let tr0 = (-CCM_EXTINCTION_RGB[0] * tau_v).exp();
-        let tr1 = (-CCM_EXTINCTION_RGB[1] * tau_v).exp();
-        let tr2 = (-CCM_EXTINCTION_RGB[2] * tau_v).exp();
-        let c_r = flux * rgb[0] * tr0;
-        let c_g = flux * rgb[1] * tr1;
-        let c_b = flux * rgb[2] * tr2;
-        if c_r + c_g + c_b < 1.0e-5 {
-            continue;
-        }
-
-        let py0 = floor_idx((sy - reach).max(0.0), y0 + th - 1).max(y0);
-        let py1 = floor_idx((sy + reach).ceil().min(y1_f - 1.0), y0 + th - 1);
-        let px0 = floor_idx((sx - reach).max(0.0), w.saturating_sub(1));
-        let px1 = floor_idx((sx + reach).ceil().min(w_f - 1.0), w.saturating_sub(1));
-        let inv_2s2 = 0.5 / (sigma * sigma);
-        let inv_2h2 = inv_2s2 * 0.18;
-        for py_i in py0..=py1 {
-            let dy = usize_to_f64(py_i) + 0.5 - sy;
-            let dy2 = dy * dy;
-            let row = (py_i - y0) * w;
-            for px_i in px0..=px1 {
-                let dx = usize_to_f64(px_i) + 0.5 - sx;
-                let r2 = dx * dx + dy2;
-                let wt = (-r2 * inv_2s2).exp() + 0.14 * (-r2 * inv_2h2).exp();
-                if wt > 1.0e-5
-                    && let Some(dst) = img.rgb_f32.get_mut(row + px_i)
-                {
-                    dst[0] = f64_to_f32_lossy(f64::from(dst[0]) + c_r * wt);
-                    dst[1] = f64_to_f32_lossy(f64::from(dst[1]) + c_g * wt);
-                    dst[2] = f64_to_f32_lossy(f64::from(dst[2]) + c_b * wt);
+                let norm_s = if sfr_max > 1.0e-12 {
+                    sfr_g / sfr_max
+                } else {
+                    0.0
+                };
+                let act = (0.75 + 1.8 * norm_r.max(norm_s)).clamp(0.75, 2.5);
+                let knot_px = (0.052 * px_per_kpc).clamp(1.1, 6.2);
+                let f_hii = 0.72 * act * cam.exposure / star_px_scale;
+                // 3 tight overlapping ruby-magenta rosette lobes + hot rose core.
+                for lobe in 0_u64..3_u64 {
+                    let hl = sky_hash(h_p ^ lobe.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    let ang = std::f64::consts::TAU * sky_u01(hl);
+                    let rr = (0.30 + 0.55 * sky_u01(sky_hash(hl))) * knot_px;
+                    let (sa, ca) = ang.sin_cos();
+                    let lx = sx0 + rr * ca;
+                    let ly = sy0 + rr * sa;
+                    let outer_c = [
+                        f_hii * 1.00 * tr[0],
+                        f_hii * 0.11 * tr[1],
+                        f_hii * 0.24 * tr[2],
+                    ];
+                    splat_gaussian_dot(
+                        img,
+                        w,
+                        y0,
+                        th,
+                        lx,
+                        ly,
+                        knot_px * 0.85,
+                        outer_c,
+                        0.0,
+                    );
+                    let core_c = [
+                        f_hii * 0.75 * tr[0],
+                        f_hii * 0.30 * tr[1],
+                        f_hii * 0.38 * tr[2],
+                    ];
+                    splat_gaussian_dot(
+                        img,
+                        w,
+                        y0,
+                        th,
+                        lx,
+                        ly,
+                        knot_px * 0.34,
+                        core_c,
+                        0.0,
+                    );
+                    // Embedded blue-white young O-star cluster pinpoint.
+                    let ob_c = [
+                        f_hii * 0.52 * tr[0],
+                        f_hii * 0.65 * tr[1],
+                        f_hii * 0.88 * tr[2],
+                    ];
+                    splat_gaussian_dot(
+                        img,
+                        w,
+                        y0,
+                        th,
+                        lx + 0.22 * knot_px * sa,
+                        ly - 0.22 * knot_px * ca,
+                        (0.48 * star_px_scale).min(knot_px * 0.30),
+                        ob_c,
+                        0.0,
+                    );
                 }
             }
+            ParticleKind::DarkMatter => {}
         }
     }
 }
@@ -1936,7 +2508,7 @@ pub fn render_volrt_tile(
             f64_to_f32_lossy(rgb[2]),
         ];
     }
-    composite_volrt_background_and_stars(&mut img, &taus, cam, y0);
+    composite_volrt_background_and_stars(&mut img, &taus, cam, y0, seed);
     let dust = DustVolume::from_nested(grid);
     composite_volrt_resolved_particles(&mut img, state, gas, &dust, cam, y0);
     img

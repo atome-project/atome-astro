@@ -2423,7 +2423,7 @@ mod live {
             };
             let (mut img, tau_all, raw_ms) =
                 self.render_tile_raw(rt, renderer, cam, y0, tile_h, seed)?;
-            composite_volrt_background_and_stars(&mut img, &tau_all, cam, y0);
+            composite_volrt_background_and_stars(&mut img, &tau_all, cam, y0, seed);
             composite_volrt_resolved_particles(&mut img, state, gas, &self.dust, cam, y0);
             Ok((img, raw_ms))
         }

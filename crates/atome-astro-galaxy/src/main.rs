@@ -521,49 +521,49 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         }
         Mode::Spiral | Mode::GrandDesign => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 36.0;
+                opts.cam_dist = 31.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 1.15;
-            }
-            if !opts.fov_set {
-                opts.fov = 0.72;
-            }
-        }
-        Mode::Sombrero => {
-            if !opts.cam_dist_set {
-                opts.cam_dist = 42.0;
-            }
-            if !opts.cam_el_set {
-                opts.cam_el = 0.095;
+                opts.cam_el = 1.24;
             }
             if !opts.fov_set {
                 opts.fov = 0.68;
             }
         }
-        Mode::Antennae => {
+        Mode::Sombrero => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 50.0;
+                opts.cam_dist = 46.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 0.85;
+                opts.cam_el = 0.095;
             }
             if !opts.fov_set {
-                opts.fov = 0.74;
-            }
-            if !opts.dt_set {
-                opts.dt = 0.025;
+                opts.fov = 0.62;
             }
         }
-        Mode::Cartwheel => {
+        Mode::Antennae => {
             if !opts.cam_dist_set {
                 opts.cam_dist = 38.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 1.22;
+                opts.cam_el = 1.18;
             }
             if !opts.fov_set {
-                opts.fov = 0.72;
+                opts.fov = 0.70;
+            }
+            if !opts.dt_set {
+                opts.dt = 0.055;
+            }
+        }
+        Mode::Cartwheel => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 23.5;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.18;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.66;
             }
             if !opts.dt_set {
                 opts.dt = 0.025;
@@ -1269,7 +1269,12 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
         generate_galaxy(&cfg).map_err(|e| format!("generate_galaxy failed: {e}"))?;
     let mut gas = init_gas_state(&state);
     let mut gpu_session = if opts.exec.gpu {
-        Some(GpuVisualSession::new(&state, &params, solver)?)
+        let sess = GpuVisualSession::new(&state, &params, solver)?;
+        // Populate initial gravitational potential on host so dE/E telemetry is physical.
+        if state.pot.iter().all(|&p| p == 0.0) {
+            let _ = initialize_accel(&mut state, &params, SolverKind::Lbvh);
+        }
+        Some(sess)
     } else {
         initialize_accel(&mut state, &params, solver)
             .map_err(|e| format!("init accel failed: {e}"))?;
@@ -1488,7 +1493,12 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     let mut gas = init_gas_state(&state);
     let sph_params = SphParams::default();
     let mut gpu_session = if opts.exec.gpu {
-        Some(GpuVisualSession::new(&state, &params, solver)?)
+        let sess = GpuVisualSession::new(&state, &params, solver)?;
+        // Populate initial gravitational potential on host so dE/E telemetry is physical.
+        if state.pot.iter().all(|&p| p == 0.0) {
+            let _ = initialize_accel(&mut state, &params, SolverKind::Lbvh);
+        }
+        Some(sess)
     } else {
         initialize_accel(&mut state, &params, solver)
             .map_err(|e| format!("init accel failed: {e}"))?;

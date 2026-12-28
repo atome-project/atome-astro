@@ -27,8 +27,8 @@ pub enum GalaxyPreset {
     /// Emergent grand-design spiral (M51/M74): Hernquist DM halo + bulge +
     /// cold gas+star disk (`Q ~ 1.15`, `20%` SPH gas).
     GrandDesignSpiral,
-    /// Antennae major merger (1:1, 500k): two inclined spirals on wide
-    /// parabolic orbit (`r_sep = 32 kpc`, `r_peri = 6 kpc`).
+    /// Antennae major merger (1:1): two inclined spirals on a true prograde
+    /// grazing parabolic encounter (`r_sep = 8.4 kpc`, `r_peri = 2.8 kpc`).
     AntennaeMerger,
     /// Edge-on Sombrero (M104): dominant bulge (`B/T = 0.55`) + gas-rich
     /// outer ring at `86°` inclination.
@@ -228,14 +228,30 @@ impl SpiralModel {
         Self {
             m_smbh: 0.04,
             m_bulge: 0.95,
-            a_bulge: 1.05,
+            a_bulge: 0.95,
             m_disk: 0.55,
-            r_disk: 5.2,
+            r_disk: 3.4,
             m_gas: 0.22,
             m_halo: 1.80,
-            r_halo_core: 2.2,
-            r_halo_max: 15.0,
+            r_halo_core: 2.0,
+            r_halo_max: 12.5,
             softening: 0.10,
+        }
+    }
+
+    /// Returns the grand-design M74/M51 spiral model with extended disk.
+    fn grand_design() -> Self {
+        Self {
+            m_smbh: 0.03,
+            m_bulge: 0.15,
+            a_bulge: 0.50,
+            m_disk: 0.34,
+            r_disk: 2.75,
+            m_gas: 0.09,
+            m_halo: 1.50,
+            r_halo_core: 1.6,
+            r_halo_max: 14.5,
+            softening: 0.08,
         }
     }
 
@@ -388,24 +404,36 @@ fn append_disk(
     frame: &GalaxyFrame<'_>,
     count: usize,
     mass_i: f64,
+    grand_design_mode: bool,
     idx: &mut u64,
 ) -> Result<(), McError> {
+    let pitch = if grand_design_mode { 2.55 } else { 2.35 };
     for k in 0..count {
         let range = frame.alloc.allocate(frame.batch, *idx)?;
         let mut rng = SplitMix64::from_range(frame.seed, &range)?;
-        let r = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk).max(0.25);
+        let r = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk).max(0.22);
         let arm = if k % 2 == 0 { 0.0 } else { PI };
-        let spiral_phi = ((r + 0.55) / 0.55).ln() * 2.35 + arm;
-        let in_arm = rng.next_f64()? < 0.65;
-        let spread = if in_arm { 0.34 } else { 1.35 };
-        let phi = spiral_phi + spread * sample_normal(&mut rng)?;
-        let z = (0.08 + 0.018 * r) * sample_normal(&mut rng)?;
+        let spiral_phi = ((r + 0.55) / 0.55).ln() * pitch + arm;
+        let u_arm = rng.next_f64()?;
+        let (in_arm, phi) = if grand_design_mode && u_arm < 0.20 {
+            // Secondary branching spurs / flocculent feathers off primary arms.
+            let spur_off = 0.28 + 0.34 * rng.next_f64()?;
+            let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
+            (true, spiral_phi + sign * spur_off + 0.18 * sample_normal(&mut rng)?)
+        } else if u_arm < if grand_design_mode { 0.72 } else { 0.65 } {
+            let spread = if grand_design_mode { 0.26 } else { 0.34 };
+            (true, spiral_phi + spread * sample_normal(&mut rng)?)
+        } else {
+            let spread = if grand_design_mode { 1.65 } else { 1.35 };
+            (false, spiral_phi + spread * sample_normal(&mut rng)?)
+        };
+        let z = (0.065 + 0.014 * r) * sample_normal(&mut rng)?;
         let (sp, cp) = phi.sin_cos();
         let pos_l = [r * cp, r * sp, z];
 
         let vc = frame.model.v_circ(r.hypot(z)) * frame.v_scale;
-        let sigma_r = 0.09 * vc;
-        let sigma_z = 0.05 * vc;
+        let sigma_r = 0.085 * vc;
+        let sigma_z = 0.045 * vc;
         let v_phi = (vc * vc - 0.5 * sigma_r * sigma_r).max(0.0).sqrt();
         let v_r = sigma_r * sample_normal(&mut rng)?;
         let vel_l = [
@@ -436,29 +464,36 @@ fn append_gas(
     count: usize,
     mass_i: f64,
     ring_mode: bool,
+    grand_design_mode: bool,
     idx: &mut u64,
 ) -> Result<(), McError> {
+    let pitch = if grand_design_mode { 2.55 } else { 2.35 };
     for k in 0..count {
         let range = frame.alloc.allocate(frame.batch, *idx)?;
         let mut rng = SplitMix64::from_range(frame.seed, &range)?;
         let (r, phi, z) = if ring_mode {
-            let r_ring = 4.0 + 7.5 * rng.next_f64()?;
+            let r_ring = 3.2 + 6.4 * rng.next_f64()?;
             let phi_ring = TAU * rng.next_f64()?;
-            let z_ring = 0.06 * sample_normal(&mut rng)?;
+            let z_ring = 0.032 * sample_normal(&mut rng)?;
             (r_ring, phi_ring, z_ring)
         } else {
-            let r_s = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk * 1.05)
+            let r_s = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk * 1.04)
                 .max(0.45);
             let arm = if k % 2 == 0 { 0.0 } else { PI };
-            let spiral_phi = ((r_s + 0.55) / 0.55).ln() * 2.35 + arm;
-            // Inner concave edge lane offset + occasional feathered spur.
-            let spur = if k % 5 == 0 {
-                0.38 * (0.5 - rng.next_f64()?)
+            let spiral_phi = ((r_s + 0.55) / 0.55).ln() * pitch + arm;
+            // Tight inner concave dust-lane offset + branching feather spurs.
+            let u_spur = rng.next_f64()?;
+            let spur = if grand_design_mode && u_spur < 0.34 {
+                let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
+                sign * (0.16 + 0.42 * rng.next_f64()?)
+            } else if k % 5 == 0 {
+                0.36 * (0.5 - rng.next_f64()?)
             } else {
                 0.0
             };
-            let phi_s = spiral_phi - 0.12 + spur + 0.15 * sample_normal(&mut rng)?;
-            let z_s = (0.025 + 0.005 * r_s) * sample_normal(&mut rng)?;
+            let spread = if grand_design_mode { 0.11 } else { 0.14 };
+            let phi_s = spiral_phi - 0.14 + spur + spread * sample_normal(&mut rng)?;
+            let z_s = (0.018 + 0.004 * r_s) * sample_normal(&mut rng)?;
             (r_s, phi_s, z_s)
         };
         let (sp, cp) = phi.sin_cos();
@@ -468,7 +503,7 @@ fn append_gas(
         let vel_l = [
             v_r * cp - vc * sp,
             v_r * sp + vc * cp,
-            0.02 * vc * sample_normal(&mut rng)?,
+            0.015 * vc * sample_normal(&mut rng)?,
         ];
         let temp_k = 11_000.0 + 17_000.0 * rng.next_f64()?;
         let lum = 1.4 + 2.2 * rng.next_f64()?;
@@ -546,6 +581,7 @@ fn append_spiral_galaxy(
         &SpiralModel::standard(),
         split_spiral_counts(spec.n_total),
         false,
+        false,
     )
 }
 
@@ -556,6 +592,7 @@ fn append_spiral_with_model(
     model: &SpiralModel,
     counts: (usize, usize, usize, usize, usize),
     gas_ring_mode: bool,
+    grand_design_mode: bool,
 ) -> Result<(), McError> {
     if spec.n_total == 0 {
         return Ok(());
@@ -602,8 +639,16 @@ fn append_spiral_with_model(
         idx += 1;
     }
     append_bulge(state, &frame, n_bulge, m_bulge_i, &mut idx)?;
-    append_disk(state, &frame, n_disk, m_disk_i, &mut idx)?;
-    append_gas(state, &frame, n_gas, m_gas_i, gas_ring_mode, &mut idx)?;
+    append_disk(state, &frame, n_disk, m_disk_i, grand_design_mode, &mut idx)?;
+    append_gas(
+        state,
+        &frame,
+        n_gas,
+        m_gas_i,
+        gas_ring_mode,
+        grand_design_mode,
+        &mut idx,
+    )?;
     append_halo(state, &frame, n_halo, m_halo_i, &mut idx)?;
     Ok(())
 }
@@ -705,6 +750,7 @@ fn generate_plummer(n: usize, seed: u64) -> Result<GalaxyState, McError> {
 /// counter-space allocation fails.
 #[expect(
     clippy::too_many_lines,
+    clippy::cognitive_complexity,
     reason = "match dispatches to 7 preset generators with inline placement configs"
 )]
 pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
@@ -768,9 +814,22 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             s
         }
         GalaxyPreset::GrandDesignSpiral => {
-            // M51/M74: Hernquist DM halo + bulge + cold gas+star disk (20% gas).
+            // M51/M74: Hernquist DM halo + bulge + cold gas+star disk (19% gas,
+            // 41% disk stars, zero post-hoc disk conversion bug).
+            let model = SpiralModel::grand_design();
             let mut s = empty_state(cfg.n_particles);
-            append_spiral_galaxy(
+            let counts = if cfg.n_particles < 16 {
+                split_spiral_counts(cfg.n_particles)
+            } else {
+                let n_smbh = 1;
+                let rem = cfg.n_particles - n_smbh;
+                let n_bulge = rem * 14 / 100;
+                let n_gas = rem * 19 / 100;
+                let n_halo = rem * 26 / 100;
+                let n_disk = rem - n_bulge - n_gas - n_halo;
+                (n_smbh, n_bulge, n_disk, n_gas, n_halo)
+            };
+            append_spiral_with_model(
                 &mut s,
                 SpiralPlacement {
                     n_total: cfg.n_particles,
@@ -782,29 +841,26 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                     offset: [0.0, 0.0, 0.0],
                     vel_off: [0.0, 0.0, 0.0],
                 },
+                &model,
+                counts,
+                false,
+                true,
             )?;
-            // Upgrade outer disk stars to GasNebula to hit 20% baryonic gas fraction.
-            let mut n_gas_target = (cfg.n_particles / 5).max(1);
-            for (k, m) in s.kind.iter_mut().zip(s.mass.iter_mut()) {
-                if *k == ParticleKind::GasNebula {
-                    n_gas_target = n_gas_target.saturating_sub(1);
-                } else if *k == ParticleKind::DiskStar && n_gas_target > 0 {
-                    *k = ParticleKind::GasNebula;
-                    *m *= 1.05;
-                    n_gas_target = n_gas_target.saturating_sub(1);
-                }
-            }
             recenter_com(&mut s);
             s
         }
         GalaxyPreset::AntennaeMerger => {
-            // Antennae: exact two-body parabolic orbit (r_sep = 16 kpc, r_peri = 4 kpc).
+            // Antennae: true prograde grazing parabolic encounter (L_orb = +z
+            // aligned with disk spin) tuned for two distinct colliding cores
+            // and sweeping curved Toomre-Toomre tidal tails in 100-180 steps.
             let n1 = (cfg.n_particles / 2).max(1);
             let n2 = cfg.n_particles.saturating_sub(n1);
             let mut s = empty_state(cfg.n_particles);
-            let r_sep = 16.0_f64;
-            let r_peri = 4.0_f64;
-            let m_gal = 2.0_f64; // SpiralModel::standard() total mass.
+            let mut ant_model = SpiralModel::standard();
+            ant_model.r_disk = 2.5;
+            let r_sep = 8.4_f64;
+            let r_peri = 2.8_f64;
+            let m_gal = 2.0_f64;
             let m_tot = 2.0 * m_gal;
             let v_rel = (2.0 * m_tot / r_sep).sqrt();
             let v_tang = (2.0 * m_tot * r_peri).sqrt() / r_sep;
@@ -812,32 +868,40 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             let half_r = 0.5 * r_sep;
             let half_vr = 0.5 * v_rad;
             let half_vt = 0.5 * v_tang;
-            append_spiral_galaxy(
+            append_spiral_with_model(
                 &mut s,
                 SpiralPlacement {
                     n_total: n1,
                     seed: cfg.seed,
                     batch: 0,
                     mass_scale: 1.0,
-                    incl_x: 0.48,
-                    incl_z: 0.30,
+                    incl_x: 0.34,
+                    incl_z: 0.20,
                     offset: [-half_r, 0.0, 0.0],
-                    vel_off: [half_vr, half_vt, 0.0],
+                    vel_off: [half_vr, -half_vt, 0.0],
                 },
+                &ant_model,
+                split_spiral_counts(n1),
+                false,
+                true,
             )?;
             if n2 > 0 {
-                append_spiral_galaxy(
+                append_spiral_with_model(
                     &mut s,
                     SpiralPlacement {
                         n_total: n2,
                         seed: cfg.seed,
                         batch: 1,
                         mass_scale: 1.0,
-                        incl_x: -0.42,
-                        incl_z: -0.55,
+                        incl_x: -0.32,
+                        incl_z: -0.40,
                         offset: [half_r, 0.0, 0.0],
-                        vel_off: [-half_vr, -half_vt, 0.0],
+                        vel_off: [-half_vr, half_vt, 0.0],
                     },
+                    &ant_model,
+                    split_spiral_counts(n2),
+                    false,
+                    true,
                 )?;
             }
             recenter_com(&mut s);
@@ -874,17 +938,42 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 &model,
                 counts,
                 true,
+                false,
             )?;
-            // Flatten Sombrero bulge into realistic oblate spheroid (E3/S0,
-            // fitting smoothly inside the high-res inner grid |z| < 5 kpc).
+            // Flatten Sombrero bulge into warm golden-ivory oblate spheroid and
+            // compress equatorial disk vertically into razor-sharp M104 plane.
             for i in 0..s.len() {
-                if s.kind.get(i).copied() == Some(ParticleKind::Bulge) {
-                    if let Some(z) = s.z.get_mut(i) {
-                        *z *= 0.58;
+                match s.kind.get(i).copied() {
+                    Some(ParticleKind::Bulge) => {
+                        if let Some(z) = s.z.get_mut(i) {
+                            *z *= 0.54;
+                        }
+                        if let Some(vz) = s.vz.get_mut(i) {
+                            *vz *= 0.70;
+                        }
+                        if let Some(tk) = s.temp_k.get_mut(i) {
+                            *tk = 3_600.0 + (*tk - 3_400.0).clamp(0.0, 1_900.0) * 0.94;
+                        }
                     }
-                    if let Some(vz) = s.vz.get_mut(i) {
-                        *vz *= 0.72;
+                    Some(ParticleKind::DiskStar) => {
+                        if let Some(z) = s.z.get_mut(i) {
+                            *z *= 0.45;
+                        }
+                        if let Some(vz) = s.vz.get_mut(i) {
+                            *vz *= 0.45;
+                        }
+                        let r = s
+                            .x
+                            .get(i)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .hypot(s.y.get(i).copied().unwrap_or(0.0));
+                        if let Some(tk) = s.temp_k.get_mut(i) {
+                            let rim = ((r - 5.0) / 5.0).clamp(0.0, 1.0);
+                            *tk = 5_000.0 + 6_000.0 * rim;
+                        }
                     }
+                    _ => {}
                 }
             }
             recenter_com(&mut s);
@@ -952,22 +1041,29 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 let range = alloc.allocate(0, idx)?;
                 let mut rng = SplitMix64::from_range(cfg.seed, &range)?;
                 let u_pop = rng.next_f64()?;
-                let (r, phi, temp_k, lum, v_rad) = if u_pop < 0.68 {
-                    // Bright expanding outer starburst ring.
-                    let rr = 6.2 + 1.1 * sample_normal(&mut rng)?;
+                let (r, phi, temp_k, lum, v_rad) = if u_pop < 0.62 {
+                    // Crisp luminous outer starburst shock ring.
+                    let rr = 6.8 + 0.48 * sample_normal(&mut rng)?;
                     let pp = TAU * rng.next_f64()?;
-                    let tk = 13_000.0 + 15_000.0 * rng.next_f64()?;
-                    (rr.max(2.0), pp, tk, 1.8 + 1.8 * rng.next_f64()?, 0.22)
+                    let tk = 13_500.0 + 14_500.0 * rng.next_f64()?;
+                    (rr.max(2.5), pp, tk, 1.9 + 1.8 * rng.next_f64()?, 0.06)
+                } else if u_pop < 0.74 {
+                    // Crisp warm-blue inner resonance ring.
+                    let rr = 1.9 + 0.28 * sample_normal(&mut rng)?;
+                    let pp = TAU * rng.next_f64()?;
+                    let tk = 6_200.0 + 5_800.0 * rng.next_f64()?;
+                    (rr.max(0.8), pp, tk, 1.1 + 0.8 * rng.next_f64()?, 0.03)
                 } else {
-                    // 8 faint curved radial spokes linking core to ring.
+                    // 8 fine curved radial spokes linking inner to outer ring.
                     let spoke = f64::from(u32::try_from(k % 8).unwrap_or(0));
-                    let rr = 1.6 + 5.2 * rng.next_f64()?;
-                    let pp =
-                        spoke * (TAU / 8.0) + 0.22 * rr + 0.14 * sample_normal(&mut rng)?;
-                    let tk = 5_200.0 + 5_500.0 * rng.next_f64()?;
-                    (rr, pp, tk, 0.9 + 0.7 * rng.next_f64()?, 0.08)
+                    let rr = 2.0 + 4.8 * rng.next_f64()?;
+                    let pp = spoke * (TAU / 8.0)
+                        + 0.24 * rr
+                        + 0.065 * sample_normal(&mut rng)?;
+                    let tk = 5_800.0 + 6_200.0 * rng.next_f64()?;
+                    (rr, pp, tk, 1.0 + 0.7 * rng.next_f64()?, 0.03)
                 };
-                let z = 0.10 * sample_normal(&mut rng)?;
+                let z = 0.06 * sample_normal(&mut rng)?;
                 let (sp, cp) = phi.sin_cos();
                 let vc = model.v_circ(r.hypot(z));
                 let vr = v_rad * vc;
@@ -992,16 +1088,18 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                     let rr = 2.0 + 4.8 * rng.next_f64()?;
                     (
                         rr,
-                        spoke * (TAU / 8.0) + 0.22 * rr + 0.12 * sample_normal(&mut rng)?,
+                        spoke * (TAU / 8.0)
+                            + 0.24 * rr
+                            + 0.065 * sample_normal(&mut rng)?,
                     )
                 } else {
-                    let rr = (6.3 + 0.85 * sample_normal(&mut rng)?).max(2.5);
+                    let rr = (6.8 + 0.34 * sample_normal(&mut rng)?).max(2.5);
                     (rr, TAU * rng.next_f64()?)
                 };
-                let z = 0.05 * sample_normal(&mut rng)?;
+                let z = 0.035 * sample_normal(&mut rng)?;
                 let (sp, cp) = phi.sin_cos();
                 let vc = model.v_circ(r.hypot(z));
-                let vr = 0.18 * vc;
+                let vr = 0.05 * vc;
                 push_particle(
                     &mut s,
                     ParticleInit {
@@ -1025,16 +1123,17 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 } else {
                     1.0
                 };
+                let v_vir = (m_scale / 0.75).max(0.01).sqrt();
                 for i in 0..intruder.len() {
                     let pos = [
-                        intruder.x.get(i).copied().unwrap_or(0.0) * 0.75 + 9.2,
-                        intruder.y.get(i).copied().unwrap_or(0.0) * 0.75 - 4.8,
-                        intruder.z.get(i).copied().unwrap_or(0.0) * 0.75 - 1.4,
+                        intruder.x.get(i).copied().unwrap_or(0.0) * 0.75 + 7.8,
+                        intruder.y.get(i).copied().unwrap_or(0.0) * 0.75 - 4.0,
+                        intruder.z.get(i).copied().unwrap_or(0.0) * 0.75 - 1.2,
                     ];
                     let vel = [
-                        intruder.vx.get(i).copied().unwrap_or(0.0) * 0.30,
-                        intruder.vy.get(i).copied().unwrap_or(0.0) * 0.30,
-                        intruder.vz.get(i).copied().unwrap_or(0.0) * 0.30 + 2.1,
+                        intruder.vx.get(i).copied().unwrap_or(0.0) * v_vir,
+                        intruder.vy.get(i).copied().unwrap_or(0.0) * v_vir,
+                        intruder.vz.get(i).copied().unwrap_or(0.0) * v_vir + 0.70,
                     ];
                     let m = intruder.mass.get(i).copied().unwrap_or(0.0) * m_scale;
                     push_particle(
@@ -1045,7 +1144,7 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                             mass: m,
                             kind: ParticleKind::Bulge,
                             temp_k: 4_800.0,
-                            lum: 1.0,
+                            lum: 0.62,
                         },
                     );
                 }
@@ -1292,7 +1391,7 @@ mod tests {
         };
         let sep = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2))
             .sqrt();
-        assert!((sep - 16.0).abs() < 1.0, "expected r_sep~16 kpc, got {sep}");
+        assert!((sep - 8.4).abs() < 1.0, "expected r_sep~8.4 kpc, got {sep}");
 
         let som = generate_galaxy(&GalaxyIcConfig {
             preset: GalaxyPreset::SombreroEdgeOn,
