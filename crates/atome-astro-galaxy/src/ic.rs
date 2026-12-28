@@ -415,19 +415,19 @@ fn append_disk(
         let arm = if k % 2 == 0 { 0.0 } else { PI };
         let spiral_phi = ((r + 0.55) / 0.55).ln() * pitch + arm;
         let u_arm = rng.next_f64()?;
-        let (in_arm, phi) = if grand_design_mode && u_arm < 0.22 {
-            // Secondary branching spurs / flocculent feathers off primary arms.
-            let spur_off = 0.24 + 0.34 * rng.next_f64()?;
+        let (in_arm, phi) = if grand_design_mode && u_arm < 0.28 {
+            // Rich branching secondary feather spurs off primary arms.
+            let spur_off = 0.22 + 0.45 * rng.next_f64()?;
             let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
             (
                 true,
-                spiral_phi + sign * spur_off + 0.15 * sample_normal(&mut rng)?,
+                spiral_phi + sign * spur_off + 0.16 * sample_normal(&mut rng)?,
             )
-        } else if u_arm < if grand_design_mode { 0.78 } else { 0.65 } {
-            let spread = if grand_design_mode { 0.18 } else { 0.34 };
+        } else if u_arm < if grand_design_mode { 0.80 } else { 0.65 } {
+            let spread = if grand_design_mode { 0.22 } else { 0.34 };
             (true, spiral_phi + spread * sample_normal(&mut rng)?)
         } else {
-            let spread = if grand_design_mode { 1.45 } else { 1.35 };
+            let spread = if grand_design_mode { 1.65 } else { 1.35 };
             (false, spiral_phi + spread * sample_normal(&mut rng)?)
         };
         let z = (0.065 + 0.014 * r) * sample_normal(&mut rng)?;
@@ -448,8 +448,8 @@ fn append_disk(
         let (mut temp_k, lum) =
             sample_stellar_spectrum(u_spec, in_arm, r / frame.model.r_disk);
         if grand_design_mode {
-            if r < 3.4 {
-                let w_in = ((3.4 - r) / 3.4).clamp(0.0, 1.0);
+            if r < 4.0 {
+                let w_in = ((4.0 - r) / 4.0).clamp(0.0, 1.0);
                 let warm_t = 4_200.0 + 2_600.0 * u_spec;
                 temp_k = temp_k * (1.0 - w_in * 0.85) + warm_t * (w_in * 0.85);
             } else if in_arm && u_spec < 0.55 {
@@ -496,9 +496,9 @@ fn append_gas(
             let spiral_phi = ((r_s + 0.55) / 0.55).ln() * pitch + arm;
             // Tight inner concave dust-lane offset + branching feather spurs.
             let u_spur = rng.next_f64()?;
-            let spur = if grand_design_mode && u_spur < 0.34 {
+            let spur = if grand_design_mode && u_spur < 0.42 {
                 let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
-                sign * (0.14 + 0.38 * rng.next_f64()?)
+                sign * (0.14 + 0.52 * rng.next_f64()?)
             } else if k % 5 == 0 {
                 0.36 * (0.5 - rng.next_f64()?)
             } else {

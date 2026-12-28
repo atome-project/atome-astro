@@ -46,7 +46,7 @@ use std::time::Instant;
 // - cli parsing section                                                              - //
 
 /// Default optical bright-pass bloom strength when `--bloom` is enabled.
-const DEFAULT_BLOOM_STRENGTH: f64 = 0.55;
+const DEFAULT_BLOOM_STRENGTH: f64 = 0.14;
 
 /// Default true 1.43:1 IMAX 18K width (pixels).
 const IMAX_DEFAULT_WIDTH: usize = 18_000;

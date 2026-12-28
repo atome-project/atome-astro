@@ -168,7 +168,7 @@ Every milestone in this plan MUST preserve:
 - Kerr: `SHA-256=ed6d46813e8b14f88665e8adeba5970b17e2094ac6dd9cce434b92f505af09e6`, `red_bits=0x401e6ca62b2c0710`
 - LBVH+SPH (`6/6`, deterministic IEEE-754 `cbrt` @ `f0fdaf9`): `TREE_AX=0x3fa17a511d8d4bd7`, `SPH_RHO=0x400cf324c6e0d481`, `SPH_H=0x4060ad9d8b3db794`, `SPH_FX=0x3c7c000000000000`, `SPH_DU=0x3fcc470b64083dea`, `SPH_U=0x4019fabf2bb161bf`
 - GPU LBVH Build (`4/4`): `MORTON=0x285f339f10d40dc2`, `TOPO=0xe97f695daba2b1f2`, `AABB=0x404202ad20508ec2`, `COM=0x40558d81f1ec8298`
-- VolRT (`5/5`, `v0.3.2` 6-octave fractal filigree + bulge-safe clouds + tight deposit + 1-padded `8x8x8` occ mask): `VOLRT_KAPPA=0x4093be506adab000`, `VOLRT_JR=0x402ba83378826930`, `VOLRT_SIGMA=0x40749e55ca8f8518`, `VOLRT_TR0=0x3d659658ebf00c86`, `VOLRT_NESTED=0x4011e2dae2f6ad9c`
+- VolRT (`5/5`, `v0.3.3` 2-stage zero-contour filament web + clumpy arms + bulge-safe clouds + tight deposit): `VOLRT_KAPPA=0x4093be506adab000`, `VOLRT_JR=0x40284a5bc9d2c518`, `VOLRT_SIGMA=0x40749e55ca8f8518`, `VOLRT_TR0=0x3d659658ebf00c86`, `VOLRT_NESTED=0x4009f15e118e7168`
 - Kerr Polarized (`2/2`): `KERR_POL_STOKES=0x405fe049fb65fee5`, `KERR_POL_F=0x4051412f0193fd8d`
 - GPU Postproc (`5/5` tonemaps + 5-octave bloom): `aces=189779`, `asinh=132846`, `orange=164801`, `jwst=125861`, `bw=130743`
 
@@ -301,6 +301,24 @@ Reuses ~75–80% of the Track A–C stack with scale-agnostic kernels and proofs
 - [ ] **D2 — Spherical-Shell Atmosphere & Planetary Rings:** analytic radial exponential shell + 2D/3D spherical cloud-deck map (avoids wasting Cartesian voxels on vacuum/rock) feeding the shared Woodcock/single+multi-scatter RT loop for Rayleigh/Mie twilight, sunsets, and shadowed icy ring planes.
 - [ ] **D3 — Solid/Rock/Ice SPH Physics (`Tillotson` / Mie–Grüneisen EOS):** Earth–Theia Moon-forming giant impacts, rocky-planet tidal disruption, and AU-scale protoplanetary / shepherd-moon ring dynamics on the existing LBVH+SPH solver.
 - [ ] **D4 — Molecular Opacity JWST Exoplanet Tier (optional):** correlated-$k$ / line opacities ($\mathrm{H_2O}, \mathrm{CO_2}, \mathrm{CH_4}, \mathrm{CO}, \mathrm{Na/K}$) on `atome-mc-cuda` for synthetic transmission spectra benchmarked against `petitRADTRANS` / `POSEIDON`.
+
+---
+
+## Track E — Stars, Compact Objects & Transients (`v0.3.4+`)
+
+Consolidates the 4 planned studies from `todo.md` (`studies/astro/{tde,neutron_star,star,supernova}/`) into the same roadmap, reusing 60–90% of Tracks A–D plus `atome-nuclear`'s `CRAM-16` solver.
+
+### Unified Cross-Track Backbone (Tracks A–E)
+- **`SphEos`:** `IdealGas` (A/C galaxies, D protoplanetary disks) · `Polytrope` (E1 TDE stars) · `Tillotson` (D3 rocky giant impacts).
+- **`SphericalShellRT`:** planetary atmospheres (D2) · stellar photosphere limb darkening (E3) · homologous supernova shells (E4).
+- **`OblateSurface`:** fast-rotating planets (D1) · oblate millisecond pulsars (E2).
+- **Star + Planet Coupling:** E3 supplies the physical limb-darkened stellar light source & spectrum directly to D planetary atmospheres, ring shadows, and JWST exoplanet transmission spectra.
+
+### Milestones
+- [ ] **E1 — Tidal Disruption Event (`studies/astro/tde/`, fastest win — ~90% ready):** Track A1 already completed the GPU `LBVH + Wendland C2 SPH + Balsara` prerequisite (plus Track B2 `grrt_kerr.cu`/`.atgrmhd` 3D ray tracing). Remaining: `SphEos::Polytrope`, Lane–Emden star IC ($n = 1.5$ or $3$), parabolic orbit ($r_p < r_t = R_\star(M_{\mathrm{BH}}/M_\star)^{1/3}$) with Paczyński–Wiita/Kerr central potential, and $t^{-5/3}$ fallback-rate diagnostic.
+- [ ] **E2 — Neutron Star / Millisecond Pulsar (`studies/astro/neutron_star/`):** reuses `grrt_kerr.cu`/`grrt_kerr_pol.cu` self-lensing ($R \approx 2.5\,r_s$, `> 50%` surface visibility) + Doppler/gravitational redshift + 4-Stokes magnetosphere, Track D1 `OblateSurface`, and Track C6 polar beams. Remaining: 1D **TOV** hydrostatic solver + nuclear-matter EOS ($M(R)$ curve) and phase-folded X-ray pulse profile accumulator benchmarked against **NICER** (Bogdanov et al. 2019).
+- [ ] **E3 — Core-to-Photosphere Star (`studies/astro/star/`):** reuses `atome-nuclear` (`atome-depletion` / `cram16_batched.cu`) for stiff pp-chain / CNO / triple-$\alpha$ fusion, Track D2 `SphericalShellRT` for Woodcock limb darkening (**Neckel & Labs**), and Track A2/D turbulence for granulation & coronal loops/flares. Remaining: 1D hydrostatic stellar structure solver (polytrope → **Henyey**, **MESA** benchmark) + Rosseland/Kramers/$\mathrm{H}^-$ opacity law.
+- [ ] **E4 — Type Ia Supernova / Kilonova (`studies/astro/supernova/`):** reuses `atome-nuclear` `CRAM-16` for $^{56}\mathrm{Ni}\!\to\!{}^{56}\mathrm{Co}\!\to\!{}^{56}\mathrm{Fe}$ & r-process decay chains, `atome-mc-cuda` photon packets, Track D4 multi-group/line opacity tables, and `galaxy_volrt.cu` volumetric ejecta renders. Remaining: homologous expansion frame shift ($v = r/t_{\mathrm{exp}}$), **Sobolev** line-interaction P-Cygni scattering, and bolometric/UBVRI light-curve & spectrum tallies (**W7** vs. **TARDIS / SuperNu / SEDONA**).
 
 ---
 

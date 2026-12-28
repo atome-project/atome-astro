@@ -283,23 +283,9 @@ volrt_planck_chroma_rgb(const f64 temp_k, f64& r, f64& g, f64& b)
 }
 
 [[nodiscard]] __device__ __forceinline__ f64
-volrt_dust_filament_mod(const f64 px, const f64 py, const f64 pz)
+volrt_fbm4_smooth(f64 ux, f64 uy, f64 uz, const f64 f0)
 {
-    const f64 r = astro_sqrt(px * px + py * py);
-    const f64 twist = astro_log(r + 0.65) * 2.25;
-    const f64 ct = astro_cos(twist);
-    const f64 st = astro_sin(twist);
-    const f64 rx0 = px * ct + py * st;
-    const f64 ry0 = -px * st + py * ct;
-    // 6-octave spiral-sheared domain-warped ridged fBm dust filigree.
-    const f64 w1x = 0.65 * astro_sin(ry0 * 0.62 + pz * 1.20)
-                  + 0.32 * astro_cos(px * 0.85 - py * 0.55 + pz * 1.90);
-    const f64 w1y = 0.65 * astro_cos(rx0 * 0.68 - pz * 1.35)
-                  + 0.32 * astro_sin(px * 0.52 + py * 0.88 - pz * 1.70);
-    f64 ux = rx0 + w1x;
-    f64 uy = ry0 + w1y;
-    f64 uz = pz;
-    f64 freq = 1.15;
+    f64 freq = f0;
     f64 amp = 1.0;
     f64 acc = 0.0;
     f64 wsum = 0.0;
@@ -308,39 +294,66 @@ volrt_dust_filament_mod(const f64 px, const f64 py, const f64 pz)
 #ifdef __CUDACC__
 #pragma unroll 1
 #endif
-    for (int oct = 0; oct < 6; ++oct) {
-        const f64 sv = astro_sin(ux * freq + uz * (freq * 1.35))
-                     * astro_cos(uy * (freq * 0.94) - uz * (freq * 1.12));
-        const f64 ridge = 1.0 - astro_abs(sv);
-        const f64 r2 = ridge * ridge;
-        acc += amp * (r2 * r2);
+    for (int oct = 0; oct < 4; ++oct) {
+        const f64 v = astro_sin(ux * freq + uz * (freq * 1.15))
+                    * astro_cos(uy * (freq * 0.93) - uz * (freq * 0.87))
+                    + 0.55 * astro_sin((ux * 0.72 + uy * 0.69)
+                                       * (freq * 1.18) + 1.1);
+        acc += amp * v;
         wsum += amp;
-        const f64 nx = ux * c_rot - uy * s_rot + 1.37;
-        const f64 ny = ux * s_rot + uy * c_rot - 0.91;
+        const f64 nx = ux * c_rot - uy * s_rot + 1.73;
+        const f64 ny = ux * s_rot + uy * c_rot - 1.19;
         ux = nx;
         uy = ny;
-        uz = uz + 0.73;
-        freq *= 2.07;
-        amp *= 0.56;
+        uz = uz + 0.83;
+        freq *= 2.08;
+        amp *= 0.52;
     }
-    const f64 f = acc / wsum;
-    const f64 s0 = astro_clamp((f - 0.14) / 0.66, 0.0, 1.0);
-    const f64 sm = s0 * s0 * (3.0 - 2.0 * s0);
-    return astro_clamp(0.04 + 4.35 * sm, 0.04, 4.39);
+    return acc / wsum;
+}
+
+[[nodiscard]] __device__ __forceinline__ f64
+volrt_dust_filament_mod(const f64 px, const f64 py, const f64 pz)
+{
+    const f64 r = astro_sqrt(px * px + py * py);
+    const f64 twist = astro_log(r + 0.55) * 2.35;
+    const f64 ct = astro_cos(twist);
+    const f64 st = astro_sin(twist);
+    const f64 rx = px * ct + py * st;
+    const f64 ry = -px * st + py * ct;
+    // 2-stage domain-warped zero-contour continuous filament web.
+    const f64 wx1 = 0.85 * astro_sin(ry * 0.55 + pz * 1.10)
+                  + 0.42 * astro_cos(px * 0.82 - py * 0.61 + pz * 1.65);
+    const f64 wy1 = 0.85 * astro_cos(rx * 0.60 - pz * 1.25)
+                  + 0.42 * astro_sin(px * 0.58 + py * 0.86 - pz * 1.50);
+    const f64 ux = rx + wx1;
+    const f64 uy = ry + wy1;
+    const f64 wx2 = 0.28 * astro_sin(uy * 1.85 + pz * 2.40);
+    const f64 wy2 = 0.28 * astro_cos(ux * 1.92 - pz * 2.15);
+    const f64 fx = ux + wx2;
+    const f64 fy = uy + wy2;
+    const f64 p1 = volrt_fbm4_smooth(fx, fy, pz, 0.92);
+    const f64 q1 = p1 / 0.145;
+    const f64 v1 = astro_exp(-(q1 * q1));
+    const f64 p2 = volrt_fbm4_smooth(fx + 4.31, fy - 2.87, pz + 1.53, 2.25);
+    const f64 q2 = p2 / 0.155;
+    const f64 v2 = astro_exp(-(q2 * q2));
+    const f64 p3 = volrt_fbm4_smooth(fx - 3.17, fy + 5.19, pz - 2.41, 5.40);
+    const f64 q3 = p3 / 0.170;
+    const f64 v3 = astro_exp(-(q3 * q3));
+    const f64 web = 1.0 - (1.0 - v1) * (1.0 - 0.72 * v2) * (1.0 - 0.45 * v3);
+    return astro_clamp(0.03 + 5.6 * web * web, 0.03, 5.63);
 }
 
 [[nodiscard]] __device__ __forceinline__ f64
 volrt_star_cloud_mod(const f64 px, const f64 py, const f64 pz)
 {
-    // Fine isotropic domain-warped wisps for blue spiral arms only.
-    const f64 wx = 0.42 * astro_sin(py * 1.15 + pz * 1.60);
-    const f64 wy = 0.42 * astro_cos(px * 1.10 - pz * 1.50);
-    const f64 c1 = 0.5 + 0.5 * astro_sin((px + wx) * 2.10 + pz * 1.30)
-                             * astro_cos((py + wy) * 2.05 - pz * 1.45);
-    const f64 c2 = 0.5 + 0.5 * astro_sin((px - wy) * 4.60 + (py + wx) * 3.10)
-                             * astro_cos((px + wx) * 3.05 - (py - wy) * 4.50);
-    const f64 f = 0.58 * c1 + 0.42 * c2;
-    return astro_clamp(0.84 + 0.34 * f, 0.84, 1.18);
+    // Crisp clumpy structure for blue spiral arms only (bulges stay smooth).
+    const f64 wx = px + 0.55 * astro_sin(py * 0.85);
+    const f64 wy = py + 0.55 * astro_cos(px * 0.85);
+    const f64 c = volrt_fbm4_smooth(wx, wy, pz, 1.35);
+    const f64 s = astro_clamp(0.5 + 0.65 * c, 0.0, 1.0);
+    return astro_clamp(0.42 + 1.30 * (s * s), 0.42, 1.72);
 }
 
 [[nodiscard]] __device__ __forceinline__ f64
@@ -496,7 +509,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
     const atome_astro::f64 n_f = static_cast<atome_astro::f64>(n_part);
     const atome_astro::f64 n_eff = (n_f > 4096.0) ? n_f : 4096.0;
     const atome_astro::f64 n_fac = atome_astro::astro_clamp(
-        atome_astro::astro_sqrt(65536.0 / n_eff), 0.72, 2.10);
+        atome_astro::astro_sqrt(65536.0 / n_eff), 0.48, 2.05);
     const atome_astro::f64 r_base = 0.22 + 0.045 * d_c;
     const atome_astro::f64 r_star_min = 1.40 * max_v;
     const atome_astro::f64 r_star_max =
@@ -617,7 +630,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
                     atome_astro::volrt_planck_chroma_rgb(
                         atome_astro::astro_clamp(tj, 3800.0, 5800.0),
                         pr, pg, pb);
-                    const atome_astro::f64 e = 135.0 * mj * lj * w;
+                    const atome_astro::f64 e = 140.0 * mj * lj * w;
                     jr = jr + e * pr;
                     jg = jg + e * pg;
                     jb = jb + e * pb;
@@ -626,7 +639,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_volrt_deposit(
                     atome_astro::volrt_planck_chroma_rgb(
                         atome_astro::astro_clamp(tj, 3800.0, 28000.0),
                         pr, pg, pb);
-                    const atome_astro::f64 e = 44.0 * mj * lj * w;
+                    const atome_astro::f64 e = 26.0 * mj * lj * w;
                     jr = jr + e * pr;
                     jg = jg + e * pg;
                     jb = jb + e * pb;
