@@ -43,6 +43,8 @@ pub struct GalaxyCamera {
     pub show_dark_matter: bool,
     /// Enables deep-space Milky Way and starfield background.
     pub show_background: bool,
+    /// Multiplier for discrete H-II star-forming nebula knots (`1.0` default).
+    pub hii_scale: f64,
 }
 
 impl Default for GalaxyCamera {
@@ -57,6 +59,7 @@ impl Default for GalaxyCamera {
             exposure: 1.0,
             show_dark_matter: false,
             show_background: true,
+            hii_scale: 1.0,
         }
     }
 }

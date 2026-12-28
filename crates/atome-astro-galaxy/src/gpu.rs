@@ -4736,6 +4736,7 @@ mod tests {
             exposure: 1.0,
             show_dark_matter: false,
             show_background: false,
+            hii_scale: 1.0,
         };
         let mut ngrid = crate::volrt::NestedVoxelGrid::with_preset(
             crate::volrt::VolRtGridPreset::Tiny,

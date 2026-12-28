@@ -228,7 +228,7 @@ impl SpiralModel {
         Self {
             m_smbh: 0.04,
             m_bulge: 0.95,
-            a_bulge: 0.95,
+            a_bulge: 1.30,
             m_disk: 0.55,
             r_disk: 3.4,
             m_gas: 0.22,
@@ -243,8 +243,8 @@ impl SpiralModel {
     fn grand_design() -> Self {
         Self {
             m_smbh: 0.03,
-            m_bulge: 0.15,
-            a_bulge: 0.50,
+            m_bulge: 0.22,
+            a_bulge: 0.75,
             m_disk: 0.34,
             r_disk: 2.75,
             m_gas: 0.09,
@@ -415,19 +415,19 @@ fn append_disk(
         let arm = if k % 2 == 0 { 0.0 } else { PI };
         let spiral_phi = ((r + 0.55) / 0.55).ln() * pitch + arm;
         let u_arm = rng.next_f64()?;
-        let (in_arm, phi) = if grand_design_mode && u_arm < 0.20 {
+        let (in_arm, phi) = if grand_design_mode && u_arm < 0.22 {
             // Secondary branching spurs / flocculent feathers off primary arms.
-            let spur_off = 0.28 + 0.34 * rng.next_f64()?;
+            let spur_off = 0.24 + 0.34 * rng.next_f64()?;
             let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
             (
                 true,
-                spiral_phi + sign * spur_off + 0.18 * sample_normal(&mut rng)?,
+                spiral_phi + sign * spur_off + 0.15 * sample_normal(&mut rng)?,
             )
-        } else if u_arm < if grand_design_mode { 0.72 } else { 0.65 } {
-            let spread = if grand_design_mode { 0.26 } else { 0.34 };
+        } else if u_arm < if grand_design_mode { 0.78 } else { 0.65 } {
+            let spread = if grand_design_mode { 0.18 } else { 0.34 };
             (true, spiral_phi + spread * sample_normal(&mut rng)?)
         } else {
-            let spread = if grand_design_mode { 1.65 } else { 1.35 };
+            let spread = if grand_design_mode { 1.45 } else { 1.35 };
             (false, spiral_phi + spread * sample_normal(&mut rng)?)
         };
         let z = (0.065 + 0.014 * r) * sample_normal(&mut rng)?;
@@ -444,8 +444,18 @@ fn append_disk(
             v_r * sp + v_phi * cp,
             sigma_z * sample_normal(&mut rng)?,
         ];
-        let (temp_k, lum) =
-            sample_stellar_spectrum(rng.next_f64()?, in_arm, r / frame.model.r_disk);
+        let u_spec = rng.next_f64()?;
+        let (mut temp_k, lum) =
+            sample_stellar_spectrum(u_spec, in_arm, r / frame.model.r_disk);
+        if grand_design_mode {
+            if r < 3.4 {
+                let w_in = ((3.4 - r) / 3.4).clamp(0.0, 1.0);
+                let warm_t = 4_200.0 + 2_600.0 * u_spec;
+                temp_k = temp_k * (1.0 - w_in * 0.85) + warm_t * (w_in * 0.85);
+            } else if in_arm && u_spec < 0.55 {
+                temp_k = (10_000.0 + 18_000.0 * (u_spec / 0.55)).max(temp_k);
+            }
+        }
         frame.push_local(
             state,
             pos_l,
@@ -475,9 +485,9 @@ fn append_gas(
         let range = frame.alloc.allocate(frame.batch, *idx)?;
         let mut rng = SplitMix64::from_range(frame.seed, &range)?;
         let (r, phi, z) = if ring_mode {
-            let r_ring = 3.2 + 6.4 * rng.next_f64()?;
+            let r_ring = 6.2 + 4.0 * rng.next_f64()?;
             let phi_ring = TAU * rng.next_f64()?;
-            let z_ring = 0.032 * sample_normal(&mut rng)?;
+            let z_ring = 0.024 * sample_normal(&mut rng)?;
             (r_ring, phi_ring, z_ring)
         } else {
             let r_s = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk * 1.04)
@@ -488,15 +498,15 @@ fn append_gas(
             let u_spur = rng.next_f64()?;
             let spur = if grand_design_mode && u_spur < 0.34 {
                 let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
-                sign * (0.16 + 0.42 * rng.next_f64()?)
+                sign * (0.14 + 0.38 * rng.next_f64()?)
             } else if k % 5 == 0 {
                 0.36 * (0.5 - rng.next_f64()?)
             } else {
                 0.0
             };
-            let spread = if grand_design_mode { 0.11 } else { 0.14 };
+            let spread = if grand_design_mode { 0.085 } else { 0.14 };
             let phi_s = spiral_phi - 0.14 + spur + spread * sample_normal(&mut rng)?;
-            let z_s = (0.018 + 0.004 * r_s) * sample_normal(&mut rng)?;
+            let z_s = (0.016 + 0.003 * r_s) * sample_normal(&mut rng)?;
             (r_s, phi_s, z_s)
         };
         let (sp, cp) = phi.sin_cos();
@@ -862,7 +872,7 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             let mut ant_model = SpiralModel::standard();
             ant_model.r_disk = 2.5;
             let r_sep = 8.4_f64;
-            let r_peri = 2.8_f64;
+            let r_peri = 2.5_f64;
             let m_gal = 2.0_f64;
             let m_tot = 2.0 * m_gal;
             let v_rel = (2.0 * m_tot / r_sep).sqrt();
@@ -943,36 +953,49 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 true,
                 false,
             )?;
-            // Flatten Sombrero bulge into warm golden-ivory oblate spheroid and
-            // compress equatorial disk vertically into razor-sharp M104 plane.
+            // Flatten Sombrero bulge into incandescent golden-ivory oblate
+            // spheroid and tuck disk inside the outer razor-thin M104 dust ring.
             for i in 0..s.len() {
                 match s.kind.get(i).copied() {
                     Some(ParticleKind::Bulge) => {
                         if let Some(z) = s.z.get_mut(i) {
-                            *z *= 0.54;
+                            *z *= 0.60;
                         }
                         if let Some(vz) = s.vz.get_mut(i) {
-                            *vz *= 0.70;
+                            *vz *= 0.72;
                         }
                         if let Some(tk) = s.temp_k.get_mut(i) {
-                            *tk = 3_600.0 + (*tk - 3_400.0).clamp(0.0, 1_900.0) * 0.94;
+                            *tk = 4_100.0 + (*tk - 3_400.0).clamp(0.0, 1_900.0) * 0.74;
+                        }
+                        if let Some(lm) = s.lum.get_mut(i) {
+                            *lm *= 1.55;
                         }
                     }
                     Some(ParticleKind::DiskStar) => {
+                        let px = s.x.get(i).copied().unwrap_or(0.0);
+                        let py = s.y.get(i).copied().unwrap_or(0.0);
+                        let mut r = px.hypot(py);
+                        if r > 9.4 {
+                            let r_new = 0.6 + (r - 9.4) * 0.42;
+                            let r_clamped = r_new.min(9.35);
+                            let sc = r_clamped / r.max(1.0e-6);
+                            if let Some(x) = s.x.get_mut(i) {
+                                *x *= sc;
+                            }
+                            if let Some(y) = s.y.get_mut(i) {
+                                *y *= sc;
+                            }
+                            r = r_clamped;
+                        }
                         if let Some(z) = s.z.get_mut(i) {
-                            *z *= 0.45;
+                            *z *= 0.28;
                         }
                         if let Some(vz) = s.vz.get_mut(i) {
-                            *vz *= 0.45;
+                            *vz *= 0.35;
                         }
-                        let r =
-                            s.x.get(i)
-                                .copied()
-                                .unwrap_or(0.0)
-                                .hypot(s.y.get(i).copied().unwrap_or(0.0));
                         if let Some(tk) = s.temp_k.get_mut(i) {
-                            let rim = ((r - 5.0) / 5.0).clamp(0.0, 1.0);
-                            *tk = 5_000.0 + 6_000.0 * rim;
+                            let rim = ((r - 5.5) / 3.9).clamp(0.0, 1.0);
+                            *tk = 4_600.0 + 2_600.0 * (1.0 - rim) + 5_600.0 * rim;
                         }
                     }
                     _ => {}
@@ -1045,13 +1068,13 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 let u_pop = rng.next_f64()?;
                 let (r, phi, temp_k, lum, v_rad) = if u_pop < 0.62 {
                     // Crisp luminous outer starburst shock ring.
-                    let rr = 6.8 + 0.48 * sample_normal(&mut rng)?;
+                    let rr = 6.8 + 0.34 * sample_normal(&mut rng)?;
                     let pp = TAU * rng.next_f64()?;
                     let tk = 13_500.0 + 14_500.0 * rng.next_f64()?;
                     (rr.max(2.5), pp, tk, 1.9 + 1.8 * rng.next_f64()?, 0.06)
                 } else if u_pop < 0.74 {
                     // Crisp warm-blue inner resonance ring.
-                    let rr = 1.9 + 0.28 * sample_normal(&mut rng)?;
+                    let rr = 1.9 + 0.22 * sample_normal(&mut rng)?;
                     let pp = TAU * rng.next_f64()?;
                     let tk = 6_200.0 + 5_800.0 * rng.next_f64()?;
                     (rr.max(0.8), pp, tk, 1.1 + 0.8 * rng.next_f64()?, 0.03)
@@ -1061,7 +1084,7 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                     let rr = 2.0 + 4.8 * rng.next_f64()?;
                     let pp = spoke * (TAU / 8.0)
                         + 0.24 * rr
-                        + 0.065 * sample_normal(&mut rng)?;
+                        + 0.045 * sample_normal(&mut rng)?;
                     let tk = 5_800.0 + 6_200.0 * rng.next_f64()?;
                     (rr, pp, tk, 1.0 + 0.7 * rng.next_f64()?, 0.03)
                 };
@@ -1090,10 +1113,10 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                     let rr = 2.0 + 4.8 * rng.next_f64()?;
                     let pp = spoke * (TAU / 8.0)
                         + 0.24 * rr
-                        + 0.065 * sample_normal(&mut rng)?;
+                        + 0.045 * sample_normal(&mut rng)?;
                     (rr, pp)
                 } else {
-                    let rr = (6.8 + 0.34 * sample_normal(&mut rng)?).max(2.5);
+                    let rr = (6.8 + 0.24 * sample_normal(&mut rng)?).max(2.5);
                     (rr, TAU * rng.next_f64()?)
                 };
                 let z = 0.035 * sample_normal(&mut rng)?;
@@ -1123,13 +1146,19 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 } else {
                     1.0
                 };
-                let v_vir = (m_scale / 0.75).max(0.01).sqrt();
+                let v_vir = (m_scale / 0.55).max(0.01).sqrt();
                 for i in 0..intruder.len() {
-                    let pos = [
-                        intruder.x.get(i).copied().unwrap_or(0.0) * 0.75 + 7.8,
-                        intruder.y.get(i).copied().unwrap_or(0.0) * 0.75 - 4.0,
-                        intruder.z.get(i).copied().unwrap_or(0.0) * 0.75 - 1.2,
-                    ];
+                    let mut ix = intruder.x.get(i).copied().unwrap_or(0.0) * 0.55;
+                    let mut iy = intruder.y.get(i).copied().unwrap_or(0.0) * 0.55;
+                    let mut iz = intruder.z.get(i).copied().unwrap_or(0.0) * 0.55;
+                    let ir = (ix * ix + iy * iy + iz * iz).sqrt();
+                    if ir > 2.2 {
+                        let sc = 2.2 / ir;
+                        ix *= sc;
+                        iy *= sc;
+                        iz *= sc;
+                    }
+                    let pos = [ix + 7.8, iy - 4.0, iz - 1.2];
                     let vel = [
                         intruder.vx.get(i).copied().unwrap_or(0.0) * v_vir,
                         intruder.vy.get(i).copied().unwrap_or(0.0) * v_vir,
@@ -1144,7 +1173,7 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                             mass: m,
                             kind: ParticleKind::Bulge,
                             temp_k: 4_800.0,
-                            lum: 0.62,
+                            lum: 0.72,
                         },
                     );
                 }

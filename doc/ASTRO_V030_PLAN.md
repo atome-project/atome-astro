@@ -168,7 +168,7 @@ Every milestone in this plan MUST preserve:
 - Kerr: `SHA-256=ed6d46813e8b14f88665e8adeba5970b17e2094ac6dd9cce434b92f505af09e6`, `red_bits=0x401e6ca62b2c0710`
 - LBVH+SPH (`6/6`, deterministic IEEE-754 `cbrt` @ `f0fdaf9`): `TREE_AX=0x3fa17a511d8d4bd7`, `SPH_RHO=0x400cf324c6e0d481`, `SPH_H=0x4060ad9d8b3db794`, `SPH_FX=0x3c7c000000000000`, `SPH_DU=0x3fcc470b64083dea`, `SPH_U=0x4019fabf2bb161bf`
 - GPU LBVH Build (`4/4`): `MORTON=0x285f339f10d40dc2`, `TOPO=0xe97f695daba2b1f2`, `AABB=0x404202ad20508ec2`, `COM=0x40558d81f1ec8298`
-- VolRT (`5/5`, updated filaments/clouds/deposit + 1-padded `8x8x8` occ mask): `VOLRT_KAPPA=0x409c73af4b2bd940`, `VOLRT_JR=0x403219e2c07f24b0`, `VOLRT_SIGMA=0x407bd3f280f45cde`, `VOLRT_TR0=0x3d659658ebf00c86`, `VOLRT_NESTED=0x4015118998559b15`
+- VolRT (`5/5`, `v0.3.2` 6-octave fractal filigree + bulge-safe clouds + tight deposit + 1-padded `8x8x8` occ mask): `VOLRT_KAPPA=0x4093be506adab000`, `VOLRT_JR=0x402ba83378826930`, `VOLRT_SIGMA=0x40749e55ca8f8518`, `VOLRT_TR0=0x3d659658ebf00c86`, `VOLRT_NESTED=0x4011e2dae2f6ad9c`
 - Kerr Polarized (`2/2`): `KERR_POL_STOKES=0x405fe049fb65fee5`, `KERR_POL_F=0x4051412f0193fd8d`
 - GPU Postproc (`5/5` tonemaps + 5-octave bloom): `aces=189779`, `asinh=132846`, `orange=164801`, `jwst=125861`, `bw=130743`
 
@@ -239,6 +239,68 @@ Ranked strictly by measured A100 ROI:
 - [ ] **Mixed-Precision FP32-Storage / FP64-Accumulation SoA + Quadrupole LBVH Multipoles:** cut particle + BVH memory footprint by `~1.8×` (`N = 2M` `< 700 MiB` VRAM) and raise multipole accuracy at `theta = 0.65` (`2×` fewer node openings at `|dE/E| < 1e-4`).
 - [~] **Periodic-Box High-$N$ Hydro Validation Suite:** periodic boundary LBVH/SPH + exact Riemann 3D Sod shock tube (`L1 < 2.5%`) and 3D Sedov–Taylor blast (`R(t) ~ t^(2/5)` within `3%`). **Progress `2026-12-28`:** `src/periodic_hydro.rs` polished with zero `#![allow]`, `O(1)` non-finite-safe `minimum_image`/`wrap_coord`, exact wraparound `periodic_aabb_dist2` (with regression test), `sod_exact_riemann`, `sedov_taylor_radius`, `periodic_lbvh_gather_density_at_h` matching direct `O(N^2)` (`< 1e-13`), and Kani `kani_periodic_minimum_image_bounded` (`0 of 63 failed`). Remaining: full time-evolved 3D Sod `L1 < 2.5%` / Sedov `3%` power-law simulation gates.
 - [~] **Live NVIDIA GPU Silicon Certification (`MyDrive/atome/scripts/astro/`):** Stage 1 (`8/8` `.cu` `0`-spill, `7/7` `0`-ULP `opgraph`, `ATOME_REQUIRE_GPU=1` parity, 4-tool `compute-sanitizer`) and Stage 2 (A100-80GB CPU/GPU benchmark suite) **PASSED** on `f0fdaf9`. Remaining: inspect Stages 3–5 showcase & 18K IMAX outputs + G4 Blackwell verification.
+
+---
+
+## Track C — Full Hubble Sequence, Peculiar & AGN Galaxy Catalog (`v0.3.2+`)
+
+Extends `atome-astro-galaxy` (`LBVH + 3D SPH + nested VolRT`) across the full Hubble–de Vaucouleurs morphological sequence, Arp peculiar systems, and active galactic nuclei (bridging into `atome-astro-rt` for horizon-scale Kerr engines). Starts immediately after the `VolRT` sharpness overhaul (tight disk-flattened deposition, smooth bulges, fractal dust filigree, dense resolved starfields, power-law H-II knots).
+
+### Shared Engine Prerequisites (3 Primitives)
+- [ ] **Separated smooth-spheroid vs. disk/filament emission (`volrt.rs` + `galaxy_volrt.cu`):** decouple smooth Jeans/Sérsic stellar populations from disk turbulence (`star_cloud_mod`) and H-II knots via explicit `VolRtStyle` flags (`hii_gain`, `cloud_mod_gain`, `agn_luminosity`, `jet_params`).
+- [ ] **Triaxial / Sérsic, bar, and clumpy turbulent IC builders (`ic.rs`):** add (a) triaxial Dehnen/Sérsic ($n = 1\text{–}4$) sampler with anisotropic Jeans dispersion ($\sigma_r, \sigma_\theta, \sigma_\phi$) for `E0–E7` and `S0` bulges, (b) Ferrers/prolate stellar bar potential + bar-orbit sampler for `SBb`, and (c) clumpy multi-cloud turbulent sampler for `Irr I`/`Irr II`.
+- [ ] **Analytic + volumetric AGN engine layer (`agn.rs` + `galaxy_volrt.cu`):** add (a) anisotropic dusty molecular torus $\tau_{\mathrm{torus}}(\theta)$ driving Unified Model inclination effects, (b) biconical NLR ionization cones (`[O III]` 5007 Å cyan-teal + `Hα` crimson within opening angle $\theta_{\mathrm{open}} \sim 35^\circ\text{–}45^\circ$), and (c) relativistic Doppler-beamed synchrotron jet ($\delta = [\Gamma(1 - \beta \cos\theta)]^{-1}$, approaching boost $\propto \delta^{3+\alpha}$, knotty helical plasma + bow-shock lobes) reusing `atome-astro-rt` synchrotron physics.
+
+### Phased Catalog Milestones
+
+- [ ] **C1 — Spiral (`Sa / Sb / Sc / SBb`):**
+  - Presets: sharpen existing `GrandDesignSpiral` (`Sc`, `M74`/`M51`) and `SombreroEdgeOn` (`Sa`, `M104`: smooth bulge + outer dust rim); add **`BarredSpiral` (`SBb`, `NGC 1300` / Milky Way)** with prolate golden stellar bar ($r_{\mathrm{bar}} \sim 3.5\text{ kpc}$), straight leading bar dust lanes funneling SPH gas into a nuclear starburst ring, and two crisp logarithmic arms launching from bar tips.
+  - Gates: flat rotation curve, Toomre $Q \sim 1.1\text{–}1.4$, stable bar pattern speed $\Omega_p$, and nuclear gas inflow into inner Lindblad resonance.
+- [ ] **C2 — Elliptical (`E0 / E4 / E7`, `M87` / `IC 1101`):**
+  - Preset: **`Elliptical`** parameterized by axis ratios $b/a, c/a$ (`--ellipticity 0.0..0.7`, default `E3–E4`); 100% pressure-supported triaxial Dehnen/Sérsic ($n = 4$) spheroid + DM halo, zero cold disk/H-II/spiral dust, warm golden-ivory giants (`3,500–4,800 K`) with subtle radial color gradient, `~300–1,000` resolved outer-halo globular clusters, and optional diffuse hot X-ray halo ($\kappa_{\mathrm{dust}} \approx 0$).
+  - Gates: Jeans virial equilibrium ($2K/|W| = 1.00 \pm 0.03$), de Vaucouleurs $I(R) \propto \exp(-7.67[(R/R_e)^{1/4} - 1])$ surface-brightness fit, and $v/\sigma < 0.2$.
+- [ ] **C3 — Lenticular (`S0`, Spindle `NGC 5866` / `NGC 3115`):**
+  - Preset: **`Lenticular`** (optional `--dust-lane`); dominant smooth golden-cream oblate bulge ($B/T \approx 0.45\text{–}0.60$) + featureless old/intermediate disk ($Q \sim 2.0$, `4,500–6,500 K`, zero OB/H-II knots) + low gas fraction (`< 2%`, clean lens or razor-thin equatorial dust disk).
+  - Gates: $Q > 1.8$ spiral suppression over 150+ steps and azimuthal uniformity $\Delta I / I < 5\%$.
+- [ ] **C4 — Irregular (`Irr I` `LMC` / `NGC 4449` & `Irr II` `M82`):**
+  - Presets: **`IrregularDwarf`** (`Irr I`: shallow DM halo, no central bulge, off-center stubby bar, `45–55%` SPH gas, turbulent multi-cloud velocities, chaotic dust filaments, dense OB super-associations, Tarantula-scale H-II complexes) and optional **`StarburstIrregular`** (`Irr II`, `M82`-like edge-on disk with bipolar `Hα` crimson superwind outflows).
+  - Gates: asymmetric center-of-light vs. CoM offset, elevated global `sfr`/gas-fraction ratio, and clumpy turbulence spectrum with zero artificial axisymmetry.
+- [ ] **C5 — Peculiar (`Pec` — Arp Atlas):**
+  - Presets: sharpen existing `AntennaeMerger` (`1:1` prograde tidal merger) and `CartwheelRing` (bull's-eye collisional ring); add **`PolarRing` (`NGC 4650A`)** (smooth golden `S0` host + orthogonal $85^\circ\text{–}90^\circ$ blue star-forming gas+dust ring) and **`CentaurusA`** (smooth golden `E2` elliptical bisected by a warped S-shaped dark mahogany minor-merger dust lane + young blue starburst rim).
+  - Gates: polar-ring orbital precession stability, warped-disk differential precession, and equatorial warp $\tau_V > 3$.
+- [ ] **C6 — Active Galaxies: `Seyfert` (`1 / 2`) & `Quasar` (`QSO`):**
+  - **`Seyfert` (`--agn-type seyfert1 | seyfert2`, unified by `--cam-el`):** `GrandDesignSpiral`/`BarredSpiral` host with elevated nuclear inflow + dusty molecular torus. Type 1 (face-on down funnel): blazing unresolved blue-white AGN nucleus with 4-point diffraction spikes and broad-line glow. Type 2 (edge-on through torus, e.g. `NGC 1068` / `Circinus`): obscured/reddened core ($\tau_{\mathrm{torus}} \gg 5$) with dramatic biconical `[O III]` cyan-teal + `Hα` crimson ionization cones; optional sub-kpc radio plumes.
+  - **`Quasar` (`--mode quasar`, optional `--radio-loud`):** massive `Elliptical` or post-merger shell host + super-Eddington point-like core ($L_{\mathrm{AGN}} \sim 10\text{–}50 \times L_{\mathrm{host}}$) rendered with Lupton `asinh` to preserve faint host/tidal shells. `--radio-loud` (`M87` / `3C 273` / `Cygnus A`) adds collimated conical/parabolic synchrotron jets ($\Gamma \sim 5\text{–}10$, $\beta \approx 0.98\text{–}0.995$) with helical shock knots, exact Doppler beaming $\delta(\theta) = [\Gamma(1 - \beta \cos\theta)]^{-1}$ (one-sided bright approaching jet vs. dimmed counter-jet at oblique angles; symmetric lobes edge-on), and terminal hot spots.
+  - **Multi-scale bridge to `atome-astro-rt`:** pair identical SMBH spin $a^*$ and viewing angle $\theta_{\mathrm{obs}}$ to render both kpc `atome-galaxy` host+jet and horizon-scale `atome-astro` Kerr GRMHD/4-Stokes accretion engine.
+
+### Track C Verification & Formal Invariants
+- Preserve **`0` `atomicAdd`**, **`0`-ULP CPU ↔ CUDA parity** (new `opgraph` emulation tests for AGN torus, NLR cones, and Doppler-jet kernels), **`0 bytes spill`**, **Faial DRF**, and **zero `unsafe`** in Rust.
+- Add **Kani** bounds harnesses for triaxial Jeans sampling and relativistic Doppler factor $\delta(\Gamma, \beta, \cos\theta)$ (strictly positive, finite, no division-by-zero as $\beta \to 1^-$).
+- Execution order: VolRT sharpness overhaul → **Wave 1** (`C2`–`C4` + `C1` `BarredSpiral`) → **Wave 2** (`C5` `PolarRing` + `CentaurusA` + sharpened `Antennae`/`Cartwheel`) → **Wave 3** (`C6` `agn.rs` + CUDA kernels + `Seyfert 1/2` inclination sweep + `Quasar` + paired Kerr zoom-in).
+
+---
+
+## Track D — Planetary Systems, Atmospheres, Rings & Giant Impacts (`v0.3.3+`)
+
+Reuses ~75–80% of the Track A–C stack with scale-agnostic kernels and proofs, keeping core code changes minimal.
+
+### Direct Reuse from Tracks A–C
+- **LBVH + 3D Wendland `C2` SPH + Balsara switch (`galaxy_lbvh_build.cu`, `galaxy_tree.cu`, `galaxy_sph.cu`):** protoplanetary disks (AU scale, Balsara prevents Keplerian viscous collapse), Saturn/Uranus ring dynamics (shepherd moons, Cassini gap), and Moon-forming giant impacts.
+- **Unbiased Woodcock MC + chromatic RT + Henyey–Greenstein (`galaxy_volrt.cu`, `atome-mc-cuda`):** planetary atmospheres (Rayleigh $\lambda^{-4}$ + Mie aerosols/clouds $g \approx 0.75\text{–}0.85$), translucent icy rings, and JWST exoplanet transmission/thermal spectra.
+- **Multi-octave domain-warped 3D turbulence:** gas-giant zonal bands, Kelvin–Helmholtz eddies, Great Red Spot vortices, and global cloud decks.
+- **Point-source shadow ray (`trace_tau_to_source` from Track C6 AGN cones):** solar twilight terminators, ring shadows on planet, and planet umbra across rings.
+- **Kerr–Schild GRRT (`grrt_kerr.cu`), 18K `.hdrf32` tiling, GPU 5-octave bloom, tonemaps & 5-layer proofs:** relativistically lensed exoplanets, 18K portraits/orbital movies, and all Rocq/Creusot/Kani/Faial/`opgraph` invariants carry over directly.
+
+### 3 Shared Hooks to Preserve During Track C
+- [ ] Parameterized **`ExtinctionLaw` + `PhaseFunction`** (CCM+HG for galaxies, synchrotron for AGN, Rayleigh+Mie+Hapke for planets).
+- [ ] Shared **`trace_tau_to_source(pos, src)`** kernel (Seyfert NLR cone shadowing = solar terminator & ring shadowing).
+- [ ] Pluggable **`SphEos` enum** in `sph.rs` / `galaxy_sph.cu` (`IdealGas` → galaxies/protoplanetary disks; `Polytrope` → TDE stars; `Tillotson` → rocky planetary impacts).
+
+### Planet-Specific Modules & Milestones
+- [ ] **D1 — Oblate Surface + Physical BRDFs:** ray–oblate-spheroid intersection (fast rotators: Saturn/Jupiter), Hapke / Oren–Nayar regolith BRDF (Moon/Mars/Mercury), Fresnel ocean specular glint (Earth/ocean worlds), and procedural/DEM spherical terrain, polar ice & lava fissures.
+- [ ] **D2 — Spherical-Shell Atmosphere & Planetary Rings:** analytic radial exponential shell + 2D/3D spherical cloud-deck map (avoids wasting Cartesian voxels on vacuum/rock) feeding the shared Woodcock/single+multi-scatter RT loop for Rayleigh/Mie twilight, sunsets, and shadowed icy ring planes.
+- [ ] **D3 — Solid/Rock/Ice SPH Physics (`Tillotson` / Mie–Grüneisen EOS):** Earth–Theia Moon-forming giant impacts, rocky-planet tidal disruption, and AU-scale protoplanetary / shepherd-moon ring dynamics on the existing LBVH+SPH solver.
+- [ ] **D4 — Molecular Opacity JWST Exoplanet Tier (optional):** correlated-$k$ / line opacities ($\mathrm{H_2O}, \mathrm{CO_2}, \mathrm{CH_4}, \mathrm{CO}, \mathrm{Na/K}$) on `atome-mc-cuda` for synthetic transmission spectra benchmarked against `petitRADTRANS` / `POSEIDON`.
 
 ---
 

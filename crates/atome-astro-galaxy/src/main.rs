@@ -214,6 +214,7 @@ struct CliOptions {
     fov: f64,
     fov_set: bool,
     exposure: f64,
+    hii_scale: f64,
     tonemap: ToneMapMode,
     volrt_preset: Option<VolRtGridPreset>,
     layers: LayerFlags,
@@ -250,6 +251,7 @@ impl Default for CliOptions {
             fov: cam.fov_y_rad,
             fov_set: false,
             exposure: cam.exposure,
+            hii_scale: cam.hii_scale,
             tonemap: ToneMapMode::LuptonAsinh,
             volrt_preset: None,
             layers: LayerFlags {
@@ -521,43 +523,46 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         }
         Mode::Spiral | Mode::GrandDesign => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 31.0;
+                opts.cam_dist = 27.5;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 1.24;
+                opts.cam_el = 1.32;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.66;
+            }
+            opts.hii_scale = 1.0;
+        }
+        Mode::Sombrero => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 34.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.105;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.60;
+            }
+            opts.hii_scale = 0.06;
+        }
+        Mode::Antennae => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 34.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.15;
             }
             if !opts.fov_set {
                 opts.fov = 0.68;
             }
-        }
-        Mode::Sombrero => {
-            if !opts.cam_dist_set {
-                opts.cam_dist = 46.0;
-            }
-            if !opts.cam_el_set {
-                opts.cam_el = 0.095;
-            }
-            if !opts.fov_set {
-                opts.fov = 0.62;
-            }
-        }
-        Mode::Antennae => {
-            if !opts.cam_dist_set {
-                opts.cam_dist = 38.0;
-            }
-            if !opts.cam_el_set {
-                opts.cam_el = 1.18;
-            }
-            if !opts.fov_set {
-                opts.fov = 0.70;
-            }
             if !opts.dt_set {
-                opts.dt = 0.055;
+                opts.dt = 0.090;
             }
+            opts.hii_scale = 1.55;
         }
         Mode::Cartwheel => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 23.5;
+                opts.cam_dist = 23.0;
             }
             if !opts.cam_el_set {
                 opts.cam_el = 1.18;
@@ -568,6 +573,7 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
             if !opts.dt_set {
                 opts.dt = 0.025;
             }
+            opts.hii_scale = 1.15;
         }
         Mode::Parity
         | Mode::LbvhSphParity
@@ -1087,6 +1093,7 @@ fn render_and_record_frame(
         exposure: opts.exposure,
         show_dark_matter: opts.layers.show_dm,
         show_background: !opts.layers.no_bg,
+        hii_scale: opts.hii_scale,
     };
 
     let can_resume = opts.exec.resume
@@ -1537,6 +1544,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         exposure: opts.exposure,
         show_dark_matter: opts.layers.show_dm,
         show_background: !opts.layers.no_bg,
+        hii_scale: opts.hii_scale,
     };
     let tile_h = opts
         .tile_height
@@ -1979,6 +1987,7 @@ fn run_volrt_parity() -> Result<(), String> {
         exposure: 1.0,
         show_dark_matter: false,
         show_background: false,
+        hii_scale: 1.0,
     };
     let (nr, _nt) = atome_astro_galaxy::volrt::render_volrt_tile_raw(
         &nested,
@@ -2272,6 +2281,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             exposure: 1.0,
             show_dark_matter: false,
             show_background: false,
+            hii_scale: 1.0,
         };
         let tr = Instant::now();
         let _ = render_volrt_tile_raw(&grid, &cam, 0, cam.height, seed);
@@ -2311,6 +2321,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             exposure: 1.0,
             show_dark_matter: false,
             show_background: true,
+            hii_scale: 1.0,
         };
         let t0 = Instant::now();
         let _ = render_galaxy_hubble_hdr(&s, &cam, seed).map_err(|e| e.to_string())?;
@@ -2451,6 +2462,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             exposure: 1.0,
             show_dark_matter: false,
             show_background: true,
+            hii_scale: 1.0,
         };
         for (pname, preset) in [
             ("volrt_standard_1080p", VolRtGridPreset::Standard),

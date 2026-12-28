@@ -1251,6 +1251,7 @@ mod tests {
             exposure: 1.0,
             show_dark_matter: false,
             show_background: true,
+            hii_scale: 1.0,
         };
         let full = render_galaxy_hubble_hdr(&state, &cam, 42)?;
         let top = render_galaxy_hubble_tile(&state, &cam, 42, 0, 32)?;
