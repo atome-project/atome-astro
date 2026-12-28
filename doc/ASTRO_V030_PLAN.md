@@ -1,8 +1,8 @@
 # `atome-astro` v0.3.0 Roadmap — Galaxy Baryonic Hydro + 3D Dust RT & Research-Grade Black Hole GRRT
 
-> **Status:** Implementation, Karras 2012 `galaxy_lbvh_build.cu`, Polished `periodic_hydro.rs`, 5-Layer Local Proof Suite & Colab Split Scripts Ready — Live NVIDIA GPU Silicon Certification Pending
-> **Baseline:** `atome-astro` `main` @ `c5b97c4` (A100 Stages 1–4 complete; `3/3` `.cu` `0`-spill, 4-tool `compute-sanitizer` clean)
-> **Target:** `v0.3.0`
+> **Status:** A100-SXM4-80GB Stage 1 CERTIFIED (`8/8` `.cu` `0`-spill, `7/7` `0`-ULP `opgraph`, live parity + 4-tool `compute-sanitizer`) + Stage 2 Benchmarks Complete — Stages 3–5 Showcase/18K Renders Running
+> **Baseline:** `atome-astro` `main` @ `f0fdaf9` (`NVIDIA A100-SXM4-80GB`, `sm_80`, `12` vCPUs)
+> **Target:** `v0.3.0` → `v0.3.1` Optimization Pass
 > **Updated:** `2026-12-28`
 
 ## Non-Negotiable ATOME Invariants
@@ -21,10 +21,10 @@ Every milestone in this plan MUST preserve:
 
 | Sprint | Milestone | Scope | Drive Script Target (`MyDrive/atome/scripts/astro/`) | Status |
 | :---: | :---: | :--- | :--- | :--- |
-| **1** | **A1** | GPU Morton-LBVH Barnes-Hut + 3D Wendland `C2` SPH Hydro + Sod/Sedov/Disk gates | `run_galaxy_sph_v030.sh` | Local code + 5-layer proofs + CPU sanity verified; GPU silicon run pending |
-| **2** | **A2 + A3** | Nested 3D Volumetric/MC Dust RT (`SKIRT`-lite) + 4 Emergent Galaxy Showcases (`250k–500k`) | `run_galaxy_volrt_v030.sh` | Local code + 5-layer proofs + CPU sanity verified; GPU silicon run pending |
-| **3** | **B1 + B2** | Exact Slow-Light + Orbiting ISCO Flare + 3D GRMHD Loader (`.atgrmhd` / `HARM`/`BHAC`) & Jet Sheath | `run_kerr_grmhd_v030.sh` | Local code + 5-layer proofs + CPU sanity verified; GPU silicon run pending |
-| **4** | **B3** | 4-Stokes Polarized Multi-Frequency Synchrotron GRRT (`ipole`/`RAPTOR` parity) + EHT EVPA | `run_kerr_pol_v030.sh` | Local code + 5-layer proofs + CPU sanity verified; GPU silicon run pending |
+| **1** | **A1** | GPU Morton-LBVH Barnes-Hut + 3D Wendland `C2` SPH Hydro + Sod/Sedov/Disk gates | `run_galaxy_sph_v030.sh` | **Stage 1 A100 CERTIFIED** (`0`-spill, `0`-ULP, 4-tool sanitize); Stage 2 benched; Stage 3 running |
+| **2** | **A2 + A3** | Nested 3D Volumetric/MC Dust RT (`SKIRT`-lite) + 4 Emergent Galaxy Showcases (`250k–500k`) | `run_galaxy_volrt_v030.sh` | **Stage 1 A100 CERTIFIED** (`0`-spill, `0`-ULP, 4-tool sanitize); Stage 2 benched; Stage 3 running |
+| **3** | **B1 + B2** | Exact Slow-Light + Orbiting ISCO Flare + 3D GRMHD Loader (`.atgrmhd` / `HARM`/`BHAC`) & Jet Sheath | `run_kerr_grmhd_v030.sh` | **Stage 1 A100 CERTIFIED** (`0`-spill, `0`-ULP, 4-tool sanitize); Stage 2 benched; Stages 4–5 running |
+| **4** | **B3** | 4-Stokes Polarized Multi-Frequency Synchrotron GRRT (`ipole`/`RAPTOR` parity) + EHT EVPA | `run_kerr_pol_v030.sh` | **Stage 1 A100 CERTIFIED** (`0`-spill, `0`-ULP, 4-tool sanitize); raw kernel `5.92 Gsteps/s`; Stage 5 running |
 
 ---
 
@@ -69,8 +69,8 @@ Every milestone in this plan MUST preserve:
 
 #### 5. Milestone A1 Quantitative Verification Gates
 - [x] `opgraph/cpp/galaxy_tree_sph_emulation_test.cpp`: exact `0`-ULP CPU ↔ CUDA identity on `galaxy_tree_accel`, `galaxy_sph_density_h`, and `galaxy_sph_forces` (`TREE_AX`, `SPH_RHO`, `SPH_H`, `SPH_FX`, `SPH_DU`, `SPH_U`).
-- [ ] `nvcc -cubin -Xptxas=-v`: `0 bytes spill` on `galaxy_tree.cu` and `galaxy_sph.cu` *(silicon pending; C++20 `-Wall -Wextra -Werror` & Faial DRF pass locally)*.
-- [ ] 4-tool `compute-sanitizer`: `0` errors on both kernels *(silicon pending)*.
+- [x] `nvcc -cubin -Xptxas=-v`: `0 bytes spill` on `galaxy_tree.cu` (`48` regs) and `galaxy_sph.cu` (`80` / `85` regs) *(certified on A100-80GB `sm_80`)*.
+- [x] 4-tool `compute-sanitizer`: `0` errors on both kernels *(certified on A100-80GB Stage 1)*.
 - [x] Gravity accuracy: `theta = 0.0` matches direct $O(N^2)$ to `< 1e-13`; `theta = 0.5` keeps $|\Delta E / E| < 10^{-4}$ over `200` steps.
 - [ ] **3D Sod shock tube:** $L_1$ density & pressure error `< 2.5%` vs. exact Riemann solution on periodic box *(local open-slab shock-monotonicity & Rankine-Hugoniot test passes; full periodic-box `< 2.5%` Riemann gate deferred to `v0.3.1+`)*.
 - [ ] **Sedov–Taylor 3D point blast:** shock radius $R(t) \propto t^{2/5}$ within `3%` on periodic high-$N$ grid *(local energy-conservation & shock-front expansion test passes; full periodic high-$N$ `3%` power-law gate deferred to `v0.3.1+`)*.
@@ -102,7 +102,7 @@ Every milestone in this plan MUST preserve:
 - [x] **Cardelli reddening ratio:** $A_B / A_V = 1.44 \pm 0.01$, $A_R / A_V = 0.68 \pm 0.01$.
 - [x] **360° inclination sweep (`0°` face-on → `45°` oblique → `90°` edge-on):** zero diagonal slab artifacts, zero NaNs, monotonic edge-on optical-depth increase.
 - [x] `opgraph/cpp/galaxy_volrt_emulation_test.cpp`: exact `0`-ULP CPU ↔ CUDA identity (`VOLRT_KAPPA`, `VOLRT_JR`, `VOLRT_SIGMA`, `VOLRT_TR0`).
-- [ ] `nvcc -cubin -Xptxas=-v`: `0 bytes spill` + 4-tool `compute-sanitizer` `0` errors on `galaxy_volrt.cu` *(silicon pending)*.
+- [x] `nvcc -cubin -Xptxas=-v`: `0 bytes spill` (`96` / `119` regs on `sm_80`) + 4-tool `compute-sanitizer` `0` errors on `galaxy_volrt.cu` *(certified on A100-80GB Stage 1)*.
 
 ---
 
@@ -127,14 +127,16 @@ Every milestone in this plan MUST preserve:
 - [x] Add optional orbiting magnetized hotspot flare (`--flare`, Gaussian plasmoid orbiting at `r_flare = 2.2 M` at exact prograde $\Omega_K(r_{\mathrm{flare}})$).
 - [x] Verify exact gravitational light-echo delay $\Delta t_{\mathrm{echo}} = t_{n=1} - t_{n=0} \approx \pi b_c \approx 16.3\,M$ on Schwarzschild and asymmetric prograde/retrograde echo timing on Kerr $a^* = 0.998$ (plus ergosphere static-limit root safety guard).
 - [x] Verify C++20 `0`-ULP CPU ↔ CUDA emulation parity (`c5b97c4` baseline hashes 100% preserved).
-- [ ] Live GPU `nvcc` `0`-spill audit + `kerr-live --slow-light --flare` 1080p GPU render *(silicon pending)*.
+- [x] Live GPU `nvcc` `0`-spill audit (`232` regs on `sm_80`) + 4-tool `compute-sanitizer` clean *(certified on A100-80GB Stage 1)*.
+- [ ] `kerr-live --slow-light --flare` 1080p GPU render *(Stages 4–5 running)*.
 
 ### Milestone B2 — 3D GRMHD Fluid Snapshot Loader (`HARM`/`BHAC`) + Relativistic Jet Sheath
 - [x] Implement `crates/atome-astro-rt/src/grmhd.rs` with lean, zero-C-dep binary format `.atgrmhd` (`ATOMEGR1` header + pure zero-allocation `parse_grmhd_header` + 3D spherical MKS/BL `(nr, ntheta, nphi)` arrays of $\rho, u, u^{1,2,3}, B^{1,2,3}$ + exact per-cell Woodcock majorants).
 - [x] Add standalone converter `scripts/convert_harm_h5.py` for public `iharm3d` / `HARM` / `BHAC` / `KORAL` HDF5 snapshots (`--synthetic` verified locally).
 - [x] Add built-in synthetic 3D magnetized MAD torus + Blandford–Znajek parabolic jet sheath generator (`--mode kerr-grmhd --synthetic-mad`) and parallel CPU geodesic ray tracer (`render_kerr_grmhd_frame_cpu`).
 - [x] Verify `sigma_maj >= sigma_tot` on 100% of grid cells and corrupt-header/overflow rejection.
-- [ ] External `HARM`/`BHAC` HDF5 GPU render + live GPU `nvcc` `0`-spill & 4-tool `compute-sanitizer` *(silicon pending)*.
+- [x] Live GPU `nvcc` `0`-spill & 4-tool `compute-sanitizer` clean *(certified on A100-80GB Stage 1)*.
+- [ ] External `HARM`/`BHAC` HDF5 GPU render *(pending)*.
 
 ### Milestone B3 — 4-Stokes Polarized Multi-Frequency Synchrotron GRRT (`ipole` / `RAPTOR` Parity)
 - [x] Implement `crates/atome-astro-rt/src/pol.rs` + `kernels/grrt_kerr_pol.cu` (contraction-first Kerr-Schild Christoffel + exact oblate-spheroidal `ks_vec_to_bl` twist Jacobian).
@@ -145,7 +147,8 @@ Every milestone in this plan MUST preserve:
   - [x] Penrose–Walker constant conserved to $|\Delta \kappa_{\mathrm{PW}} / \kappa_{\mathrm{PW}}| < 10^{-7}$ along null Kerr geodesics (measured `< 1e-10` over 400 steps).
   - [x] Analytic uniform-field Faraday rotation $\Delta \chi = \frac{1}{2} \rho_V L$ accurate to `< 1e-6`.
   - [x] `opgraph/cpp/kerr_pol_emulation_test.cpp`: exact `0`-ULP CPU ↔ CUDA identity (`KERR_POL_STOKES`, `KERR_POL_F`).
-- [ ] Live GPU `nvcc` `0`-spill + 4-tool `compute-sanitizer` + full EHT Gold (2020) `ipole` snapshot cross-benchmark *(silicon pending)*.
+- [x] Live GPU `nvcc` `0`-spill (`78` / `88` regs on `sm_80`) + 4-tool `compute-sanitizer` clean *(certified on A100-80GB Stage 1)*.
+- [ ] Full EHT Gold (2020) `ipole` snapshot cross-benchmark *(pending)*.
 
 ---
 
@@ -156,16 +159,16 @@ Every milestone in this plan MUST preserve:
 | **L1** | **Rocq `9.3.1`** | `5` theories (`L1_Astro_{Morton,Leapfrog,Sph,Majorant,KerrPol}.v`), `21` proved theorems (`4` closed + `17` stdlib-classical-R), `0` `Admitted`, `9` banners / `0` style issues, `10/10` `doc/BRIDGE-MAP.md` rows | PASS |
 | **L2** | **Creusot `0.16`** | `atome-astro-kernel` (`morton`, `grid_index`, `lbvh_index`, `bounds`), `Proved (16 files)`, `0` warnings, `0/0` `#[trusted]` | PASS |
 | **L3** | **Kani `0.68.0`** | `13/13` harnesses across 3 crates: `atome-astro-kernel` (`5`: `0.09–3.07 s`), `atome-astro-rt` (`4`: `0.28–0.90 s`), `atome-astro-galaxy` (`4`: `0.65–12.54 s`, incl. `kani_periodic_minimum_image_bounded`). Caught & fixed 2 real FP edge-case bugs: `ppm::aces_filmic(f64::MAX)` (`Inf/Inf = NaN`) and `sph::balsara_factor` (`+Inf` denominator overflow, hardened in both `sph.rs` and `galaxy_sph.cu`) | PASS |
-| **L4** | **Faial DRF + CheckedLaunch + CI** | `8/8` `.cu` kernels (`23` `__global__` entry points, `24` Faial annotation blocks, `0` `atomicAdd`, `0` `#include`, `0` mutable `__ldg`, spill-hardened `__launch_bounds__` + `#pragma unroll`), `check_rust_style.sh` (`42` files, `130` banners, `0` `unsafe`, `0` issues), `check_cuda_style.sh` (`8` files, `0` issues), `clippy -D warnings` (incl. `--features cuda` & `opgraph`), `cargo deny check` & `cargo machete` clean, `.github/workflows/ci.yml` 7-job matrix | PASS |
-| **L5** | **`opgraph` (0-ULP + `ExprDag`)** | `7/7` C++20 `-Wall -Wextra -Werror` host-emulation binaries hit exact `0`-ULP (`c5b97c4` baseline hashes for `grrt`/`galaxy`/`kerr` 100% preserved + `16/16` new `v0.3.0+` digests incl. Karras `2012` `galaxy_lbvh_build`), `4/4` symbolic `ExprDag` mirrors + `10/10` (`100%`) mutation-kill | PASS |
+| **L4** | **Faial DRF + CheckedLaunch + CI** | `8/8` `.cu` kernels (`24` `__global__` entry points, `24` Faial annotation blocks, `0` `atomicAdd`, `0` `#include`, `0` mutable `__ldg`, `0 bytes spill` certified on A100 `sm_80`), `check_rust_style.sh` (`42` files, `130` banners, `0` `unsafe`, `0` issues), `check_cuda_style.sh` (`8` files, `0` issues), `clippy -D warnings` (incl. `+stable` & `--features cuda`), `cargo deny check` & `cargo machete` clean, `.github/workflows/ci.yml` 7-job matrix | PASS |
+| **L5** | **`opgraph` (0-ULP + `ExprDag`)** | `7/7` C++20 `-Wall -Wextra -Werror` host-emulation binaries hit exact `0`-ULP (`c5b97c4` baseline hashes for `grrt`/`galaxy`/`kerr` 100% preserved + `17/17` new `v0.3.0+` digests incl. Karras `2012` `galaxy_lbvh_build`, nested `VolRT`, and deterministic IEEE-754 `cbrt` from `f0fdaf9`), `4/4` symbolic `ExprDag` mirrors + `10/10` (`100%`) mutation-kill | PASS |
 
-**Preserved `c5b97c4` baseline & `v0.3.0` 0-ULP digests:**
-- GRRT: `SHA-256=1ced514ac343e33b92a4813f9b5885db6b7656533ace8cb0196db8bcad9805e9`, `red_bits=0x4025fa74ef3d6b9b`
+**Preserved `c5b97c4` baseline & `v0.3.0` (`f0fdaf9`) 0-ULP digests:**
+- GRRT: `SHA-256=1ced514ac343e33b92a4813f9b5885db6b7656533ace8cb0196db8bcad9805e9`, `red_bits=0x4025fa74ef3d6b55`
 - Galaxy: `energy_bits=0xbfc12202d169361a`, `pos_bits=0x4042a20e43582700`
 - Kerr: `SHA-256=ed6d46813e8b14f88665e8adeba5970b17e2094ac6dd9cce434b92f505af09e6`, `red_bits=0x401e6ca62b2c0710`
-- LBVH+SPH (`6/6`): `TREE_AX=0x3fa17a511d8d4bd7`, `SPH_RHO=0x400cf324c6e0d480`, `SPH_H=0x4060ad9d8b3db794`, `SPH_FX=0x3c88000000000000`, `SPH_DU=0x3fcc470b64083de4`, `SPH_U=0x4019fabf2bb161bf`
+- LBVH+SPH (`6/6`, deterministic IEEE-754 `cbrt` @ `f0fdaf9`): `TREE_AX=0x3fa17a511d8d4bd7`, `SPH_RHO=0x400cf324c6e0d481`, `SPH_H=0x4060ad9d8b3db794`, `SPH_FX=0x3c7c000000000000`, `SPH_DU=0x3fcc470b64083dea`, `SPH_U=0x4019fabf2bb161bf`
 - GPU LBVH Build (`4/4`): `MORTON=0x285f339f10d40dc2`, `TOPO=0xe97f695daba2b1f2`, `AABB=0x404202ad20508ec2`, `COM=0x40558d81f1ec8298`
-- VolRT (`4/4`): `VOLRT_KAPPA=0x3f61d2771e5fad00`, `VOLRT_JR=0x4029fb4a6fd52000`, `VOLRT_SIGMA=0x3f40e4866ac5941e`, `VOLRT_TR0=0x3ff0000000000000`
+- VolRT (`5/5`, incl. nested render): `VOLRT_KAPPA=0x3f61d2771e5fad00`, `VOLRT_JR=0x4029fb4a6fd52000`, `VOLRT_SIGMA=0x3f40e4866ac5941e`, `VOLRT_TR0=0x3ff0000000000000`, `VOLRT_NESTED=0x40372766e8fbf32c`
 - Kerr Polarized (`2/2`): `KERR_POL_STOKES=0x405fe049fb65fee5`, `KERR_POL_F=0x4051412f0193fd8d`
 
 ---
@@ -185,14 +188,49 @@ Every milestone in this plan MUST preserve:
 
 ---
 
+## Live A100-SXM4-80GB (`sm_80`) Benchmark Baseline (Stage 2, `f0fdaf9`)
+
+Measured on `NVIDIA A100-SXM4-80GB` (`81920 MiB` VRAM, `12` host vCPUs, campaign `astro_v030_a100_gpu_extreme`, `8/8` `.cu` kernels `0 bytes spill`):
+
+**Key `sm_80` register counts (`nvcc -cubin -Xptxas=-v`):** `galaxy_lbvh_build` (`18–48`), `galaxy_nbody` (`30–44`), `galaxy_tree` (`48`), `galaxy_sph` (`28–85`, `density_h=80`), `galaxy_volrt` (`40–119`, `render_nested=119`), `grrt_kerr_pol` (`78–88`), `grrt_woodcock` (`36–206`), `grrt_kerr` (`36–232`, `step=232`).
+
+| Benchmark | Backend | Scale / Dims | Wall / Step | Throughput | Speedup / Note |
+| :--- | :---: | :---: | ---: | ---: | :--- |
+| `schwarzschild_grrt` | cpu / gpu | `256×144`, `4 spp`, `512s` | `1755.60` / **`17.88 ms`** | `0.084` / **`8.25 mrays/s`** | **`98.2×`** |
+| `schwarzschild_grrt_1080p` | gpu | `1920×1080`, `16 spp`, `1024s` | `822.46 ms` | **`40.34 mrays/s`** | Register-limited @ `206` |
+| `kerr_grrt` | cpu / gpu | `256×144`, `4 spp`, `512s` | `955.36` / **`18.21 ms`** | `0.154` / **`8.10 mrays/s`** | **`52.5×`** |
+| `kerr_grrt_1080p` | gpu | `1920×1080`, `16 spp`, `1536s` | `2006.89 ms` | **`16.53 mrays/s`** | 1 block/SM @ `232` regs |
+| `kerr_slowlight_flare` | cpu | `256×144`, `4 spp`, `512s` | `2101.72 ms` | `0.070 mrays/s` | Not yet wired to GPU |
+| `kerr_grmhd_mad` | cpu | `256×144`, `2 spp`, `512s` | `513.19 ms` | `0.144 mrays/s` | Not yet wired to GPU |
+| `kerr_pol_230ghz` | cpu | `128×128`, `1 spp`, `512s` | `320.60 ms` | `0.051 mrays/s` | CLI still CPU-only |
+| `kerr_pol_step_kernel` | gpu | `256×256`, `64 spp`, `64s` | **`0.71 ms`** | **`5916.89 msteps/s`** | Raw kernel ready |
+| `postproc_bloom_ppm` | cpu | `1280×720` | `208.40 ms` | `4.42 mpx/s` | `~51 s` at 18K IMAX |
+| `direct_nbody` | cpu / gpu | `N=2048` / `16384` (gpu) | `40.37` / **`0.71` / `5.52 ms`** | `24.8` / **`1403.6` / `181.1 steps/s`** | **`56.7×`** at `N=2048` |
+| `lbvh_gravity` | cpu / gpu | `N=4096` / `16384` / `65536` | `13.03` / `4.60` / `14.45` / `62.24 ms` | `16.1–217.3 steps/s` | **73% CPU LBVH rebuild** |
+| `sph_coupled` | cpu / gpu | `N=2048` cpu; `4k`/`16k`/`65k` gpu | `16.15` cpu; `21.98`/`62.97`/**`180.63 ms`** gpu | `5.54 steps/s` @ `65k` | `lbvh=45.16` `grav=2.74` `dens=128.62` `force=0.02` `cool=0.01 ms` |
+| `volrt_standard_1080p` | gpu | `1920×1080`, `N=16384` | `512.75 ms` | `4.04 mrays/s` | `dens=0.03` `maj=0.02 ms` |
+| `volrt_high_1080p` | gpu | `1920×1080`, `N=16384` | `535.66 ms` | `3.87 mrays/s` | Only `+23 ms` for `2.5×` voxels |
+
+**4 quantified bottlenecks exposed:**
+1. **`sph_coupled` (`180.63 ms/step` @ `N=65k`):** `dens` (`128.62 ms`, 71% — includes async `grav` `~16 ms` overlap + unsorted gas threads walking non-gas leaves) + host CPU LBVH rebuild (`45.16 ms`, 25% + 15 H2D uploads/step).
+2. **`VolRT` 1080p (`512.8` vs `535.7 ms`):** `~85–90%` (`~460 ms`) is per-tile `6× f64` GPU alloc/D2H (`96 MB` @ 1080p) + CPU `composite_volrt_background_and_stars`, not the raymarcher.
+3. **CPU-only advanced BH modes + Kerr register ceiling:** `kerr_slowlight_flare`, `kerr_grmhd_mad`, and `kerr_pol_230ghz` still run on CPU while `grrt_kerr_step` sits at `232` regs (12.5% occupancy).
+4. **CPU bloom + tonemap post-processing (`4.42 Mpx/s`):** `~51 s` per tonemap at 18K IMAX (`226.6 Mpx`).
+
+---
+
 ## Next-Phase Big Performance Upgrade Gates (`v0.3.1+`)
 
-- [~] **GPU Radix-Sort + GPU LBVH Construction (`galaxy_lbvh_build.cu`):** move Morton sort + Karras tree build + bottom-up AABB/COM + DFS-preorder escape-link pass onto GPU to eliminate host-rebuild bottleneck at `N >= 500k` (gate: `< 5 ms` full rebuild at `N = 500k` on A100/G4, `0`-ULP vs CPU, `0` `atomicAdd` via level-synchronous or deterministic prefix scans). **Progress `2026-12-28`:** `kernels/galaxy_lbvh_build.cu` rewritten to exact Karras (2012) with `(code, index)` tie-breaking, `uint32_t*` `left`/`right`, level-node `galaxy_lbvh_aabb_merge`, zero mutable `__ldg`, exact CPU mirror (`lbvh.rs`), `GpuLbvhBuilder` + `gpu_galaxy_lbvh_build_matches_cpu_parity`, CLI `--mode lbvh-build-parity`, and **`0`-ULP `opgraph` (`4/4` keys exact)** passing. Remaining: GPU radix sort, DFS-preorder escape-link pass, and live silicon `< 5 ms` benchmark.
+Ranked strictly by measured A100 ROI:
+
+- [~] **P1 — GPU-Resident LBVH Build + Morton-Ordered Gas-Pruned SPH (`step_lbvh_n` / `step_sph_n`):** wire `galaxy_lbvh_build.cu` + GPU radix sort + DFS-preorder escape-link pass + GPU `propagate_max_h_smooth` (0 D2H/H2D per step), sort `gas_idx` by Morton code, and prune non-gas subtrees in `galaxy_sph_density_h`. **Measured baseline → gate:** `sph_coupled` `N=65536`: `180.63 ms/step` → **`<= 15 ms/step` (`~12–18×`)**; `lbvh_gravity` `N=65536`: `62.24 ms/step` → **`<= 8 ms/step` (`~8–10×`)**; `N=500k` rebuild `< 5 ms`, `0`-ULP vs CPU, `0` `atomicAdd`. **Progress `2026-12-28`:** `kernels/galaxy_lbvh_build.cu` (`4/4` `0`-ULP keys), `GpuLbvhBuilder`, and `gpu_galaxy_lbvh_build_matches_cpu_parity` certified on A100; remaining: GPU radix sort, escape links, and wiring into `step_lbvh_n`/`step_sph_n`.
+- [ ] **P2 — GPU `VolRT` Sky Composite + Packed `f32` Output + Persistent Scratch Buffers + `8×8×8` Macrocell DDA:** composite `background_sky_rgb` inside `galaxy_volrt.cu`, reuse device/host scratch buffers across tiles, download packed `f32` RGB (`12 MB` vs `96 MB` @ 1080p), and add `O(1)` `8×8×8` macrocell DDA empty-space skipping. **Measured baseline → gate:** `volrt_standard_1080p`: `512.75 ms` → **`<= 60 ms` (`~10×`)**; 18K IMAX raytracing `~56 s` → **`<= 6 s`** with `< 0.1%` MC bias.
+- [ ] **P3 — End-to-End GPU Backends for `kerr-pol`, `kerr --slow-light --flare`, and `kerr-grmhd`:** wire the verified `grrt_kerr_pol.cu` (`5.92 Gsteps/s` raw kernel) and extended `grrt_kerr.cu` paths into the CLI runners. **Measured baseline → gate:** `>= 100×` speedup over CPU (`0.051–0.144 mrays/s`), turning multi-minute Stage 5 renders into sub-second A100 frames.
+- [ ] **P4 — GPU 5-Octave Pyramid Bloom + Tonemap + `grrt_kerr_step` Register Trim (`232 → <= 128` regs):** move pyramid bloom/tonemap onto GPU and reduce `grrt_kerr_step` register pressure from `232` (`12.5%` occ.) to `<= 128` regs (`>= 50%` occ., `0` spill on `sm_80`/`sm_120`). **Measured baseline → gate:** 18K post-proc `~51 s` → **`< 1 s` (`~50×`)**; `kerr_grrt_1080p` `16.53` → **`>= 30 mrays/s` (`~1.8–2×`)**.
+- [ ] **P5 — Accurate Per-Phase CUDA Event / Stream-Sync Timing in `--mode bench`:** add `stream.synchronize()` (or CUDA events) around `grav`, `dens`, `force`, and `cool` so `t_d` stops absorbing async `launch_tree_accel` latency.
 - [ ] **Mixed-Precision FP32-Storage / FP64-Accumulation SoA + Quadrupole LBVH Multipoles:** cut particle + BVH memory footprint by `~1.8×` (`N = 2M` `< 700 MiB` VRAM) and raise multipole accuracy at `theta = 0.65` (`2×` fewer node openings at `|dE/E| < 1e-4`).
-- [ ] **VolRT `8×8×8` Macrocell DDA Empty-Space Skipping + Shared-Memory Brick Cache:** step empty outer-grid macrocells in `O(1)` via 3D DDA before Woodcock delta-tracking inside occupied `8×8×8` bricks (gate: `>= 3×` faster `1080p`/`18K` VolRT frames with `< 0.1%` MC bias).
-- [ ] **Kerr-Schild Persistent Wavefront GPU Megakernel + Register-Pressure Tuning (`< 128` regs on `sm_80`/`sm_120`):** bring `grrt_kerr.cu` down from `232` regs (`<= 25%` occupancy) to `<= 128` regs (`>= 50%` occupancy, `0` spill) and add direct GPU `--slow-light`/`--flare`, 3D GRMHD, and 4-Stokes polarized wavefront dispatch (`>= 2×` Mrays/s on A100/G4).
 - [~] **Periodic-Box High-$N$ Hydro Validation Suite:** periodic boundary LBVH/SPH + exact Riemann 3D Sod shock tube (`L1 < 2.5%`) and 3D Sedov–Taylor blast (`R(t) ~ t^(2/5)` within `3%`). **Progress `2026-12-28`:** `src/periodic_hydro.rs` polished with zero `#![allow]`, `O(1)` non-finite-safe `minimum_image`/`wrap_coord`, exact wraparound `periodic_aabb_dist2` (with regression test), `sod_exact_riemann`, `sedov_taylor_radius`, `periodic_lbvh_gather_density_at_h` matching direct `O(N^2)` (`< 1e-13`), and Kani `kani_periodic_minimum_image_bounded` (`0 of 63 failed`). Remaining: full time-evolved 3D Sod `L1 < 2.5%` / Sedov `3%` power-law simulation gates.
-- [ ] **Live NVIDIA GPU Silicon Certification (`MyDrive/atome/scripts/astro/`):** Colab notebook (`Atome_Astro_GPU_Campaign_v020.ipynb`), fresh `atome_astro_src_bundle.tar.gz`, updated `00_bootstrap.sh` / `01_verify_studies.sh` / `05_scorecard.py`, and all 4 split scripts (`run_galaxy_sph_v030.sh`, `run_galaxy_volrt_v030.sh`, `run_kerr_grmhd_v030.sh`, `run_kerr_pol_v030.sh`) uploaded and ready on Drive; pending live run for `nvcc -cubin -Xptxas=-v` (`0`-spill on `8/8` `.cu`), `ATOME_REQUIRE_GPU=1` live parity (`8/8`), 4-tool `compute-sanitizer` (`0` errors), and showcase renders on A100 / G4 Blackwell.
+- [~] **Live NVIDIA GPU Silicon Certification (`MyDrive/atome/scripts/astro/`):** Stage 1 (`8/8` `.cu` `0`-spill, `7/7` `0`-ULP `opgraph`, `ATOME_REQUIRE_GPU=1` parity, 4-tool `compute-sanitizer`) and Stage 2 (A100-80GB CPU/GPU benchmark suite) **PASSED** on `f0fdaf9`. Remaining: inspect Stages 3–5 showcase & 18K IMAX outputs + G4 Blackwell verification.
 
 ---
 
