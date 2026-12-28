@@ -77,6 +77,41 @@ pub fn balsara_factor(div_v: f64, curl_mag: f64, cs: f64, h: f64) -> f64 {
     }
 }
 
+/// Deterministic positive IEEE-754 cube root (bit-exact across Rust, C++, CUDA).
+///
+/// Uses bit-level exponent splitting (`e = 3q + r`, `r in {0, 1, 2}`), a
+/// quadratic seed on `[1, 8)`, and 6 Newton-Raphson iterations with zero
+/// platform `libm::cbrt` dependency.
+#[inline]
+#[must_use]
+pub fn deterministic_cbrt_pos(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    let mut bits = x.to_bits();
+    let mut exp_raw = i32::try_from((bits >> 52) & 0x7FF).unwrap_or(0);
+    let mut exp_bias = 0_i32;
+    if exp_raw == 0 {
+        let scaled = x * 18_014_398_509_481_984.0;
+        bits = scaled.to_bits();
+        exp_raw = i32::try_from((bits >> 52) & 0x7FF).unwrap_or(0);
+        exp_bias = -54;
+    }
+    let mant_bits = bits & 0x000F_FFFF_FFFF_FFFF_u64;
+    let e = exp_raw - 1023 + exp_bias;
+    let q = e.div_euclid(3);
+    let r = e.rem_euclid(3);
+    let y_exp = u64::try_from(1023 + r).unwrap_or(1023);
+    let y = f64::from_bits((y_exp << 52) | mant_bits);
+    let seed = 0.503 + y * (0.402 - 0.025 * y);
+    let g_exp = u64::try_from(1023 + q).unwrap_or(1023);
+    let mut g = f64::from_bits(g_exp << 52) * seed;
+    for _ in 0..6_u32 {
+        g = (2.0 * g + x / (g * g)) / 3.0;
+    }
+    g
+}
+
 /// Computes an initial scale-aware smoothing-length guess from the root AABB.
 fn initial_h_guess(tree: &FlatLbvH, n_gas: usize, h_min: f64) -> f64 {
     let sx = tree.aabb_max_x.first().copied().unwrap_or(1.0)
@@ -87,7 +122,7 @@ fn initial_h_guess(tree: &FlatLbvH, n_gas: usize, h_min: f64) -> f64 {
         - tree.aabb_min_z.first().copied().unwrap_or(0.0);
     let span = sx.max(sy).max(sz).max(h_min);
     let n_f = usize_to_f64(n_gas.max(1));
-    (span / n_f.cbrt() * 1.5).max(h_min)
+    (span / deterministic_cbrt_pos(n_f) * 1.5).max(h_min)
 }
 
 /// Lossless/deterministic `usize` -> `f64` helper without `as` casts.
@@ -315,7 +350,7 @@ pub fn compute_sph_density_h(
             if err < 0.25 {
                 break;
             }
-            let ratio = (target_ngb / n_eff).cbrt().clamp(0.5, 2.0);
+            let ratio = deterministic_cbrt_pos(target_ngb / n_eff).clamp(0.5, 2.0);
             let h_next = (h * ratio).clamp(h_min, h_max);
             if (h_next - h).abs() <= 1.0e-6 * h {
                 h = h_next;
@@ -1389,5 +1424,33 @@ mod tests {
         let sfr_dense = gas.sfr.get(1).copied().unwrap_or(0.0);
         assert!(sfr_dense > 0.0, "dense converging cold gas must form stars");
         Ok(())
+    }
+
+    #[test]
+    fn deterministic_cbrt_matches_libm_across_range() {
+        let samples = [
+            1.0e-12_f64,
+            1.0e-6,
+            0.125,
+            1.0,
+            2.0,
+            7.5,
+            8.0,
+            27.0,
+            64.0,
+            1234.5678,
+            1.0e12,
+        ];
+        for &x in &samples {
+            let got = deterministic_cbrt_pos(x);
+            let want = x.cbrt();
+            let rel = (got - want).abs() / want;
+            assert!(
+                rel <= 2.0e-15,
+                "cbrt({x}): got={got}, want={want}, rel={rel}"
+            );
+        }
+        assert_eq!(deterministic_cbrt_pos(0.0), 0.0);
+        assert_eq!(deterministic_cbrt_pos(-3.0), 0.0);
     }
 }

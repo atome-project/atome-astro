@@ -342,8 +342,10 @@ ParityBits run_parity(const bool reversed_cta)
 
     const f64 span = std::max({tree.max_x[0] - tree.min_x[0],
                                tree.max_y[0] - tree.min_y[0],
-                               tree.max_z[0] - tree.min_z[0], 0.05});
-    const f64 h_def = std::max(span / std::cbrt(static_cast<f64>(n)) * 1.5, 0.05);
+                               tree.max_z[0] - tree.min_z[0], 1.0e-4});
+    const f64 h_def = std::max(
+        span / atome_astro::astro_cbrt(static_cast<f64>(n)) * 1.5, 1.0e-4);
+    const f64 h_max = std::max(h_def * 64.0, 100.0);
 
     std::vector<f64> rho(n, 0.0), h_s(n, h_def), u_int(n, 0.1);
     std::vector<f64> div_v(n, 0.0), curl_v(n, 0.0), bal(n, 1.0);
@@ -360,7 +362,7 @@ ParityBits run_parity(const bool reversed_cta)
             tree.max_x.data(), tree.max_y.data(), tree.max_z.data(),
             tree.leaf_start.data(), tree.leaf_count.data(),
             tree.sorted_indices.data(),
-            5.0 / 3.0, 32.0, 0.05, h_def, 15.0, n, n);
+            5.0 / 3.0, 32.0, 1.0e-4, h_def, h_max, n, n);
     });
 
     propagate_max_h(tree, h_s);

@@ -86,13 +86,57 @@ template <class T>
 #endif
 }
 
-[[nodiscard]] __device__ __forceinline__ f64 astro_cbrt(const f64 x)
+[[nodiscard]] __device__ __forceinline__ uint64_t
+astro_f64_to_bits(const f64 x)
 {
 #ifdef __CUDACC__
-    return cbrt(x);
+    return static_cast<uint64_t>(__double_as_longlong(x));
 #else
-    return __builtin_cbrt(x);
+    return __builtin_bit_cast(uint64_t, x);
 #endif
+}
+
+[[nodiscard]] __device__ __forceinline__ f64
+astro_bits_to_f64(const uint64_t b)
+{
+#ifdef __CUDACC__
+    return __longlong_as_double(static_cast<long long>(b));
+#else
+    return __builtin_bit_cast(f64, b);
+#endif
+}
+
+[[nodiscard]] __device__ __forceinline__ f64 astro_cbrt(const f64 x)
+{
+    if (!((x - x) == 0.0) || x <= 0.0) {
+        return 0.0;
+    }
+    uint64_t bits = astro_f64_to_bits(x);
+    int32_t exp_raw = static_cast<int32_t>((bits >> 52U) & 0x7FFULL);
+    int32_t exp_bias = 0;
+    if (exp_raw == 0) {
+        const f64 scaled = x * 18014398509481984.0;
+        bits = astro_f64_to_bits(scaled);
+        exp_raw = static_cast<int32_t>((bits >> 52U) & 0x7FFULL);
+        exp_bias = -54;
+    }
+    const uint64_t mant = bits & 0x000FFFFFFFFFFFFFULL;
+    const int32_t e = exp_raw - 1023 + exp_bias;
+    int32_t q = e / 3;
+    int32_t r = e % 3;
+    if (r < 0) {
+        r += 3;
+        --q;
+    }
+    const uint64_t y_exp = static_cast<uint64_t>(1023 + r);
+    const f64 y = astro_bits_to_f64((y_exp << 52U) | mant);
+    const f64 seed = 0.503 + y * (0.402 - 0.025 * y);
+    const uint64_t g_exp = static_cast<uint64_t>(1023 + q);
+    f64 g = astro_bits_to_f64(g_exp << 52U) * seed;
+    for (uint32_t k = 0U; k < 6U; ++k) {
+        g = (2.0 * g + x / (g * g)) / 3.0;
+    }
+    return g;
 }
 
 [[nodiscard]] __device__ __forceinline__ f64 astro_exp(const f64 x)
@@ -274,7 +318,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
     atome_astro::f64 cy = 0.0;
     atome_astro::f64 cz = 0.0;
 
-    for (atome_astro::uint32_t iter = 0U; iter < 16U; ++iter) {
+    bool final_pass = false;
+    for (atome_astro::uint32_t iter = 0U; iter < 17U; ++iter) {
         const atome_astro::f64 search_r = 2.0 * h;
         const atome_astro::f64 search_r2 = search_r * search_r;
         rho = mi * atome_astro::sph_wendland_c2(0.0, h);
@@ -350,7 +395,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
             }
         }
 
-        if (iter == 15U || mi <= 0.0) {
+        if (final_pass || iter == 15U || mi <= 0.0) {
             break;
         }
         const atome_astro::f64 two_h = 2.0 * h;
@@ -371,7 +416,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
             atome_astro::astro_clamp(h * ratio, h_min, h_max);
         if (atome_astro::astro_abs(h_next - h) <= 1.0e-6 * h) {
             h = h_next;
-            break;
+            final_pass = true;
+            continue;
         }
         h = h_next;
     }
