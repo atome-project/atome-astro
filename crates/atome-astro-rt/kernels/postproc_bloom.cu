@@ -397,14 +397,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void postproc_regrade_hdr(
                 atome_astro::pp_smoothstep(0.06, -0.38, warm);
             const atome_astro::f64 tm0 = 1.0 - tw - tc;
             const atome_astro::f64 tm = (tm0 > 0.0) ? tm0 : 0.0;
-            const atome_astro::f64 wr = (r > 1.48 * g) ? 1.85 : 1.32;
-            const atome_astro::f64 wg = (r > 1.48 * g) ? 0.58 : 0.98;
-            const atome_astro::f64 wb = (r > 1.48 * g) ? 0.14 : 0.64;
+            const atome_astro::f64 ha =
+                atome_astro::pp_smoothstep(1.38, 1.95, r / (g + 1.0e-9));
+            const atome_astro::f64 ih = 1.0 - ha;
+            const atome_astro::f64 wr = 1.32 * ih + 1.78 * ha;
+            const atome_astro::f64 wg = 0.98 * ih + 0.68 * ha;
+            const atome_astro::f64 wb = 0.64 * ih + 0.18 * ha;
             atome_astro::f64 pr = tw * wr + tm * 1.10 + tc * 0.42;
             atome_astro::f64 pg = tw * wg + tm * 1.02 + tc * 0.92;
             atome_astro::f64 pb = tw * wb + tm * 0.94 + tc * 1.54;
             const atome_astro::f64 core_w =
-                atome_astro::pp_smoothstep(1.2, 6.0, lum) * 0.45;
+                atome_astro::pp_smoothstep(0.9, 4.5, lum) * 0.52;
             const atome_astro::f64 icw = 1.0 - core_w;
             pr = pr * icw + 1.06 * core_w;
             pg = pg * icw + 1.01 * core_w;

@@ -32,8 +32,10 @@ use atome_astro_galaxy::types::{
 };
 use atome_astro_galaxy::volrt::VolRtGridPreset;
 use atome_astro_rt::ppm::{
-    HdrImage, ManifestEntry, ToneMapMode, write_hdr_downsampled_preview_ppm_mode,
-    write_hdr_ppm_p6_streaming_mode, write_results_manifest,
+    HdrImage, ManifestEntry, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance,
+    write_hdr_downsampled_preview_ppm_graded, write_hdr_downsampled_preview_ppm_mode,
+    write_hdr_ppm_p6_streaming_graded, write_hdr_ppm_p6_streaming_mode,
+    write_results_manifest,
 };
 use std::env;
 use std::f64::consts::TAU;
@@ -215,6 +217,9 @@ struct CliOptions {
     fov_set: bool,
     exposure: f64,
     hii_scale: f64,
+    sharpen: f64,
+    sharpen_set: bool,
+    bloom_explicit: bool,
     tonemap: ToneMapMode,
     volrt_preset: Option<VolRtGridPreset>,
     layers: LayerFlags,
@@ -252,6 +257,9 @@ impl Default for CliOptions {
             fov_set: false,
             exposure: cam.exposure,
             hii_scale: cam.hii_scale,
+            sharpen: 0.0,
+            sharpen_set: false,
+            bloom_explicit: false,
             tonemap: ToneMapMode::LuptonAsinh,
             volrt_preset: None,
             layers: LayerFlags {
@@ -432,7 +440,22 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--show-dm" => opts.layers.show_dm = true,
             "--no-bg" => opts.layers.no_bg = true,
-            "--bloom" => opts.layers.bloom = true,
+            "--bloom" => {
+                opts.layers.bloom = true;
+                opts.bloom_explicit = true;
+            }
+            "--telescope" => {
+                if !opts.sharpen_set {
+                    opts.sharpen = 1.0;
+                }
+                if !opts.bloom_explicit {
+                    opts.layers.bloom = false;
+                }
+            }
+            "--sharpen" => {
+                opts.sharpen = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
+                opts.sharpen_set = true;
+            }
             "--volrt" => opts.layers.volrt = true,
             "--imax" => opts.layers.imax = true,
             "--dual-tonemap" => opts.layers.dual_tonemap = true,
@@ -649,6 +672,9 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
     if opts.exposure < 0.0 {
         return Err("--exposure must be non-negative".into());
     }
+    if opts.sharpen < 0.0 || opts.sharpen > 3.0 {
+        return Err("--sharpen must lie in [0.0, 3.0]".into());
+    }
     if opts.layers.regrade_all && opts.mode != Mode::Regrade {
         return Err("--tonemap all is only valid with --mode regrade".into());
     }
@@ -668,8 +694,8 @@ fn usage_text() -> &'static str {
      \x20 [--save-hdr] [--in-hdr PATH] [--imax]\n\
      \x20 [--volrt] [--volrt-preset tiny|medium|standard|high]\n\
      \x20 [--cam-dist F] [--cam-el F] [--cam-az F] [--fov F] [--exposure F]\n\
-     \x20 [--show-dm] [--no-bg] [--bloom] [--gpu] [--resume]\n\
-     \x20 [--seed HEX|DEC] [--out-dir DIR]"
+     \x20 [--show-dm] [--no-bg] [--bloom] [--telescope] [--sharpen F]\n\
+     \x20 [--gpu] [--resume] [--seed HEX|DEC] [--out-dir DIR]"
 }
 
 // - execution section                                                                - //
@@ -1138,19 +1164,26 @@ fn render_and_record_frame(
             out_line(&format!("SAVE_HDR file={}", hdr_path.display()));
         }
         let red = hdr_red_sum(&hdr)?;
-        let digest = write_hdr_ppm_p6_streaming_mode(
+        let tele = if opts.sharpen > 0.0 {
+            Some(TelescopeParams::telescope(opts.sharpen))
+        } else {
+            None
+        };
+        let digest = write_hdr_ppm_p6_streaming_graded(
             &path,
             &hdr,
             ctx.bloom_strength,
             opts.tonemap,
+            tele,
         )
         .map_err(|e| format!("write PPM '{}' failed: {e}", path.display()))?;
         let alt_s = if opts.layers.dual_tonemap {
-            let a = write_hdr_ppm_p6_streaming_mode(
+            let a = write_hdr_ppm_p6_streaming_graded(
                 &alt_path,
                 &hdr,
                 ctx.bloom_strength,
                 alt_tm,
+                tele,
             )
             .map_err(|e| format!("write PPM '{}' failed: {e}", alt_path.display()))?;
             out_line(&format!(
@@ -1667,11 +1700,17 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     };
     let out_name = format!("{stem}_18k.ppm");
     let red_bits = hdr_red_sum(&img)?.to_bits();
-    let sha = write_hdr_ppm_p6_streaming_mode(
+    let tele = if opts.sharpen > 0.0 {
+        Some(TelescopeParams::telescope(opts.sharpen))
+    } else {
+        None
+    };
+    let sha = write_hdr_ppm_p6_streaming_graded(
         &out_dir.join(&out_name),
         &img,
         bloom_strength,
         opts.tonemap,
+        tele,
     )
     .map_err(|e| format!("write PPM failed: {e}"))?;
     out_line(&format!(
@@ -1693,12 +1732,13 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     }];
     if cam.width > 4_096 {
         let prev_name = format!("{stem}_preview_4k.ppm");
-        let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+        let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
             &out_dir.join(&prev_name),
             &img,
             bloom_strength,
             4_096,
             opts.tonemap,
+            tele,
         )
         .map_err(|e| format!("write preview PPM failed: {e}"))?;
         out_line(&format!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}"));
@@ -1715,11 +1755,12 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     if opts.layers.dual_tonemap {
         let (alt_tm, alt_tag) = companion_tonemap(opts.tonemap);
         let alt_out_name = format!("{stem}_{alt_tag}_18k.ppm");
-        let alt_sha = write_hdr_ppm_p6_streaming_mode(
+        let alt_sha = write_hdr_ppm_p6_streaming_graded(
             &out_dir.join(&alt_out_name),
             &img,
             bloom_strength,
             alt_tm,
+            tele,
         )
         .map_err(|e| format!("write alt PPM failed: {e}"))?;
         out_line(&format!(
@@ -1736,12 +1777,13 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         });
         if cam.width > 4_096 {
             let alt_prev_name = format!("{stem}_{alt_tag}_preview_4k.ppm");
-            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
                 &out_dir.join(&alt_prev_name),
                 &img,
                 bloom_strength,
                 4_096,
                 alt_tm,
+                tele,
             )
             .map_err(|e| format!("write alt preview PPM failed: {e}"))?;
             out_line(&format!(
@@ -2734,6 +2776,10 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
             px[2] *= e;
         }
     }
+    if opts.sharpen > 0.0 {
+        let tp = TelescopeParams::telescope(opts.sharpen);
+        img = apply_telescope_hdr_enhance(&img, tp);
+    }
     let out_dir = opts.out_dir.clone().unwrap_or_else(|| {
         in_path
             .parent()
@@ -2804,9 +2850,10 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
     write_results_manifest(&out_dir.join("manifest_regrade.txt"), &entries)
         .map_err(|e| format!("write manifest failed: {e}"))?;
     out_line(&format!(
-        "done mode=regrade dims={}x{} elapsed_s={:.2} out={}",
+        "done mode=regrade dims={}x{} sharpen={:.2} elapsed_s={:.2} out={}",
         img.width,
         img.height,
+        opts.sharpen,
         t0.elapsed().as_secs_f64(),
         out_dir.display()
     ));
@@ -2986,6 +3033,65 @@ mod tests {
         assert!(reg.layers.regrade_all);
         assert!(reg.layers.bloom);
         assert_eq!(reg.in_hdr, Some(PathBuf::from("/tmp/fake.hdrf32")));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_telescope_and_sharpen_flags() -> Result<(), String> {
+        let tele = parse_args(&args(&[
+            "--mode",
+            "regrade",
+            "--in-hdr",
+            "/tmp/fake.hdrf32",
+            "--bloom",
+            "--telescope",
+        ]))?;
+        assert!((tele.sharpen - 1.0).abs() < 1.0e-12);
+        assert!(tele.layers.bloom);
+
+        let tele_nobloom = parse_args(&args(&[
+            "--mode",
+            "regrade",
+            "--in-hdr",
+            "/tmp/fake.hdrf32",
+            "--telescope",
+        ]))?;
+        assert!((tele_nobloom.sharpen - 1.0).abs() < 1.0e-12);
+        assert!(!tele_nobloom.layers.bloom);
+
+        let custom = parse_args(&args(&[
+            "--mode",
+            "regrade",
+            "--in-hdr",
+            "/tmp/fake.hdrf32",
+            "--sharpen",
+            "1.4",
+            "--telescope",
+        ]))?;
+        assert!((custom.sharpen - 1.4).abs() < 1.0e-12);
+
+        assert!(
+            parse_args(&args(&[
+                "--mode",
+                "regrade",
+                "--in-hdr",
+                "/tmp/x",
+                "--sharpen",
+                "-0.1"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(&args(&[
+                "--mode",
+                "regrade",
+                "--in-hdr",
+                "/tmp/x",
+                "--sharpen",
+                "3.5"
+            ]))
+            .is_err()
+        );
         Ok(())
     }
 

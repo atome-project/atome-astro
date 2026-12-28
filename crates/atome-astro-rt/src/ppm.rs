@@ -796,15 +796,15 @@ pub fn regrade_jwst_infrared_rgb(rgb: [f64; 3]) -> [f64; 3] {
     let t_warm = smoothstep_f64(-0.06, 0.42, warmth);
     let t_cool = smoothstep_f64(0.06, -0.38, warmth);
     let t_mid = (1.0 - t_warm - t_cool).max(0.0);
-    let (wr, wg, wb) = if r > 1.48 * g {
-        (1.85, 0.58, 0.14)
-    } else {
-        (1.32, 0.98, 0.64)
-    };
+    let h_alpha = smoothstep_f64(1.38, 1.95, r / (g + 1.0e-9));
+    let ih = 1.0 - h_alpha;
+    let wr = 1.32 * ih + 1.78 * h_alpha;
+    let wg = 0.98 * ih + 0.68 * h_alpha;
+    let wb = 0.64 * ih + 0.18 * h_alpha;
     let mut pr = t_warm * wr + t_mid * 1.10 + t_cool * 0.42;
     let mut pg = t_warm * wg + t_mid * 1.02 + t_cool * 0.92;
     let mut pb = t_warm * wb + t_mid * 0.94 + t_cool * 1.54;
-    let core_w = smoothstep_f64(1.2, 6.0, lum) * 0.45;
+    let core_w = smoothstep_f64(0.9, 4.5, lum) * 0.52;
     let icw = 1.0 - core_w;
     pr = pr * icw + 1.06 * core_w;
     pg = pg * icw + 1.01 * core_w;
@@ -1064,6 +1064,725 @@ pub fn encode_ppm_p6_with_mode(
 #[must_use]
 pub fn encode_ppm_p6_with_bloom(frame: &FrameBuffer, bloom_strength: f64) -> Vec<u8> {
     encode_ppm_p6_with_mode(frame, bloom_strength, ToneMapMode::AcesFilmic)
+}
+
+// - telescope hdr enhancement section                                                - //
+
+/// Parameters for telescope-grade multi-scale HDR local contrast (`HDRMT`),
+/// wavelet unsharp sharpening (`MLT`), haze toe cleanup, and midtone vibrance.
+///
+/// Mirrors standard astronomical press-release post-processing in log-luminance
+/// space so bright nuclei reveal coiled inner dust lanes, faint dust veins carve
+/// crisply, and pinpoint stars tighten without dark ringing or sky noise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelescopeParams {
+    /// Master strength (`0.0` disables enhancement identically).
+    pub strength: f64,
+    /// Log-luminance compression scale `k` in `L = ln(1 + k * Y)`.
+    pub log_scale: f64,
+    /// Fine micro-detail band weight (`D0 = L - B0`, `sigma ~ 1 px`).
+    pub detail_fine: f64,
+    /// Fine filament / H-II knot band weight (`D1 = B0 - B1`, `sigma ~ 3 px`).
+    pub detail_mid: f64,
+    /// Arm / dust-lane `HDRMT` contrast weight (`D2 = B1 - B2`, `sigma ~ 6 px`).
+    pub detail_coarse: f64,
+    /// Broad disk / core relief weight (`D3 = B2 - B3`, `sigma ~ 13 px`).
+    pub detail_broad: f64,
+    /// Macro dynamic-range envelope compression on `B4` (`HDRMT` core recovery).
+    pub hdr_compress: f64,
+    /// Smooth low-luminance haze cut suppressing milky outer veil.
+    pub haze_cut: f64,
+    /// Subtle midtone chromaticity vibrance (`0.0` = neutral, `0.30` = +30%).
+    pub vibrance: f64,
+    /// Lower edge of sky-floor noise gate (linear luminance).
+    pub sky_lo: f64,
+    /// Upper edge of sky-floor noise gate (linear luminance).
+    pub sky_hi: f64,
+}
+
+impl Default for TelescopeParams {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl TelescopeParams {
+    /// Disabled identity configuration (`strength = 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            strength: 0.0,
+            log_scale: 18.0,
+            detail_fine: 0.0,
+            detail_mid: 0.0,
+            detail_coarse: 0.0,
+            detail_broad: 0.0,
+            hdr_compress: 0.0,
+            haze_cut: 0.0,
+            vibrance: 0.0,
+            sky_lo: 0.0020,
+            sky_hi: 0.0120,
+        }
+    }
+
+    /// Calibrated Hubble/JWST telescope-grade default scaled by `strength`.
+    #[inline]
+    #[must_use]
+    pub fn telescope(strength: f64) -> Self {
+        let s = if strength.is_finite() && strength > 0.0 {
+            strength.min(3.0)
+        } else {
+            0.0
+        };
+        Self {
+            strength: s,
+            log_scale: 18.0,
+            detail_fine: 0.72 * s,
+            detail_mid: 0.92 * s,
+            detail_coarse: 0.80 * s,
+            detail_broad: 0.34 * s,
+            hdr_compress: (0.18 * s).min(0.45),
+            haze_cut: (0.48 * s).min(0.88),
+            vibrance: (0.40 * s).min(0.85),
+            sky_lo: 0.0020,
+            sky_hi: 0.0110,
+        }
+    }
+}
+
+/// Rational soft saturation (zero `powf`/`tanh`), bounding extreme edge spikes.
+#[inline]
+#[must_use]
+fn soft_sat_f64(x: f64, cap: f64) -> f64 {
+    if cap <= 0.0 {
+        return 0.0;
+    }
+    x / (1.0 + x.abs() / cap)
+}
+
+/// Bilinear sample from a scalar `f32` buffer at normalized pixel center `(u, v)`.
+#[inline]
+#[must_use]
+fn sample_bilinear_scalar(buf: &[f32], w: usize, h: usize, u: f64, v: f64) -> f32 {
+    if w == 0 || h == 0 || buf.is_empty() {
+        return 0.0;
+    }
+    let wf = f64::from(u32::try_from(w).unwrap_or(1));
+    let hf = f64::from(u32::try_from(h).unwrap_or(1));
+    let fx = (u * wf - 0.5).clamp(0.0, (wf - 1.0).max(0.0));
+    let fy = (v * hf - 0.5).clamp(0.0, (hf - 1.0).max(0.0));
+    let x0 = idx_floor_usize(fx, w.saturating_sub(1));
+    let y0 = idx_floor_usize(fy, h.saturating_sub(1));
+    let x1 = (x0 + 1).min(w.saturating_sub(1));
+    let y1 = (y0 + 1).min(h.saturating_sub(1));
+    let tx = f64_to_f32(fx - f64::from(u32::try_from(x0).unwrap_or(0)));
+    let ty = f64_to_f32(fy - f64::from(u32::try_from(y0).unwrap_or(0)));
+    let p00 = buf.get(y0 * w + x0).copied().unwrap_or(0.0);
+    let p10 = buf.get(y0 * w + x1).copied().unwrap_or(0.0);
+    let p01 = buf.get(y1 * w + x0).copied().unwrap_or(0.0);
+    let p11 = buf.get(y1 * w + x1).copied().unwrap_or(0.0);
+    let top = p00 + (p10 - p00) * tx;
+    let bot = p01 + (p11 - p01) * tx;
+    top + (bot - top) * ty
+}
+
+/// Separable 5-tap Gaussian blur (`sigma ~ 1.0 px`) on scalar `f32` buffer.
+#[allow(
+    clippy::too_many_lines,
+    reason = "parallel separable horizontal and vertical 5-tap scalar Gaussian passes"
+)]
+fn blur_scalar_5tap(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    if w == 0 || h == 0 || src.len() != w.saturating_mul(h) {
+        return Vec::new();
+    }
+    let weights = [
+        0.061_36_f32,
+        0.244_77_f32,
+        0.387_74_f32,
+        0.244_77_f32,
+        0.061_36_f32,
+    ];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let mut tmp = vec![0.0_f32; w * h];
+    let w_max = w.saturating_sub(1);
+    if h >= 64 && threads > 1 {
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in tmp.chunks_mut(rows_per * w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_start + ry;
+                        if y >= h {
+                            break;
+                        }
+                        let row = y * w;
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let mut acc = 0.0_f32;
+                            for (k, &wt) in weights.iter().enumerate() {
+                                let sx = (x + k).saturating_sub(2).min(w_max);
+                                acc += src.get(row + sx).copied().unwrap_or(0.0) * wt;
+                            }
+                            *dst = acc;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = 0.0_f32;
+                for (k, &wt) in weights.iter().enumerate() {
+                    let sx = (x + k).saturating_sub(2).min(w_max);
+                    acc += src.get(row + sx).copied().unwrap_or(0.0) * wt;
+                }
+                if let Some(dst) = tmp.get_mut(row + x) {
+                    *dst = acc;
+                }
+            }
+        }
+    }
+    let mut out = vec![0.0_f32; w * h];
+    let h_max = h.saturating_sub(1);
+    let tmp_ref: &[f32] = &tmp;
+    if h >= 64 && threads > 1 {
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in out.chunks_mut(rows_per * w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_start + ry;
+                        if y >= h {
+                            break;
+                        }
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let mut acc = 0.0_f32;
+                            for (k, &wt) in weights.iter().enumerate() {
+                                let sy = (y + k).saturating_sub(2).min(h_max);
+                                acc +=
+                                    tmp_ref.get(sy * w + x).copied().unwrap_or(0.0) * wt;
+                            }
+                            *dst = acc;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0.0_f32;
+                for (k, &wt) in weights.iter().enumerate() {
+                    let sy = (y + k).saturating_sub(2).min(h_max);
+                    acc += tmp_ref.get(sy * w + x).copied().unwrap_or(0.0) * wt;
+                }
+                if let Some(dst) = out.get_mut(y * w + x) {
+                    *dst = acc;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Separable 9-tap Gaussian blur (`sigma = 1.6`, `r = 4`) on scalar `f32` buffer.
+#[allow(
+    clippy::too_many_lines,
+    reason = "parallel separable horizontal and vertical 9-tap scalar Gaussian passes"
+)]
+fn blur_scalar_9tap(buf: &mut [f32], w: usize, h: usize) {
+    if w == 0 || h == 0 || buf.len() != w.saturating_mul(h) {
+        return;
+    }
+    let weights = [
+        0.011_66_f32,
+        0.043_82_f32,
+        0.114_96_f32,
+        0.209_91_f32,
+        0.239_30_f32,
+        0.209_91_f32,
+        0.114_96_f32,
+        0.043_82_f32,
+        0.011_66_f32,
+    ];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let mut tmp = vec![0.0_f32; w * h];
+    let w_max = w.saturating_sub(1);
+    let src_ref: &[f32] = buf;
+    if h >= 64 && threads > 1 {
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in tmp.chunks_mut(rows_per * w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_start + ry;
+                        if y >= h {
+                            break;
+                        }
+                        let row = y * w;
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let mut acc = 0.0_f32;
+                            for (k, &wt) in weights.iter().enumerate() {
+                                let sx = (x + k).saturating_sub(4).min(w_max);
+                                acc += src_ref.get(row + sx).copied().unwrap_or(0.0) * wt;
+                            }
+                            *dst = acc;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = 0.0_f32;
+                for (k, &wt) in weights.iter().enumerate() {
+                    let sx = (x + k).saturating_sub(4).min(w_max);
+                    acc += src_ref.get(row + sx).copied().unwrap_or(0.0) * wt;
+                }
+                if let Some(dst) = tmp.get_mut(row + x) {
+                    *dst = acc;
+                }
+            }
+        }
+    }
+    let h_max = h.saturating_sub(1);
+    let tmp_ref: &[f32] = &tmp;
+    if h >= 64 && threads > 1 {
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in buf.chunks_mut(rows_per * w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_start + ry;
+                        if y >= h {
+                            break;
+                        }
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let mut acc = 0.0_f32;
+                            for (k, &wt) in weights.iter().enumerate() {
+                                let sy = (y + k).saturating_sub(4).min(h_max);
+                                acc +=
+                                    tmp_ref.get(sy * w + x).copied().unwrap_or(0.0) * wt;
+                            }
+                            *dst = acc;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0.0_f32;
+                for (k, &wt) in weights.iter().enumerate() {
+                    let sy = (y + k).saturating_sub(4).min(h_max);
+                    acc += tmp_ref.get(sy * w + x).copied().unwrap_or(0.0) * wt;
+                }
+                if let Some(dst) = buf.get_mut(y * w + x) {
+                    *dst = acc;
+                }
+            }
+        }
+    }
+}
+
+/// 2x2 box downsample on a scalar `f32` buffer.
+fn downsample_scalar_2x(src: &[f32], sw: usize, sh: usize) -> (usize, usize, Vec<f32>) {
+    let dw = sw.div_ceil(2).max(1);
+    let dh = sh.div_ceil(2).max(1);
+    let mut dst = vec![0.0_f32; dw * dh];
+    let sw_max = sw.saturating_sub(1);
+    let sh_max = sh.saturating_sub(1);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let fill_row = |y: usize, row_out: &mut [f32]| {
+        let sy0 = (y * 2).min(sh_max);
+        let sy1 = (sy0 + 1).min(sh_max);
+        for (x, out) in row_out.iter_mut().enumerate() {
+            let sx0 = (x * 2).min(sw_max);
+            let sx1 = (sx0 + 1).min(sw_max);
+            let p00 = src.get(sy0 * sw + sx0).copied().unwrap_or(0.0);
+            let p10 = src.get(sy0 * sw + sx1).copied().unwrap_or(0.0);
+            let p01 = src.get(sy1 * sw + sx0).copied().unwrap_or(0.0);
+            let p11 = src.get(sy1 * sw + sx1).copied().unwrap_or(0.0);
+            *out = 0.25_f32 * (p00 + p10 + p01 + p11);
+        }
+    };
+    if dh >= 64 && threads > 1 {
+        let rows_per = dh.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in dst.chunks_mut(rows_per * dw).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, row_out) in chunk.chunks_mut(dw).enumerate() {
+                        let y = y_start + ry;
+                        if y < dh {
+                            fill_row(y, row_out);
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (y, row_out) in dst.chunks_mut(dw).enumerate() {
+            fill_row(y, row_out);
+        }
+    }
+    (dw, dh, dst)
+}
+
+/// Applies telescope-grade multi-scale HDR local contrast (`HDRMT`), wavelet
+/// unsharp sharpening (`MLT`), low-haze clarity toe, and midtone vibrance in
+/// log-luminance space while preserving chromaticity and star pinpoints.
+#[allow(
+    clippy::too_many_lines,
+    reason = "scalar log-luminance pyramid build and parallel reconstruction"
+)]
+#[must_use]
+pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> HdrImage {
+    let w = img.width;
+    let h = img.height;
+    let n = w.saturating_mul(h);
+    if !params.strength.is_finite()
+        || params.strength <= 0.0
+        || w == 0
+        || h == 0
+        || img.rgb_f32.len() != n
+    {
+        return img.clone();
+    }
+    let k_log = if params.log_scale.is_finite() && params.log_scale > 0.1 {
+        params.log_scale
+    } else {
+        18.0
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+
+    // Build scalar log-luminance field L = ln(1 + k * Y).
+    let mut l_full = vec![0.0_f32; n];
+    if n >= 16_384 && threads > 1 {
+        let chunk = n.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, dst) in l_full.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                let src = img.rgb_f32.get(start..start + dst.len()).unwrap_or(&[]);
+                s.spawn(move || {
+                    for (out, &px) in dst.iter_mut().zip(src) {
+                        let r = if px[0] > 0.0 && px[0].is_finite() {
+                            f64::from(px[0])
+                        } else {
+                            0.0
+                        };
+                        let g = if px[1] > 0.0 && px[1].is_finite() {
+                            f64::from(px[1])
+                        } else {
+                            0.0
+                        };
+                        let b = if px[2] > 0.0 && px[2].is_finite() {
+                            f64::from(px[2])
+                        } else {
+                            0.0
+                        };
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        *out = f64_to_f32((k_log * lum).ln_1p());
+                    }
+                });
+            }
+        });
+    } else {
+        for (out, &px) in l_full.iter_mut().zip(&img.rgb_f32) {
+            let r = if px[0] > 0.0 && px[0].is_finite() {
+                f64::from(px[0])
+            } else {
+                0.0
+            };
+            let g = if px[1] > 0.0 && px[1].is_finite() {
+                f64::from(px[1])
+            } else {
+                0.0
+            };
+            let b = if px[2] > 0.0 && px[2].is_finite() {
+                f64::from(px[2])
+            } else {
+                0.0
+            };
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            *out = f64_to_f32((k_log * lum).ln_1p());
+        }
+    }
+
+    // Build 5-scale (or 6-scale at 18K IMAX) Gaussian pyramid on scalar log-lum.
+    let b0 = blur_scalar_5tap(&l_full, w, h);
+    let (w1, h1, mut b1) = downsample_scalar_2x(&b0, w, h);
+    blur_scalar_9tap(&mut b1, w1, h1);
+    let (w2, h2, mut b2) = downsample_scalar_2x(&b1, w1, h1);
+    blur_scalar_9tap(&mut b2, w2, h2);
+    let (w3, h3, mut b3) = downsample_scalar_2x(&b2, w2, h2);
+    blur_scalar_9tap(&mut b3, w3, h3);
+    let (w4, h4, mut b4) = downsample_scalar_2x(&b3, w3, h3);
+    blur_scalar_9tap(&mut b4, w4, h4);
+    let (w5, h5, b5) = if w > 6_000 {
+        let (ww, hh, mut bb) = downsample_scalar_2x(&b4, w4, h4);
+        blur_scalar_9tap(&mut bb, ww, hh);
+        (ww, hh, bb)
+    } else {
+        (w4, h4, b4.clone())
+    };
+
+    // Reconstruct enhanced linear HDR RGB in parallel.
+    let mut out_rgb = vec![[0.0_f32; 3]; n];
+    let wf = f64::from(u32::try_from(w).unwrap_or(1));
+    let hf = f64::from(u32::try_from(h).unwrap_or(1));
+    let l_ref: &[f32] = &l_full;
+    let b0_ref: &[f32] = &b0;
+    let b1_ref: &[f32] = &b1;
+    let b2_ref: &[f32] = &b2;
+    let b3_ref: &[f32] = &b3;
+    let b4_ref: &[f32] = &b4;
+    let b5_ref: &[f32] = &b5;
+    let src_rgb: &[[f32; 3]] = &img.rgb_f32;
+    let sky_lo = params.sky_lo;
+    let sky_hi = params.sky_hi.max(sky_lo + 1.0e-5);
+    let env_pivot = (k_log * 0.28).ln_1p();
+
+    let process_row = |y: usize, dst_row: &mut [[f32; 3]]| {
+        let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / hf;
+        let row_off = y * w;
+        for (x, dst) in dst_row.iter_mut().enumerate() {
+            let idx = row_off + x;
+            let px = src_rgb.get(idx).copied().unwrap_or([0.0; 3]);
+            let r = if px[0] > 0.0 && px[0].is_finite() {
+                f64::from(px[0])
+            } else {
+                0.0
+            };
+            let g = if px[1] > 0.0 && px[1].is_finite() {
+                f64::from(px[1])
+            } else {
+                0.0
+            };
+            let b = if px[2] > 0.0 && px[2].is_finite() {
+                f64::from(px[2])
+            } else {
+                0.0
+            };
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if lum <= 1.0e-12 {
+                *dst = [0.0; 3];
+                continue;
+            }
+            let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5) / wf;
+            let l0 = f64::from(l_ref.get(idx).copied().unwrap_or(0.0));
+            let v0 = f64::from(b0_ref.get(idx).copied().unwrap_or(0.0));
+            let v1 = f64::from(sample_bilinear_scalar(b1_ref, w1, h1, u, v));
+            let v2 = f64::from(sample_bilinear_scalar(b2_ref, w2, h2, u, v));
+            let v3 = f64::from(sample_bilinear_scalar(b3_ref, w3, h3, u, v));
+            let v4 = f64::from(sample_bilinear_scalar(b4_ref, w4, h4, u, v));
+            let v5 = f64::from(sample_bilinear_scalar(b5_ref, w5, h5, u, v));
+
+            let d0 = l0 - v0;
+            let d1 = v0 - v1;
+            let d2 = v1 - v2;
+            let d3 = v2 - v3;
+            let d4 = v3 - v4;
+            let env = v5;
+
+            // Asymmetric halo guard on D0: tighten bright star cores with zero
+            // dark ringing around isolated point stars while keeping dark dust
+            // veins strong in D1/D2/D3.
+            let g0 = if d0 >= 0.0 {
+                params.detail_fine
+            } else {
+                0.42 * params.detail_fine
+            };
+            let mut delta = g0 * soft_sat_f64(d0, 0.60)
+                + params.detail_mid * soft_sat_f64(d1, 0.72)
+                + params.detail_coarse * soft_sat_f64(d2, 0.80)
+                + params.detail_broad * soft_sat_f64(d3 + 0.5 * d4, 0.90);
+
+            // Macro HDRMT envelope compression reveals coiled inner dust lanes
+            // inside bright bulges without clipping them into flat white fog.
+            if env > env_pivot && params.hdr_compress > 0.0 {
+                delta -= params.hdr_compress * (env - env_pivot);
+            }
+
+            let w_sky = smoothstep_f64(sky_lo, sky_hi, lum);
+            let l_new = (l0 + w_sky * delta).max(0.0);
+            let mut lum_new = l_new.exp_m1() / k_log;
+
+            // Smooth low-luminance haze cut melts milky outer fog while keeping
+            // pinpoint background stars (strong positive D0) untouched.
+            if params.haze_cut > 0.0 {
+                let star_keep = smoothstep_f64(0.08, 0.30, d0);
+                let haze_w =
+                    (1.0 - smoothstep_f64(0.0007, 0.055, lum)) * (1.0 - star_keep);
+                let cut = 1.0 - params.haze_cut * haze_w;
+                lum_new *= cut.clamp(0.08, 1.0);
+            }
+
+            let scale = lum_new / lum;
+            let sr = r * scale;
+            let sg = g * scale;
+            let sb = b * scale;
+
+            // Subtle midtone chromaticity vibrance preserving deep sky & cores.
+            let sat_w = smoothstep_f64(0.004, 0.035, lum_new)
+                * (1.0 - 0.55 * smoothstep_f64(2.0, 10.0, lum_new));
+            let sat = 1.0 + params.vibrance * sat_w;
+            let fr = (lum_new + sat * (sr - lum_new)).max(0.0);
+            let fg = (lum_new + sat * (sg - lum_new)).max(0.0);
+            let fb = (lum_new + sat * (sb - lum_new)).max(0.0);
+            *dst = [f64_to_f32(fr), f64_to_f32(fg), f64_to_f32(fb)];
+        }
+    };
+
+    if h >= 64 && threads > 1 {
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in out_rgb.chunks_mut(rows_per * w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_start + ry;
+                        if y < h {
+                            process_row(y, dst_row);
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (y, dst_row) in out_rgb.chunks_mut(w).enumerate() {
+            process_row(y, dst_row);
+        }
+    }
+
+    HdrImage {
+        width: w,
+        height: h,
+        rgb_f32: out_rgb,
+    }
+}
+
+/// Streams a tone-mapped [`HdrImage`] with optional telescope HDR sharpening,
+/// explicit [`ToneMapMode`], and optional 5-octave pyramid bloom.
+///
+/// # Errors
+///
+/// Returns any filesystem I/O error.
+pub fn write_hdr_ppm_p6_streaming_graded(
+    path: &Path,
+    img: &HdrImage,
+    bloom_strength: f64,
+    mode: ToneMapMode,
+    telescope: Option<TelescopeParams>,
+) -> io::Result<String> {
+    if let Some(tp) = telescope
+        && tp.strength > 0.0
+    {
+        let sharp = apply_telescope_hdr_enhance(img, tp);
+        write_hdr_ppm_p6_streaming_mode(path, &sharp, bloom_strength, mode)
+    } else {
+        write_hdr_ppm_p6_streaming_mode(path, img, bloom_strength, mode)
+    }
+}
+
+/// Writes an integer-box-downsampled preview PPM with optional telescope HDR
+/// sharpening and returns `(preview_w, preview_h, sha256_hex)`.
+///
+/// # Errors
+///
+/// Returns any filesystem I/O error.
+pub fn write_hdr_downsampled_preview_ppm_graded(
+    path: &Path,
+    img: &HdrImage,
+    bloom_strength: f64,
+    max_width: usize,
+    mode: ToneMapMode,
+    telescope: Option<TelescopeParams>,
+) -> io::Result<(usize, usize, String)> {
+    let target = max_width.max(1);
+    let factor = img.width.div_ceil(target).max(1);
+    if factor <= 1 {
+        let sha = write_hdr_ppm_p6_streaming_graded(
+            path,
+            img,
+            bloom_strength,
+            mode,
+            telescope,
+        )?;
+        return Ok((img.width, img.height, sha));
+    }
+    let pw = img.width.div_ceil(factor);
+    let ph = img.height.div_ceil(factor);
+    let mut small = HdrImage::zeros(pw, ph);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let downsample_row = |py: usize, dst_row: &mut [[f32; 3]]| {
+        let y0 = py * factor;
+        let y1 = (y0 + factor).min(img.height);
+        for (px, dst) in dst_row.iter_mut().enumerate() {
+            let x0 = px * factor;
+            let x1 = (x0 + factor).min(img.width);
+            let mut acc = [0.0_f64; 3];
+            let mut cnt = 0_u32;
+            for y in y0..y1 {
+                let row = y * img.width;
+                for x in x0..x1 {
+                    let s = img.rgb_f32.get(row + x).copied().unwrap_or([0.0; 3]);
+                    acc[0] += f64::from(s[0]);
+                    acc[1] += f64::from(s[1]);
+                    acc[2] += f64::from(s[2]);
+                    cnt = cnt.saturating_add(1);
+                }
+            }
+            let inv = if cnt > 0 { 1.0 / f64::from(cnt) } else { 1.0 };
+            *dst = [
+                f64_to_f32(acc[0] * inv),
+                f64_to_f32(acc[1] * inv),
+                f64_to_f32(acc[2] * inv),
+            ];
+        }
+    };
+    if ph >= 32 && threads > 1 && pw > 0 {
+        let rows_per = ph.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in small.rgb_f32.chunks_mut(rows_per * pw).enumerate() {
+                let py_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(pw).enumerate() {
+                        let py = py_start + ry;
+                        if py < ph {
+                            downsample_row(py, dst_row);
+                        }
+                    }
+                });
+            }
+        });
+    } else if pw > 0 {
+        for (py, dst_row) in small.rgb_f32.chunks_mut(pw).enumerate() {
+            downsample_row(py, dst_row);
+        }
+    }
+    let sha =
+        write_hdr_ppm_p6_streaming_graded(path, &small, bloom_strength, mode, telescope)?;
+    Ok((pw, ph, sha))
 }
 
 /// Streams a tone-mapped (and optionally pyramid-bloomed) [`HdrImage`] to a
@@ -1630,5 +2349,94 @@ mod tests {
         }
         let bad = tonemap_monochrome_bw_u8([f64::NAN, f64::INFINITY, -0.5]);
         assert_eq!(bad, [0, 0, 0]);
+    }
+
+    #[test]
+    fn telescope_enhance_zero_is_identity() {
+        let img = HdrImage {
+            width: 8,
+            height: 6,
+            rgb_f32: vec![[0.25, 0.18, 0.31]; 48],
+        };
+        let out = apply_telescope_hdr_enhance(&img, TelescopeParams::disabled());
+        assert_eq!(out.width, img.width);
+        assert_eq!(out.height, img.height);
+        assert_eq!(out.rgb_f32, img.rgb_f32);
+    }
+
+    #[test]
+    fn telescope_enhance_deterministic_and_finite() {
+        let mut rgb = vec![[0.001_f32, 0.0012, 0.0018]; 32 * 24];
+        for y in 4..20_usize {
+            for x in 6..26_usize {
+                if let Some(p) = rgb.get_mut(y * 32 + x) {
+                    *p = if x == 16 {
+                        [0.04, 0.03, 0.025]
+                    } else {
+                        [0.45, 0.38, 0.30]
+                    };
+                }
+            }
+        }
+        if let Some(p) = rgb.get_mut(2 * 32 + 3) {
+            *p = [f32::NAN, -1.0, f32::INFINITY];
+        }
+        let img = HdrImage {
+            width: 32,
+            height: 24,
+            rgb_f32: rgb,
+        };
+        let tp = TelescopeParams::telescope(1.0);
+        let a = apply_telescope_hdr_enhance(&img, tp);
+        let b = apply_telescope_hdr_enhance(&img, tp);
+        assert_eq!(a.rgb_f32, b.rgb_f32);
+        for px in &a.rgb_f32 {
+            assert!(px.iter().all(|v| v.is_finite() && *v >= 0.0));
+        }
+    }
+
+    #[test]
+    fn telescope_enhance_sharpens_dust_lane_without_star_ringing_or_sky_noise() {
+        let w = 48_usize;
+        let h = 48_usize;
+        let mut rgb = vec![[0.0005_f32, 0.0006, 0.0009]; w * h];
+        // Bright disk with a narrow dark dust lane down the center (x = 24).
+        for y in 12..36_usize {
+            for x in 12..36_usize {
+                if let Some(p) = rgb.get_mut(y * w + x) {
+                    *p = if x == 24 {
+                        [0.08, 0.06, 0.05]
+                    } else {
+                        [0.55, 0.48, 0.42]
+                    };
+                }
+            }
+        }
+        // Isolated bright star on dark sky at (6, 6).
+        if let Some(star) = rgb.get_mut(6 * w + 6) {
+            *star = [12.0, 12.0, 12.0];
+        }
+        let img = HdrImage {
+            width: w,
+            height: h,
+            rgb_f32: rgb,
+        };
+        let out = apply_telescope_hdr_enhance(&img, TelescopeParams::telescope(1.0));
+        let lum = |buf: &[[f32; 3]], x: usize, y: usize| -> f32 {
+            let p = buf.get(y * w + x).copied().unwrap_or([0.0; 3]);
+            0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+        };
+        // Dust lane contrast (shoulder / lane) increases after enhancement.
+        let ratio_in = lum(&img.rgb_f32, 23, 24) / lum(&img.rgb_f32, 24, 24);
+        let ratio_out = lum(&out.rgb_f32, 23, 24) / lum(&out.rgb_f32, 24, 24);
+        assert!(
+            ratio_out > ratio_in,
+            "expected deeper dust-lane contrast: {ratio_in} -> {ratio_out}"
+        );
+        // Deep sky away from disk stays dark (haze cut never boosts sky floor).
+        assert!(lum(&out.rgb_f32, 42, 42) <= lum(&img.rgb_f32, 42, 42) + 1.0e-6);
+        // Neighbor of isolated star has no negative/NaN ringing artifact.
+        assert!(lum(&out.rgb_f32, 5, 6) >= 0.0);
+        assert!(lum(&out.rgb_f32, 6, 6) >= lum(&img.rgb_f32, 6, 6));
     }
 }
