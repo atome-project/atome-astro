@@ -40,7 +40,7 @@ pub const INNER_GRID_DIMS: [usize; 3] = [256, 256, 96];
 pub const MEDIUM_INNER_DIMS: [usize; 3] = [96, 96, 40];
 
 /// Inner grid half-extents in code units (`kpc`).
-pub const INNER_GRID_HALF: [f64; 3] = [18.0, 18.0, 5.0];
+pub const INNER_GRID_HALF: [f64; 3] = [18.0, 18.0, 9.0];
 
 /// Standard outer grid dimensions (`192^3`, `108 MiB` at `16 B/voxel`).
 pub const OUTER_GRID_DIMS: [usize; 3] = [192, 192, 192];
@@ -527,8 +527,157 @@ pub fn deposit_particles_to_grid(
     Ok(())
 }
 
+/// Returns Rec.709 luminance-normalized Planck chromaticity RGB so hot blue OB
+/// stars and cool golden giants share balanced luminance (zero `T^4` blowout).
+#[inline]
+#[must_use]
+pub fn planck_chroma_rgb(temp_k: f64) -> [f64; 3] {
+    let raw = planck_blackbody_rgb(temp_k);
+    let lum = 0.2126 * raw[0] + 0.7152 * raw[1] + 0.0722 * raw[2];
+    if lum > 1.0e-12 && lum.is_finite() {
+        [raw[0] / lum, raw[1] / lum, raw[2] / lum]
+    } else {
+        [1.0, 1.0, 1.0]
+    }
+}
+
+/// Pure-trig 3D ridged filament multiplier in `[0.25, 2.20]` wrapping along
+/// the galactic spiral pitch to break smooth dust blobs into sharp lanes.
+#[inline]
+#[must_use]
+#[allow(
+    clippy::imprecise_flops,
+    reason = "matches galaxy_volrt.cu astro_sqrt(px * px + py * py) bit-for-bit"
+)]
+pub fn dust_filament_mod(px: f64, py: f64, pz: f64) -> f64 {
+    let r = (px * px + py * py).sqrt();
+    let twist = (r + 0.65).ln() * 2.35;
+    let ct = twist.cos();
+    let st = twist.sin();
+    let rx = px * ct + py * st;
+    let ry = -px * st + py * ct;
+    let n1 = (rx * 1.15 + (ry * 0.85 + pz * 2.2).sin() * 1.3).sin();
+    let n2 = (ry * 2.35 - (rx * 1.90 - pz * 3.8).cos() * 1.1).sin();
+    let n3 = ((rx + ry) * 3.90 + (rx - ry) * 2.40).sin();
+    let ridge =
+        0.50 * (1.0 - n1.abs()) + 0.32 * (1.0 - n2.abs()) + 0.18 * (0.5 + 0.5 * n3);
+    let sharp = ridge * ridge * (3.0 - 2.0 * ridge);
+    (0.25 + 1.95 * sharp).clamp(0.25, 2.20)
+}
+
+/// 8-corner scalar trilinear sample of `(kappa, [jr, jg, jb])` plus min voxel size.
+#[inline]
+#[must_use]
+fn sample_grid_trilinear(
+    grid: &VoxelGrid,
+    pos: [f64; 3],
+) -> Option<(f64, [f64; 3], f64)> {
+    let [nx, ny, nz] = grid.dims;
+    let rx = (pos[0] - grid.center[0]) / grid.half_extents[0];
+    let ry = (pos[1] - grid.center[1]) / grid.half_extents[1];
+    let rz = (pos[2] - grid.center[2]) / grid.half_extents[2];
+    if !rx.is_finite()
+        || !ry.is_finite()
+        || !rz.is_finite()
+        || !(-1.0..=1.0).contains(&rx)
+        || !(-1.0..=1.0).contains(&ry)
+        || !(-1.0..=1.0).contains(&rz)
+    {
+        return None;
+    }
+    let axis_lerp = |rel: f64, dim: usize| -> (usize, usize, f64) {
+        let max_i = dim.saturating_sub(1);
+        let max_f = usize_to_f64(max_i);
+        #[allow(
+            clippy::manual_midpoint,
+            reason = "matches galaxy_volrt.cu 0.5 * (rel + 1.0) bit-for-bit"
+        )]
+        let u = (0.5 * (rel + 1.0) * usize_to_f64(dim) - 0.5).clamp(0.0, max_f);
+        let i0 = floor_idx(u, max_i);
+        let i1 = (i0 + 1).min(max_i);
+        let f = (u - usize_to_f64(i0)).clamp(0.0, 1.0);
+        (i0, i1, f)
+    };
+    let (x0, x1, fx) = axis_lerp(rx, nx);
+    let (y0, y1, fy) = axis_lerp(ry, ny);
+    let (z0, z1, fz) = axis_lerp(rz, nz);
+    let ox = 1.0 - fx;
+    let oy = 1.0 - fy;
+    let oz = 1.0 - fz;
+    let w000 = ox * oy * oz;
+    let w100 = fx * oy * oz;
+    let w010 = ox * fy * oz;
+    let w110 = fx * fy * oz;
+    let w001 = ox * oy * fz;
+    let w101 = fx * oy * fz;
+    let w011 = ox * fy * fz;
+    let w111 = fx * fy * fz;
+
+    let mut kappa = 0.0_f64;
+    let mut jr = 0.0_f64;
+    let mut jg = 0.0_f64;
+    let mut jb = 0.0_f64;
+    let corners = [
+        (x0, y0, z0, w000),
+        (x1, y0, z0, w100),
+        (x0, y1, z0, w010),
+        (x1, y1, z0, w110),
+        (x0, y0, z1, w001),
+        (x1, y0, z1, w101),
+        (x0, y1, z1, w011),
+        (x1, y1, z1, w111),
+    ];
+    for (cx, cy, cz, wt) in corners {
+        if let Some(flat) = voxel_to_flat(cx, cy, cz, nx, ny, nz) {
+            let (k, j) = grid.sample_flat(flat);
+            kappa += wt * k;
+            jr += wt * j[0];
+            jg += wt * j[1];
+            jb += wt * j[2];
+        }
+    }
+    let vs = grid.voxel_size();
+    Some((kappa, [jr, jg, jb], vs[0].min(vs[1]).min(vs[2])))
+}
+
+/// Samples nested grids with 8-corner trilinear filtering and smooth
+/// inner-to-outer boundary feathering over `m_norm in [0.82, 1.0]`.
+#[inline]
+#[must_use]
+fn sample_nested_trilinear(
+    grid: &NestedVoxelGrid,
+    pos: [f64; 3],
+) -> Option<(f64, [f64; 3], f64)> {
+    let m_x = ((pos[0] - grid.inner.center[0]) / grid.inner.half_extents[0]).abs();
+    let m_y = ((pos[1] - grid.inner.center[1]) / grid.inner.half_extents[1]).abs();
+    let m_z = ((pos[2] - grid.inner.center[2]) / grid.inner.half_extents[2]).abs();
+    let m_norm = m_x.max(m_y).max(m_z);
+    if m_norm <= 1.0
+        && let Some((ki, ji, hi)) = sample_grid_trilinear(&grid.inner, pos)
+    {
+        if m_norm > 0.82
+            && let Some((ko, jo, ho)) = sample_grid_trilinear(&grid.outer, pos)
+        {
+            let t = ((m_norm - 0.82) / 0.18).clamp(0.0, 1.0);
+            let w_out = t * t * (3.0 - 2.0 * t);
+            let w_in = 1.0 - w_out;
+            return Some((
+                w_in * ki + w_out * ko,
+                [
+                    w_in * ji[0] + w_out * jo[0],
+                    w_in * ji[1] + w_out * jo[1],
+                    w_in * ji[2] + w_out * jo[2],
+                ],
+                w_in * hi + w_out * ho,
+            ));
+        }
+        return Some((ki, ji, hi));
+    }
+    sample_grid_trilinear(&grid.outer, pos)
+}
+
 /// Gathers overlapping particles into one `VoxelGrid` (3D tent kernel
-/// normalized by exact integral `pi * R^3 / 3`).
+/// normalized by exact integral `pi * R^3 / 3`, mass-conserving `m_j * w_3d`).
 #[allow(
     clippy::too_many_lines,
     reason = "stackless LBVH gather deposition mirrors galaxy_volrt_deposit"
@@ -542,8 +691,10 @@ pub fn deposit_to_single_grid(
 ) {
     let vs = grid.voxel_size();
     let max_v = vs[0].max(vs[1]).max(vs[2]);
-    let r_base = 1.5 * max_v;
-    let inv_norm_base = 3.0 / (std::f64::consts::PI * r_base * r_base * r_base);
+    let r_star = (1.75 * max_v).max(0.45);
+    let r_gas_min = 1.35 * max_v;
+    let r_gas_cap = 1.55_f64.max(r_gas_min);
+    let inv_norm_star = 3.0 / (std::f64::consts::PI * r_star * r_star * r_star);
     let n_vox = grid.len();
     let dims = grid.dims;
     let center = grid.center;
@@ -573,7 +724,8 @@ pub fn deposit_to_single_grid(
                 break;
             };
             let node_mh = tree.max_h_smooth.get(ni).copied().unwrap_or(0.0);
-            let sr = r_base.max(2.0 * node_mh);
+            let sr_gas = (1.25 * node_mh).clamp(r_gas_min, r_gas_cap);
+            let sr = r_star.max(sr_gas);
             if tree.aabb_dist2(ni, cx, cy, cz) > sr * sr {
                 cur = skip;
                 continue;
@@ -607,57 +759,61 @@ pub fn deposit_to_single_grid(
                     let dy = py - cy;
                     let dz = pz - cz;
                     let r2 = dx * dx + dy * dy + dz * dz;
+                    let kind = state.kind.get(j).copied();
                     let gi_opt = particle_to_gas
                         .get(j)
                         .copied()
                         .filter(|&g| g != u32::MAX)
                         .and_then(|g| usize::try_from(g).ok());
-                    let h_j = gi_opt
-                        .and_then(|gi| gas.h_smooth.get(gi).copied())
-                        .unwrap_or(0.0);
-                    let r_eff = r_base.max(2.0 * h_j);
+                    let r_eff = if kind == Some(ParticleKind::GasNebula) {
+                        let h_j = gi_opt
+                            .and_then(|gi| gas.h_smooth.get(gi).copied())
+                            .unwrap_or(0.0);
+                        (1.25 * h_j).clamp(r_gas_min, r_gas_cap)
+                    } else {
+                        r_star
+                    };
                     if r2 >= r_eff * r_eff {
                         continue;
                     }
-                    let inv_norm = if r_eff > r_base {
-                        3.0 / (std::f64::consts::PI * r_eff * r_eff * r_eff)
+                    let inv_norm = if (r_eff - r_star).abs() <= 0.0 {
+                        inv_norm_star
                     } else {
-                        inv_norm_base
+                        3.0 / (std::f64::consts::PI * r_eff * r_eff * r_eff)
                     };
                     let w = (1.0 - r2.sqrt() / r_eff) * inv_norm;
-                    let kind = state.kind.get(j).copied();
                     let lum = state.lum.get(j).copied().unwrap_or(1.0);
                     let temp_k = state.temp_k.get(j).copied().unwrap_or(5000.0);
                     match kind {
                         Some(ParticleKind::GasNebula) => {
                             let (rho_g, dust_z, sfr_g) =
-                                gi_opt.map_or((m * 0.05, 0.01, 0.0), |gi| {
+                                gi_opt.map_or((m * 0.05, 0.015, 0.0), |gi| {
                                     (
                                         gas.rho.get(gi).copied().unwrap_or(0.0),
-                                        gas.dust_frac.get(gi).copied().unwrap_or(0.01),
+                                        gas.dust_frac.get(gi).copied().unwrap_or(0.015),
                                         gas.sfr.get(gi).copied().unwrap_or(0.0),
                                     )
                                 });
-                            kappa += rho_g * dust_z * w;
-                            if sfr_g > 0.0 {
-                                // H-alpha crimson + O-III teal emission.
-                                let e_ha = sfr_g * w * 12.0;
+                            kappa += 55_000.0 * m * dust_z * w;
+                            let h_act = sfr_g * 160.0 + (rho_g - 0.0012).max(0.0) * 180.0;
+                            if h_act > 0.0 {
+                                // H-alpha crimson emission knot.
+                                let e_ha = 95.0 * m * h_act.min(4.0) * w;
                                 jr += e_ha * 1.00;
-                                jg += e_ha * 0.24;
-                                jb += e_ha * 0.34;
+                                jg += e_ha * 0.18;
+                                jb += e_ha * 0.32;
                             }
                         }
                         Some(ParticleKind::Bulge) => {
-                            let rgb = planck_blackbody_rgb(temp_k.clamp(3000.0, 5200.0));
-                            let e = lum * w * 1.2;
+                            let rgb = planck_chroma_rgb(temp_k.clamp(3200.0, 5200.0));
+                            let e = 95.0 * m * lum * w;
                             jr += e * rgb[0];
                             jg += e * rgb[1];
                             jb += e * rgb[2];
                         }
                         Some(ParticleKind::DiskStar) => {
-                            let rgb =
-                                planck_blackbody_rgb(temp_k.clamp(3500.0, 32_000.0));
-                            let e = lum * w;
+                            let rgb = planck_chroma_rgb(temp_k.clamp(3500.0, 28_000.0));
+                            let e = 78.0 * m * lum * w;
                             jr += e * rgb[0];
                             jg += e * rgb[1];
                             jb += e * rgb[2];
@@ -1040,8 +1196,13 @@ pub fn trace_nested_ray(
             origin[1] + t * dir[1],
             origin[2] + t * dir[2],
         ];
-        let Some((kappa, j_rgb, _sm, h_vox)) = grid.sample_world(pos) else {
+        let Some((kappa_raw, j_rgb, h_vox)) = sample_nested_trilinear(grid, pos) else {
             break;
+        };
+        let kappa = if kappa_raw > 0.0 {
+            kappa_raw * dust_filament_mod(pos[0], pos[1], pos[2])
+        } else {
+            0.0
         };
         let step = (h_vox * 0.75).min(t_end - t).max(1.0e-4);
         let tr0 = (-tau[0]).exp();
@@ -1357,12 +1518,405 @@ pub fn composite_volrt_background_and_stars(
     }
 }
 
+/// Lightweight dust-extinction volume used to attenuate resolved pinpoint
+/// stars and compact H-II knots against the exact 3D filamentary dust grid.
+#[derive(Debug, Clone)]
+pub struct DustVolume {
+    /// Inner grid dimensions `(nx, ny, nz)`.
+    pub in_dims: [usize; 3],
+    /// Outer grid dimensions `(nx, ny, nz)`.
+    pub out_dims: [usize; 3],
+    /// Shared grid center (`CoM`) in world coordinates.
+    pub center: [f64; 3],
+    /// Inner grid half-extents (`kpc`).
+    pub in_half: [f64; 3],
+    /// Outer grid half-extents (`kpc`).
+    pub out_half: [f64; 3],
+    /// Inner grid dust extinction `kappa` (`f32`).
+    pub in_kappa: Vec<f32>,
+    /// Outer grid dust extinction `kappa` (`f32`).
+    pub out_kappa: Vec<f32>,
+}
+
+impl DustVolume {
+    /// Builds a [`DustVolume`] by cloning dust extinction from a nested grid.
+    #[must_use]
+    pub fn from_nested(grid: &NestedVoxelGrid) -> Self {
+        Self {
+            in_dims: grid.inner.dims,
+            out_dims: grid.outer.dims,
+            center: grid.inner.center,
+            in_half: grid.inner.half_extents,
+            out_half: grid.outer.half_extents,
+            in_kappa: grid.inner.kappa_dust.clone(),
+            out_kappa: grid.outer.kappa_dust.clone(),
+        }
+    }
+
+    /// Builds a [`DustVolume`] from raw CUDA bitwise-`f32` `kappa` downloads.
+    #[must_use]
+    pub fn from_raw_u32(
+        in_dims: [usize; 3],
+        out_dims: [usize; 3],
+        center: [f64; 3],
+        in_half: [f64; 3],
+        out_half: [f64; 3],
+        in_kappa_u32: &[u32],
+        out_kappa_u32: &[u32],
+    ) -> Self {
+        Self {
+            in_dims,
+            out_dims,
+            center,
+            in_half,
+            out_half,
+            in_kappa: in_kappa_u32.iter().map(|&b| f32::from_bits(b)).collect(),
+            out_kappa: out_kappa_u32.iter().map(|&b| f32::from_bits(b)).collect(),
+        }
+    }
+
+    /// Samples trilinear `kappa` from one dust grid level.
+    #[inline]
+    #[must_use]
+    fn sample_level(
+        kap: &[f32],
+        dims: [usize; 3],
+        center: [f64; 3],
+        half: [f64; 3],
+        pos: [f64; 3],
+    ) -> Option<f64> {
+        let [nx, ny, nz] = dims;
+        let rx = (pos[0] - center[0]) / half[0];
+        let ry = (pos[1] - center[1]) / half[1];
+        let rz = (pos[2] - center[2]) / half[2];
+        if !rx.is_finite()
+            || !ry.is_finite()
+            || !rz.is_finite()
+            || !(-1.0..=1.0).contains(&rx)
+            || !(-1.0..=1.0).contains(&ry)
+            || !(-1.0..=1.0).contains(&rz)
+        {
+            return None;
+        }
+        let axis_lerp = |rel: f64, dim: usize| -> (usize, usize, f64) {
+            let max_i = dim.saturating_sub(1);
+            #[allow(
+                clippy::manual_midpoint,
+                reason = "matches galaxy_volrt.cu 0.5 * (rel + 1.0) bit-for-bit"
+            )]
+            let u = (0.5 * (rel + 1.0) * usize_to_f64(dim) - 0.5)
+                .clamp(0.0, usize_to_f64(max_i));
+            let i0 = floor_idx(u, max_i);
+            let i1 = (i0 + 1).min(max_i);
+            (i0, i1, (u - usize_to_f64(i0)).clamp(0.0, 1.0))
+        };
+        let (x0, x1, fx) = axis_lerp(rx, nx);
+        let (y0, y1, fy) = axis_lerp(ry, ny);
+        let (z0, z1, fz) = axis_lerp(rz, nz);
+        let (ox, oy, oz) = (1.0 - fx, 1.0 - fy, 1.0 - fz);
+        let corners = [
+            (x0, y0, z0, ox * oy * oz),
+            (x1, y0, z0, fx * oy * oz),
+            (x0, y1, z0, ox * fy * oz),
+            (x1, y1, z0, fx * fy * oz),
+            (x0, y0, z1, ox * oy * fz),
+            (x1, y0, z1, fx * oy * fz),
+            (x0, y1, z1, ox * fy * fz),
+            (x1, y1, z1, fx * fy * fz),
+        ];
+        let mut acc = 0.0_f64;
+        for (cx, cy, cz, wt) in corners {
+            if let Some(flat) = voxel_to_flat(cx, cy, cz, nx, ny, nz) {
+                acc += wt * f64::from(kap.get(flat).copied().unwrap_or(0.0));
+            }
+        }
+        Some(acc)
+    }
+
+    /// Samples feathered nested trilinear dust extinction with filament modulation.
+    #[inline]
+    #[must_use]
+    pub fn sample_kappa(&self, pos: [f64; 3]) -> f64 {
+        let m_x = ((pos[0] - self.center[0]) / self.in_half[0]).abs();
+        let m_y = ((pos[1] - self.center[1]) / self.in_half[1]).abs();
+        let m_z = ((pos[2] - self.center[2]) / self.in_half[2]).abs();
+        let m_norm = m_x.max(m_y).max(m_z);
+        let k_raw = if m_norm <= 1.0
+            && let Some(ki) = Self::sample_level(
+                &self.in_kappa,
+                self.in_dims,
+                self.center,
+                self.in_half,
+                pos,
+            ) {
+            if m_norm > 0.82
+                && let Some(ko) = Self::sample_level(
+                    &self.out_kappa,
+                    self.out_dims,
+                    self.center,
+                    self.out_half,
+                    pos,
+                )
+            {
+                let t = ((m_norm - 0.82) / 0.18).clamp(0.0, 1.0);
+                let w_out = t * t * (3.0 - 2.0 * t);
+                (1.0 - w_out) * ki + w_out * ko
+            } else {
+                ki
+            }
+        } else {
+            Self::sample_level(
+                &self.out_kappa,
+                self.out_dims,
+                self.center,
+                self.out_half,
+                pos,
+            )
+            .unwrap_or(0.0)
+        };
+        if k_raw > 0.0 {
+            k_raw * dust_filament_mod(pos[0], pos[1], pos[2])
+        } else {
+            0.0
+        }
+    }
+
+    /// Traces 20-step green-band dust optical depth `tau_V` from `pos` to `eye`.
+    #[inline]
+    #[must_use]
+    pub fn trace_dust_tau_to_eye(&self, pos: [f64; 3], eye: [f64; 3]) -> f64 {
+        const STEPS: u32 = 20;
+        let vx = eye[0] - pos[0];
+        let vy = eye[1] - pos[1];
+        let vz = eye[2] - pos[2];
+        let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+        if dist < 1.0e-6 {
+            return 0.0;
+        }
+        let inv = 1.0 / dist;
+        let dx = vx * inv;
+        let dy = vy * inv;
+        let dz = vz * inv;
+        // Clamp march distance to outer grid exit plane for efficiency.
+        let mut t_max = dist;
+        for (o, d, c, h) in [
+            (pos[0], dx, self.center[0], self.out_half[0]),
+            (pos[1], dy, self.center[1], self.out_half[1]),
+            (pos[2], dz, self.center[2], self.out_half[2]),
+        ] {
+            if d.abs() >= 1.0e-12 {
+                let bound = if d > 0.0 { c + h } else { c - h };
+                let t_hit = (bound - o) / d;
+                if t_hit > 0.0 && t_hit < t_max {
+                    t_max = t_hit;
+                }
+            }
+        }
+        if t_max <= 1.0e-5 {
+            return 0.0;
+        }
+        let dt = t_max / f64::from(STEPS);
+        let mut tau = 0.0_f64;
+        for s in 0..STEPS {
+            let t = (f64::from(s) + 0.5) * dt;
+            let p = [pos[0] + t * dx, pos[1] + t * dy, pos[2] + t * dz];
+            tau += self.sample_kappa(p) * dt;
+            if tau > 16.0 {
+                return 16.0;
+            }
+        }
+        tau
+    }
+}
+
+/// Composites crisp 3D dust-attenuated pinpoint stars, compact H-II crimson
+/// knots, and incandescent SMBH cores onto strip `[y0, y0 + img.height)`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass projection with strip culling and dust attenuation"
+)]
+pub fn composite_volrt_resolved_particles(
+    img: &mut HdrImage,
+    state: &GalaxyState,
+    gas: &GasState,
+    dust: &DustVolume,
+    cam: &GalaxyCamera,
+    y0: usize,
+) {
+    let w = img.width;
+    let th = img.height;
+    let h = cam.height;
+    if w == 0 || th == 0 || state.is_empty() {
+        return;
+    }
+    let basis = volrt_camera_basis(cam);
+    let w_f = usize_to_f64(w);
+    let h_f = usize_to_f64(h);
+    let y0_f = usize_to_f64(y0);
+    let y1_f = usize_to_f64(y0.saturating_add(th));
+    let px_scale = (h_f / 1080.0).sqrt().clamp(0.7, 3.2);
+    let n_f = usize_to_f64(state.len()).max(1.0);
+    let n_boost = (n_f / 16_384.0).sqrt().clamp(0.5, 4.0);
+    let star_scale = n_boost / px_scale;
+
+    for i in 0..state.len() {
+        let Some(&kind) = state.kind.get(i) else {
+            break;
+        };
+        if kind == ParticleKind::DarkMatter {
+            continue;
+        }
+        let (Some(&px), Some(&py), Some(&pz), Some(&m)) = (
+            state.x.get(i),
+            state.y.get(i),
+            state.z.get(i),
+            state.mass.get(i),
+        ) else {
+            continue;
+        };
+        let rx = px - basis.eye[0];
+        let ry = py - basis.eye[1];
+        let rz = pz - basis.eye[2];
+        let z_cam = rx * basis.fwd[0] + ry * basis.fwd[1] + rz * basis.fwd[2];
+        if z_cam <= 0.5 || !z_cam.is_finite() {
+            continue;
+        }
+        let x_cam = rx * basis.right[0] + ry * basis.right[1] + rz * basis.right[2];
+        let y_cam = rx * basis.up[0] + ry * basis.up[1] + rz * basis.up[2];
+        let ndc_x = x_cam / (z_cam * basis.half_w);
+        let ndc_y = y_cam / (z_cam * basis.half_h);
+        if ndc_x.abs() > 1.15 || ndc_y.abs() > 1.15 {
+            continue;
+        }
+        let sx = f64::midpoint(ndc_x, 1.0) * w_f;
+        let sy = 0.5 * (1.0 - ndc_y) * h_f;
+
+        // Deterministic per-particle sparkle factor so OB giants pop organically.
+        let mut h_u = (u64::try_from(i).unwrap_or(0)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h_u = (h_u ^ (h_u >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let u_var = f64::from_bits(0x3FF0_0000_0000_0000 | (h_u >> 12)) - 1.0;
+
+        let lum = state.lum.get(i).copied().unwrap_or(1.0);
+        let temp_k = state.temp_k.get(i).copied().unwrap_or(5500.0);
+        let (sigma, flux, rgb) = match kind {
+            ParticleKind::Smbh => (
+                1.15 * px_scale,
+                3.2 * cam.exposure / px_scale,
+                [1.0, 0.94, 0.80],
+            ),
+            ParticleKind::Bulge => {
+                if u_var < 0.72 {
+                    continue;
+                }
+                let rgb = planck_chroma_rgb(temp_k.clamp(3200.0, 5200.0));
+                let boost = if u_var > 0.97 { 4.2 } else { 1.0 };
+                let s = (0.58 + 0.18 * u_var) * px_scale;
+                let f = 1_400.0 * m * lum * boost * cam.exposure * star_scale;
+                (s, f, rgb)
+            }
+            ParticleKind::DiskStar => {
+                let is_hot = temp_k > 11_000.0;
+                if !is_hot && u_var < 0.65 {
+                    continue;
+                }
+                let rgb = planck_chroma_rgb(temp_k.clamp(3500.0, 28_000.0));
+                let boost = if u_var > 0.985 {
+                    6.5
+                } else if is_hot && u_var > 0.82 {
+                    3.2
+                } else {
+                    1.0
+                };
+                let s = if u_var > 0.985 {
+                    0.85 * px_scale
+                } else {
+                    (0.55 + 0.18 * u_var) * px_scale
+                };
+                let f = 1_850.0 * m * lum * boost * cam.exposure * star_scale;
+                (s, f, rgb)
+            }
+            ParticleKind::GasNebula => {
+                let gi_opt = gas
+                    .particle_to_gas
+                    .get(i)
+                    .copied()
+                    .filter(|&g| g != u32::MAX)
+                    .and_then(|g| usize::try_from(g).ok());
+                let (rho_g, sfr_g) = gi_opt.map_or((0.0, 0.0), |gi| {
+                    (
+                        gas.rho.get(gi).copied().unwrap_or(0.0),
+                        gas.sfr.get(gi).copied().unwrap_or(0.0),
+                    )
+                });
+                let act = sfr_g * 160.0 + (rho_g - 0.0012).max(0.0) * 180.0;
+                if act <= 0.08 || u_var < 0.72 {
+                    continue;
+                }
+                let col = if u_var > 0.92 {
+                    [1.00, 0.28, 0.44]
+                } else {
+                    [1.00, 0.14, 0.28]
+                };
+                let s = (1.10 + 0.85 * u_var) * px_scale;
+                let f = 1_450.0 * m * act.min(3.0) * cam.exposure * star_scale;
+                (s, f, col)
+            }
+            ParticleKind::DarkMatter => continue,
+        };
+
+        let reach = (sigma * 3.8).max(2.0);
+        if sy + reach < y0_f
+            || sy - reach >= y1_f
+            || sx + reach < 0.0
+            || sx - reach >= w_f
+        {
+            continue;
+        }
+        let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
+        let tr0 = (-CCM_EXTINCTION_RGB[0] * tau_v).exp();
+        let tr1 = (-CCM_EXTINCTION_RGB[1] * tau_v).exp();
+        let tr2 = (-CCM_EXTINCTION_RGB[2] * tau_v).exp();
+        let c_r = flux * rgb[0] * tr0;
+        let c_g = flux * rgb[1] * tr1;
+        let c_b = flux * rgb[2] * tr2;
+        if c_r + c_g + c_b < 1.0e-5 {
+            continue;
+        }
+
+        let py0 = floor_idx((sy - reach).max(0.0), y0 + th - 1).max(y0);
+        let py1 = floor_idx((sy + reach).ceil().min(y1_f - 1.0), y0 + th - 1);
+        let px0 = floor_idx((sx - reach).max(0.0), w.saturating_sub(1));
+        let px1 = floor_idx((sx + reach).ceil().min(w_f - 1.0), w.saturating_sub(1));
+        let inv_2s2 = 0.5 / (sigma * sigma);
+        let inv_2h2 = inv_2s2 * 0.18;
+        for py_i in py0..=py1 {
+            let dy = usize_to_f64(py_i) + 0.5 - sy;
+            let dy2 = dy * dy;
+            let row = (py_i - y0) * w;
+            for px_i in px0..=px1 {
+                let dx = usize_to_f64(px_i) + 0.5 - sx;
+                let r2 = dx * dx + dy2;
+                let wt = (-r2 * inv_2s2).exp() + 0.14 * (-r2 * inv_2h2).exp();
+                if wt > 1.0e-5
+                    && let Some(dst) = img.rgb_f32.get_mut(row + px_i)
+                {
+                    dst[0] = f64_to_f32_lossy(f64::from(dst[0]) + c_r * wt);
+                    dst[1] = f64_to_f32_lossy(f64::from(dst[1]) + c_g * wt);
+                    dst[2] = f64_to_f32_lossy(f64::from(dst[2]) + c_b * wt);
+                }
+            }
+        }
+    }
+}
+
 /// Renders a strip `[y0, y0 + tile_h)` of `grid` into a linear [`HdrImage`]
 /// using parallel row workers (`std::thread::scope`, deterministic per-pixel
-/// RNG) and dust-attenuated deep-field background compositing.
+/// RNG), dust-attenuated deep-field background, and resolved pinpoint stars.
 #[must_use]
 pub fn render_volrt_tile(
     grid: &NestedVoxelGrid,
+    state: &GalaxyState,
+    gas: &GasState,
     cam: &GalaxyCamera,
     y0: usize,
     tile_h: usize,
@@ -1383,6 +1937,8 @@ pub fn render_volrt_tile(
         ];
     }
     composite_volrt_background_and_stars(&mut img, &taus, cam, y0);
+    let dust = DustVolume::from_nested(grid);
+    composite_volrt_resolved_particles(&mut img, state, gas, &dust, cam, y0);
     img
 }
 
@@ -1390,10 +1946,12 @@ pub fn render_volrt_tile(
 #[must_use]
 pub fn render_volrt_hdr(
     grid: &NestedVoxelGrid,
+    state: &GalaxyState,
+    gas: &GasState,
     cam: &GalaxyCamera,
     seed: u64,
 ) -> HdrImage {
-    render_volrt_tile(grid, cam, 0, cam.height, seed)
+    render_volrt_tile(grid, state, gas, cam, 0, cam.height, seed)
 }
 
 // - tests section                                                                    - //

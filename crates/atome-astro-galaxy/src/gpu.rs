@@ -2024,6 +2024,7 @@ mod live {
         out_jb: CudaSlice<u32>,
         grid_f64: CudaSlice<f64>,
         grid_u32: CudaSlice<u32>,
+        dust: crate::volrt::DustVolume,
         /// Total voxel count across `inner` + `outer` grids.
         pub total_voxels: usize,
     }
@@ -2241,6 +2242,17 @@ mod live {
             ];
             let grid_f64 = rt.htod(s, &g_f64)?;
             let grid_u32 = rt.htod(s, &g_u32)?;
+            let h_in_k = rt.dtoh(s, &in_kappa)?;
+            let h_out_k = rt.dtoh(s, &out_kappa)?;
+            let dust = crate::volrt::DustVolume::from_raw_u32(
+                in_dims,
+                out_dims,
+                com,
+                INNER_GRID_HALF,
+                [OUTER_GRID_HALF; 3],
+                &h_in_k,
+                &h_out_k,
+            );
             let timings = super::VolrtDepositTimings {
                 deposit_ms,
                 majorant_ms,
@@ -2258,19 +2270,20 @@ mod live {
                     out_jb,
                     grid_f64,
                     grid_u32,
+                    dust,
                     total_voxels: in_nv + out_nv,
                 },
                 timings,
             ))
         }
 
-        /// Renders strip `[y0, y0 + tile_h)` on GPU (chunked to keep VRAM
-        /// output buffers `<= 100 MiB` even at 18K width) and composites sky.
+        /// Renders raw volumetric strip `[y0, y0 + tile_h)` on GPU without sky
+        /// or resolved-particle compositing (used for `0`-ULP CPU vs GPU parity).
         ///
         /// # Errors
         ///
         /// Returns [`McError`] on launch or copy failure.
-        pub fn render_tile(
+        pub fn render_tile_raw(
             &self,
             rt: &CudaRuntime,
             renderer: &GpuVolrtRenderer,
@@ -2278,10 +2291,9 @@ mod live {
             y0: usize,
             tile_h: usize,
             seed: u64,
-        ) -> Result<(atome_astro_rt::ppm::HdrImage, f64), McError> {
-            use crate::volrt::{
-                composite_volrt_background_and_stars, volrt_camera_basis,
-            };
+        ) -> Result<(atome_astro_rt::ppm::HdrImage, Vec<[f64; 3]>, f64), McError>
+        {
+            use crate::volrt::volrt_camera_basis;
             use atome_astro_rt::ppm::{HdrImage, f64_to_f32};
             use std::time::Instant;
 
@@ -2291,7 +2303,7 @@ mod live {
             let th = tile_h.min(cam.height.saturating_sub(y0));
             let mut img = HdrImage::zeros(w, th);
             if w == 0 || th == 0 {
-                return Ok((img, 0.0));
+                return Ok((img, Vec::new(), 0.0));
             }
             let basis = volrt_camera_basis(cam);
             let cam_arr = [
@@ -2381,8 +2393,39 @@ mod live {
                 }
                 row_off += rows;
             }
+            Ok((img, tau_all, t0.elapsed().as_secs_f64() * 1_000.0))
+        }
+
+        /// Renders strip `[y0, y0 + tile_h)` on GPU (chunked to keep VRAM
+        /// output buffers `<= 100 MiB` even at 18K width) and composites sky
+        /// plus 3D dust-attenuated pinpoint stars & compact H-II knots.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on launch or copy failure.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "passes particle/gas buffers for dust-attenuated star compositing"
+        )]
+        pub fn render_tile(
+            &self,
+            rt: &CudaRuntime,
+            renderer: &GpuVolrtRenderer,
+            state: &GalaxyState,
+            gas: &crate::types::GasState,
+            cam: &crate::render::GalaxyCamera,
+            y0: usize,
+            tile_h: usize,
+            seed: u64,
+        ) -> Result<(atome_astro_rt::ppm::HdrImage, f64), McError> {
+            use crate::volrt::{
+                composite_volrt_background_and_stars, composite_volrt_resolved_particles,
+            };
+            let (mut img, tau_all, raw_ms) =
+                self.render_tile_raw(rt, renderer, cam, y0, tile_h, seed)?;
             composite_volrt_background_and_stars(&mut img, &tau_all, cam, y0);
-            Ok((img, t0.elapsed().as_secs_f64() * 1_000.0))
+            composite_volrt_resolved_particles(&mut img, state, gas, &self.dust, cam, y0);
+            Ok((img, raw_ms))
         }
     }
 
@@ -3397,8 +3440,8 @@ mod tests {
             &tree,
             crate::volrt::VolRtGridPreset::Tiny,
         )?;
-        let (gpu_img, _ms) =
-            g_scene.render_tile(&rt, &renderer, &cam, 0, cam.height, 0x564F_4C52)?;
+        let (gpu_img, _gpu_tau, _ms) =
+            g_scene.render_tile_raw(&rt, &renderer, &cam, 0, cam.height, 0x564F_4C52)?;
         let mut max_nr = 0.0_f64;
         for (c, g) in cpu_rad.iter().zip(&gpu_img.rgb_f32) {
             max_nr = max_nr.max((c[0] - f64::from(g[0])).abs());

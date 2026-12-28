@@ -58,7 +58,7 @@ const IMAX_DEFAULT_HEIGHT: usize = 12_588;
 const AUTO_TILE_HEIGHT: usize = 512;
 
 /// Magic prefix for resumable `.hdrf32` galaxy tile checkpoints.
-const TILE_MAGIC: &[u8; 8] = b"ATOMGF32";
+const TILE_MAGIC: &[u8; 8] = b"ATOMGF33";
 
 /// Header byte size: magic(8) + w,h,y0,th,n(5*4) + seed(8) = 36 bytes.
 const TILE_HEADER_BYTES: usize = 36;
@@ -190,6 +190,7 @@ struct CliOptions {
     particles: Option<usize>,
     steps: Option<u32>,
     dt: f64,
+    dt_set: bool,
     softening: f64,
     theta: f64,
     solver: Option<SolverKind>,
@@ -224,6 +225,7 @@ impl Default for CliOptions {
             particles: None,
             steps: None,
             dt: params.dt,
+            dt_set: false,
             softening: params.softening,
             theta: params.theta,
             solver: None,
@@ -354,7 +356,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--steps" => {
                 opts.steps = Some(parse_u32(&next_arg(args, &mut i, flag)?, flag)?);
             }
-            "--dt" => opts.dt = parse_f64(&next_arg(args, &mut i, flag)?, flag)?,
+            "--dt" => {
+                opts.dt = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
+                opts.dt_set = true;
+            }
             "--softening" => {
                 opts.softening = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
             }
@@ -446,6 +451,11 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
 }
 
 /// Applies Hubble/IMAX framing defaults unless explicitly overridden on CLI.
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "flat per-mode framing and dt default table"
+)]
 fn apply_mode_defaults(opts: &mut CliOptions) {
     match opts.mode {
         Mode::Hero => {
@@ -490,34 +500,52 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         }
         Mode::Spiral | Mode::GrandDesign => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 25.0;
+                opts.cam_dist = 36.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 1.10;
+                opts.cam_el = 1.15;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.72;
             }
         }
         Mode::Sombrero => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 26.0;
+                opts.cam_dist = 42.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 0.08;
+                opts.cam_el = 0.095;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.68;
             }
         }
         Mode::Antennae => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 52.0;
+                opts.cam_dist = 50.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 0.65;
+                opts.cam_el = 0.85;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.74;
+            }
+            if !opts.dt_set {
+                opts.dt = 0.025;
             }
         }
         Mode::Cartwheel => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 32.0;
+                opts.cam_dist = 38.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 1.25;
+                opts.cam_el = 1.22;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.72;
+            }
+            if !opts.dt_set {
+                opts.dt = 0.025;
             }
         }
         Mode::Parity
@@ -1129,7 +1157,7 @@ fn render_volrt_full_frame(
         )
         .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
         let (img, ren_ms) = scene
-            .render_tile(&gpu.rt, renderer, cam, 0, cam.height, seed)
+            .render_tile(&gpu.rt, renderer, state, gas, cam, 0, cam.height, seed)
             .map_err(|e| format!("GPU VolRT render failed: {e}"))?;
         out_line(&format!(
             "VOLRT_GPU preset={preset:?} voxels={} deposit_ms={:.2} \
@@ -1145,11 +1173,15 @@ fn render_volrt_full_frame(
     atome_astro_galaxy::volrt::deposit_particles_to_grid(state, gas, tree, &mut grid)
         .map_err(|e| format!("VolRT deposit failed: {e}"))?;
     Ok(atome_astro_galaxy::volrt::render_volrt_hdr(
-        &grid, cam, seed,
+        &grid, state, gas, cam, seed,
     ))
 }
 
 /// Executes `spiral`, `merger`, `plummer`, or `snapshot` rendering modes.
+#[allow(
+    clippy::too_many_lines,
+    reason = "visual simulation loop with optional GPU session and resume skip"
+)]
 fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
     let n = opts.particles.unwrap_or(VISUAL_DEFAULT_PARTICLES);
     let total_steps = opts.steps.unwrap_or_else(|| opts.mode.default_steps());
@@ -1206,6 +1238,17 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
 
     let mut entries = Vec::with_capacity(usize::try_from(opts.frames).unwrap_or(1));
     let mut steps_done = 0_u32;
+    let skip_step_on_resume = if opts.frames == 1 && opts.exec.resume {
+        let filename = format!("{}.ppm", opts.mode.label());
+        let path = ctx.out_dir.join(&filename);
+        let (_, alt_tag) = companion_tonemap(opts.tonemap);
+        let alt_path = ctx
+            .out_dir
+            .join(format!("{}_{alt_tag}.ppm", opts.mode.label()));
+        path.exists() && (!opts.layers.dual_tonemap || alt_path.exists())
+    } else {
+        false
+    };
     for frame_idx in 0..opts.frames {
         let target = if opts.frames == 1 {
             total_steps
@@ -1213,7 +1256,11 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
             let num = u64::from(total_steps) * u64::from(frame_idx + 1);
             u32::try_from(num / u64::from(opts.frames)).unwrap_or(total_steps)
         };
-        let delta = target.saturating_sub(steps_done);
+        let delta = if skip_step_on_resume {
+            0
+        } else {
+            target.saturating_sub(steps_done)
+        };
         if let Some(rep) =
             step_visual_state(&mut state, &mut gas, &ctx, &mut gpu_session, delta)?
         {
@@ -1499,7 +1546,9 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         }
         let t0 = Instant::now();
         let tile = if let Some(ref g) = cpu_volrt_grid {
-            atome_astro_galaxy::volrt::render_volrt_tile(g, &cam, row_start, th, seed)
+            atome_astro_galaxy::volrt::render_volrt_tile(
+                g, &state, &gas, &cam, row_start, th, seed,
+            )
         } else {
             #[cfg(feature = "cuda")]
             if let (Some(sc), Some(gpu)) =
@@ -1507,7 +1556,9 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                 && let Some(renderer) = gpu.volrt_renderer.as_ref()
             {
                 let (im, _ms) = sc
-                    .render_tile(&gpu.rt, renderer, &cam, row_start, th, seed)
+                    .render_tile(
+                        &gpu.rt, renderer, &state, &gas, &cam, row_start, th, seed,
+                    )
                     .map_err(|e| format!("GPU VolRT tile failed: {e}"))?;
                 im
             } else {
@@ -2343,7 +2394,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
                 GpuVolrtScene::upload_and_deposit(&rt, &vren, &s, &g, &tree, preset)
                     .map_err(|e| e.to_string())?;
             let (_im, ren_ms) = sc
-                .render_tile(&rt, &vren, &cam_v, 0, cam_v.height, seed)
+                .render_tile(&rt, &vren, &s, &g, &cam_v, 0, cam_v.height, seed)
                 .map_err(|e| e.to_string())?;
             record(
                 &mut rows,
