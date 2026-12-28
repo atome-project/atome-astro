@@ -426,5 +426,177 @@ int main()
                 static_cast<unsigned long long>(asc1.red_bits));
     std::printf("kerr_emulation_test: PASS (3 Kerr kernels + 2 shared "
                 "atome-mc-cuda kernels, CTA+batch+tile 0-bit invariant)\n");
+
+    // Regression: exact fl_gpu slow-light + flare strip covering global lane
+    // 46605 (px=131, py=45, s=1 -> local lane 1549 in row_start=44, h=4).
+    {
+        constexpr uint32_t w          = 256U;
+        constexpr uint32_t h          = 144U;
+        constexpr uint32_t row_start  = 44U;
+        constexpr uint32_t tile_h     = 4U;
+        constexpr uint32_t spp        = 4U;
+        constexpr uint32_t max_steps  = 512U;
+        constexpr uint64_t seed       = 0x4E455252ULL;
+        constexpr uint64_t stride     = static_cast<uint64_t>(max_steps) * 4ULL
+                                        + 16ULL;
+        constexpr double   mass       = 1.0;
+        constexpr double   spin       = 0.998;
+        const double       a          = spin * mass;
+        const double       r_isco     = kerr_isco_prograde(mass, spin);
+        const double       r_out_bl   = 24.0 * mass;
+        const double       r_cam      = 36.0;
+        constexpr double   cam_az     = 1.5707963267948966;
+        constexpr double   cam_el     = 0.045;
+        constexpr double   fov_y      = 0.72;
+        const double       eye_x = r_cam * std::cos(cam_el) * std::cos(cam_az);
+        const double       eye_y = r_cam * std::sin(cam_el);
+        const double       eye_z = r_cam * std::cos(cam_el) * std::sin(cam_az);
+        double fwd_u = -eye_x, fwd_v = -eye_y, fwd_w = -eye_z;
+        atome_astro::astro_normalize_dir(fwd_u, fwd_v, fwd_w);
+        double rgt_u = -fwd_w, rgt_v = 0.0, rgt_w = fwd_u;
+        atome_astro::astro_normalize_dir(rgt_u, rgt_v, rgt_w);
+        double up_u = rgt_v * fwd_w - rgt_w * fwd_v;
+        double up_v = rgt_w * fwd_u - rgt_u * fwd_w;
+        double up_w = rgt_u * fwd_v - rgt_v * fwd_u;
+        atome_astro::astro_normalize_dir(up_u, up_v, up_w);
+        const double half_h = std::tan(fov_y * 0.5);
+        const double half_w = half_h * (static_cast<double>(w)
+                                        / static_cast<double>(h));
+        const double params_f64[30] = {
+            mass,
+            spin,
+            eye_x, eye_y, eye_z,
+            fwd_u, fwd_v, fwd_w,
+            rgt_u, rgt_v, rgt_w,
+            up_u, up_v, up_w,
+            half_w, half_h,
+            60.0 * mass,
+            std::sqrt(r_isco * r_isco + a * a),
+            std::sqrt(r_out_bl * r_out_bl + a * a),
+            14.0,
+            0.0014,
+            0.08,
+            0.48,
+            6500.0 + 4000.0 * spin,
+            r_cam,
+            0.0,
+            2.2,
+            0.0,
+            0.3,
+            12000.0,
+        };
+        const uint32_t        n_rays = w * tile_h * spp;
+        std::vector<double>   rr(n_rays, 0.0), rg(n_rays, 0.0), rb(n_rays, 0.0);
+        std::vector<uint32_t> rerr(n_rays, 99U);
+        const uint32_t        nb     = (n_rays + 255U) / 256U;
+        const auto            sched  = make_schedule(nb, false);
+        atome_astro_shim::launch_permuted_1d(sched, nb, 256U, [&] {
+            grrt_kerr_slowlight_trace(
+                w, h, row_start, tile_h, spp, 0U, spp,
+                seed, 0ULL, stride, max_steps, params_f64,
+                1U, 1U, rr.data(), rg.data(), rb.data(), rerr.data());
+        });
+        double sum_r = 0.0;
+        for (uint32_t i = 0U; i < n_rays; ++i) {
+            if (rerr[i] != atome_astro::k_ok) {
+                const uint32_t g_lane = row_start * w * spp + i;
+                std::fprintf(stderr,
+                             "FAIL: slowlight flare ray_err[%u]=%u "
+                             "(global_lane=%u)\n",
+                             i, rerr[i], g_lane);
+                return 1;
+            }
+            if (!std::isfinite(rr[i]) || !std::isfinite(rg[i])
+                || !std::isfinite(rb[i]) || rr[i] < 0.0 || rg[i] < 0.0
+                || rb[i] < 0.0) {
+                std::fprintf(stderr,
+                             "FAIL: slowlight flare bad radiance at lane %u\n",
+                             i);
+                return 1;
+            }
+            sum_r += rr[i];
+        }
+        if (!(sum_r > 0.0)) {
+            std::fprintf(stderr, "FAIL: slowlight flare sum_r=%g\n", sum_r);
+            return 1;
+        }
+        std::printf("kerr_slowlight_flare_regression: PASS "
+                    "(n_rays=%u, sum_r=%.6f)\n", n_rays, sum_r);
+    }
+
+    // Smoke test: grrt_kerr_grmhd_trace on 16x12 frame and 8x8x8 synthetic grid.
+    {
+        constexpr uint32_t w = 16U, h = 12U, nr = 8U, nt = 8U, np = 8U;
+        constexpr uint32_t n_cells = nr * nt * np;
+        constexpr uint32_t n_px    = w * h;
+        std::vector<double> rho(n_cells, 0.0), u_int(n_cells, 0.0);
+        std::vector<double> sig(n_cells, 0.0);
+        for (uint32_t ip = 0U; ip < np; ++ip) {
+            for (uint32_t it = 0U; it < nt; ++it) {
+                for (uint32_t ir = 0U; ir < nr; ++ir) {
+                    const uint32_t fl = ir + nr * (it + nt * ip);
+                    if (it >= 2U && it <= 5U && ir >= 1U) {
+                        rho[fl]   = 0.5;
+                        u_int[fl] = 0.2;
+                        sig[fl]   = 0.15;
+                    }
+                }
+            }
+        }
+        constexpr double r_cam = 36.0, cam_az = 1.5707963267948966;
+        constexpr double cam_el = 0.045, fov_y = 0.72;
+        const double eye_x = r_cam * std::cos(cam_el) * std::cos(cam_az);
+        const double eye_y = r_cam * std::sin(cam_el);
+        const double eye_z = r_cam * std::cos(cam_el) * std::sin(cam_az);
+        double fwd_u = -eye_x, fwd_v = -eye_y, fwd_w = -eye_z;
+        atome_astro::astro_normalize_dir(fwd_u, fwd_v, fwd_w);
+        double rgt_u = -fwd_w, rgt_v = 0.0, rgt_w = fwd_u;
+        atome_astro::astro_normalize_dir(rgt_u, rgt_v, rgt_w);
+        double up_u = rgt_v * fwd_w - rgt_w * fwd_v;
+        double up_v = rgt_w * fwd_u - rgt_u * fwd_w;
+        double up_w = rgt_u * fwd_v - rgt_v * fwd_u;
+        atome_astro::astro_normalize_dir(up_u, up_v, up_w);
+        const double half_h = std::tan(fov_y * 0.5);
+        const double half_w = half_h * (static_cast<double>(w)
+                                        / static_cast<double>(h));
+        const double cam_f64[17] = {
+            eye_x, eye_y, eye_z,
+            fwd_u, fwd_v, fwd_w,
+            rgt_u, rgt_v, rgt_w,
+            up_u, up_v, up_w,
+            half_w, half_h,
+            1.5, 20.0, 0.998,
+        };
+        std::vector<double>   out_r(n_px, 0.0), out_g(n_px, 0.0);
+        std::vector<double>   out_b(n_px, 0.0);
+        std::vector<uint64_t> out_abs(n_px, 0ULL);
+        const uint32_t        nb    = (n_px + 255U) / 256U;
+        const auto            sched = make_schedule(nb, false);
+        atome_astro_shim::launch_permuted_1d(sched, nb, 256U, [&] {
+            grrt_kerr_grmhd_trace(
+                rho.data(), u_int.data(), sig.data(), cam_f64,
+                nr, nt, np, w, h, 1U, 128U, 0x4E455252ULL,
+                out_r.data(), out_g.data(), out_b.data(), out_abs.data());
+        });
+        double   sum_r   = 0.0;
+        uint64_t sum_abs = 0ULL;
+        for (uint32_t i = 0U; i < n_px; ++i) {
+            if (!std::isfinite(out_r[i]) || !std::isfinite(out_g[i])
+                || !std::isfinite(out_b[i]) || out_r[i] < 0.0
+                || out_g[i] < 0.0 || out_b[i] < 0.0) {
+                std::fprintf(stderr, "FAIL: grmhd bad pixel %u\n", i);
+                return 1;
+            }
+            sum_r += out_r[i];
+            sum_abs += out_abs[i];
+        }
+        if (!(sum_r > 0.0) || sum_abs == 0ULL) {
+            std::fprintf(stderr, "FAIL: grmhd sum_r=%g sum_abs=%llu\n",
+                         sum_r, static_cast<unsigned long long>(sum_abs));
+            return 1;
+        }
+        std::printf("kerr_grmhd_smoke: PASS (sum_r=%.6f, sum_abs=%llu)\n",
+                    sum_r, static_cast<unsigned long long>(sum_abs));
+    }
     return 0;
 }

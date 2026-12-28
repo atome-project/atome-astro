@@ -120,5 +120,79 @@ int main()
                 static_cast<unsigned long long>(asc.stokes_bits));
     std::printf("KERR_POL_CUDA_F_BITS=0x%016llx\n",
                 static_cast<unsigned long long>(asc.f_bits));
+
+    // Smoke test: grrt_kerr_pol_trace (16x12, max_steps=128, a*=0.998, 230 GHz).
+    {
+        constexpr uint32_t w = 16U, h = 12U, n_px = w * h;
+        constexpr f64 r_cam = 36.0, cam_az = 1.5707963267948966;
+        constexpr f64 cam_el = 0.045, fov_y = 0.72;
+        constexpr f64 spin = 0.998;
+        const f64 eye_x = r_cam * std::cos(cam_el) * std::cos(cam_az);
+        const f64 eye_y = r_cam * std::sin(cam_el);
+        const f64 eye_z = r_cam * std::cos(cam_el) * std::sin(cam_az);
+        auto norm3 = [](f64& x, f64& y, f64& z) {
+            const f64 l = std::sqrt(x * x + y * y + z * z);
+            x /= l; y /= l; z /= l;
+        };
+        f64 fx = -eye_x, fy = -eye_y, fz = -eye_z;
+        norm3(fx, fy, fz);
+        f64 rx = -fz, ry = 0.0, rz = fx;
+        norm3(rx, ry, rz);
+        f64 ux = ry * fz - rz * fy;
+        f64 uy = rz * fx - rx * fz;
+        f64 uz = rx * fy - ry * fx;
+        norm3(ux, uy, uz);
+        const f64 hh = std::tan(fov_y * 0.5);
+        const f64 hw = hh * (static_cast<f64>(w) / static_cast<f64>(h));
+        const f64 s = spin;
+        const f64 c1 = std::cbrt(std::max(0.0, 1.0 - s * s));
+        const f64 z1 = 1.0 + c1 * (std::cbrt(1.0 + s) + std::cbrt(1.0 - s));
+        const f64 z2 = std::sqrt(3.0 * s * s + z1 * z1);
+        const f64 r_isco = 3.0 + z2
+            - std::sqrt(std::max(0.0, (3.0 - z1) * (3.0 + z1 + 2.0 * z2)));
+        const f64 r_plus = 1.0 + std::sqrt(std::max(0.0, 1.0 - s * s));
+        const f64 cam[16] = {
+            eye_x, eye_y, eye_z,
+            fx, fy, fz,
+            rx, ry, rz,
+            ux, uy, uz,
+            hw, hh, r_isco, r_plus,
+        };
+        std::vector<f64> oi(n_px, 0.0), oq(n_px, 0.0);
+        std::vector<f64> ou(n_px, 0.0), ov(n_px, 0.0);
+        const uint32_t nb = (n_px + 255U) / 256U;
+        std::vector<unsigned> sched(nb);
+        for (unsigned b = 0U; b < nb; ++b) {
+            sched[b] = b;
+        }
+        atome_astro_shim::launch_permuted_1d(sched, nb, 256U, [&] {
+            grrt_kerr_pol_trace(cam, w, h, 128U, spin, 230.0,
+                                oi.data(), oq.data(), ou.data(), ov.data());
+        });
+        f64 max_i = 0.0;
+        for (uint32_t i = 0U; i < n_px; ++i) {
+            if (!std::isfinite(oi[i]) || !std::isfinite(oq[i])
+                || !std::isfinite(ou[i]) || !std::isfinite(ov[i])
+                || oi[i] < 0.0) {
+                std::fprintf(stderr, "FAIL: pol_trace bad Stokes at %u\n", i);
+                return 1;
+            }
+            const f64 pnorm = std::sqrt(oq[i] * oq[i] + ou[i] * ou[i]
+                                        + ov[i] * ov[i]);
+            if (pnorm > oi[i] + 1.0e-12) {
+                std::fprintf(stderr, "FAIL: pol_trace unphysical P>I at %u\n",
+                             i);
+                return 1;
+            }
+            if (oi[i] > max_i) {
+                max_i = oi[i];
+            }
+        }
+        if (!(max_i > 0.0)) {
+            std::fprintf(stderr, "FAIL: pol_trace max_i=%g\n", max_i);
+            return 1;
+        }
+        std::printf("kerr_pol_trace_smoke: PASS (max_i=%.6e)\n", max_i);
+    }
     return 0;
 }

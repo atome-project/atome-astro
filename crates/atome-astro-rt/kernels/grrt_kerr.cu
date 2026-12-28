@@ -998,16 +998,46 @@ kerr_init_null_momentum(const f64 px,
     const f64 cc      = (kx * kx + ky * ky + kz * kz) + 2.0 * h * lk * lk;
     const f64 d_arg   = cb * cb - 4.0 * ca * cc;
     const f64 disc    = astro_sqrt((d_arg > 0.0) ? d_arg : 0.0);
-    const f64 kt      = (-cb - disc) / (2.0 * ca);
+    const f64 qnan    = astro_bits_to_f64(0x7FF8000000000000ULL);
+    f64       kt      = qnan;
+    if (astro_fabs(ca) >= 1.0e-12) {
+        kt = (-cb - disc) / (2.0 * ca);
+    } else if (cb < -1.0e-12) {
+        kt = -cc / cb;
+    }
     const f64 l_dot_k = -kt + lk;
     const f64 pt      = -kt - 2.0 * h * l_dot_k;
     const f64 mx      = kx + 2.0 * h * l_dot_k * lx;
     const f64 my      = ky + 2.0 * h * l_dot_k * ly;
     const f64 mz      = kz + 2.0 * h * l_dot_k * lz;
-    const f64 inv_e   = 1.0 / (-pt);
-    out_mx            = mx * inv_e;
-    out_my            = my * inv_e;
-    out_mz            = mz * inv_e;
+    const f64 neg_pt  = -pt;
+    if (!astro_isfinite(neg_pt) || astro_fabs(neg_pt) < 1.0e-12) {
+        out_mx = qnan;
+        out_my = qnan;
+        out_mz = qnan;
+        return;
+    }
+    const f64 inv_e = 1.0 / neg_pt;
+    out_mx          = mx * inv_e;
+    out_my          = my * inv_e;
+    out_mz          = mz * inv_e;
+}
+
+[[nodiscard]] __device__ __forceinline__ f64
+kerr_hamiltonian(const f64 x,
+                 const f64 y,
+                 const f64 z,
+                 const f64 px,
+                 const f64 py,
+                 const f64 pz,
+                 const f64 mass,
+                 const f64 a)
+{
+    f64 r = 0.0, h = 0.0, lx = 0.0, ly = 0.0, lz = 0.0;
+    kerr_fields(x, y, z, mass, a, r, h, lx, ly, lz);
+    const f64 lp = -1.0 + lx * px + ly * py + lz * pz;
+    return 0.5 * (-1.0 + px * px + py * py + pz * pz
+                  - 2.0 * h * lp * lp);
 }
 
 __device__ __forceinline__ void
@@ -1606,6 +1636,15 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
     for (atome_astro::uint32_t sub = 0U;
          sub < steps_per_launch && alive == 1U && err == atome_astro::k_ok;
          ++sub) {
+        if (!atome_astro::astro_isfinite(px)
+            || !atome_astro::astro_isfinite(py)
+            || !atome_astro::astro_isfinite(pz)
+            || !atome_astro::astro_isfinite(mx)
+            || !atome_astro::astro_isfinite(my)
+            || !atome_astro::astro_isfinite(mz)) {
+            alive = 0U;
+            break;
+        }
         atome_astro::f64 r_ks = 0.0, kh = 0.0, lx = 0.0, ly = 0.0, lz = 0.0;
         atome_astro::kerr_fields(px, py, pz, mass, a, r_ks, kh, lx, ly, lz);
         if (r_ks <= r_plus * 1.02) {
@@ -1733,6 +1772,12 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
                                         atome_astro::kerr_init_null_momentum(
                                             px, py, pz, vx, vy, vz, mass, a,
                                             mx, my, mz);
+                                        if (!atome_astro::astro_isfinite(mx)
+                                            || !atome_astro::astro_isfinite(my)
+                                            || !atome_astro::astro_isfinite(
+                                                mz)) {
+                                            alive = 0U;
+                                        }
                                         atome_astro::f64 mth =
                                             (tr > tg) ? tr : tg;
                                         mth = (tb > mth) ? tb : mth;
@@ -2057,6 +2102,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_slowlight_trace(
         if (!atome_astro::astro_isfinite(px)
             || !atome_astro::astro_isfinite(py)
             || !atome_astro::astro_isfinite(pz)
+            || !atome_astro::astro_isfinite(mx)
+            || !atome_astro::astro_isfinite(my)
+            || !atome_astro::astro_isfinite(mz)
             || !atome_astro::astro_isfinite(t_ks)) {
             break;
         }
@@ -2172,6 +2220,15 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_slowlight_trace(
             atome_astro::astro_sample_hg(vx, vy, vz, hg_g, xi1, xi2);
             atome_astro::kerr_init_null_momentum(px, py, pz, vx, vy, vz,
                                                  mass, a, mx, my, mz);
+            if (!atome_astro::astro_isfinite(mx)
+                || !atome_astro::astro_isfinite(my)
+                || !atome_astro::astro_isfinite(mz)
+                || (flare != 0U
+                    && atome_astro::astro_fabs(atome_astro::kerr_hamiltonian(
+                           px, py, pz, mx, my, mz, mass, a))
+                           > 1.0e-2)) {
+                break;
+            }
             const atome_astro::f64 m0 = (tr > tg) ? tr : tg;
             if (((tb > m0) ? tb : m0) < 1.0e-3) {
                 break;
@@ -2273,6 +2330,15 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_grmhd_trace(
         atome_astro::f64 tr = 1.0, rr = 0.0, rg = 0.0, rb = 0.0;
         bool hit_h = false;
         for (atome_astro::uint32_t st = 0U; st < max_steps; ++st) {
+            if (!atome_astro::astro_isfinite(px)
+                || !atome_astro::astro_isfinite(py)
+                || !atome_astro::astro_isfinite(pz)
+                || !atome_astro::astro_isfinite(mx)
+                || !atome_astro::astro_isfinite(my)
+                || !atome_astro::astro_isfinite(mz)) {
+                hit_h = true;
+                break;
+            }
             atome_astro::f64 r_ks = 0.0, kh = 0.0;
             atome_astro::f64 lx = 0.0, ly = 0.0, lz = 0.0;
             atome_astro::kerr_fields(px, py, pz, 1.0, a, r_ks, kh, lx, ly, lz);

@@ -1245,6 +1245,8 @@ mod live {
             n_pixels: usize,
             chunk_rays: usize,
             chunk_spp: u32,
+            step_label: &str,
+            check_compact: bool,
         ) -> Result<(), McError> {
             let ws = self
                 .ws
@@ -1255,9 +1257,11 @@ mod live {
                 .get_mut(..chunk_rays)
                 .ok_or_else(|| McError::Launch("short host_ray_err buffer".into()))?;
             rt.dtoh_into(&self.stream, &ws.sc.ray_err, err_slice)?;
-            check_status(err_slice, "grrt_kerr_step")?;
-            rt.dtoh_into(&self.stream, &ws.sc.compact_status, err_slice)?;
-            check_status(err_slice, "compact_queue")?;
+            check_status(err_slice, step_label)?;
+            if check_compact {
+                rt.dtoh_into(&self.stream, &ws.sc.compact_status, err_slice)?;
+                check_status(err_slice, "compact_queue")?;
+            }
 
             let n_px_u32 = u32::try_from(n_pixels)
                 .map_err(|_| McError::Launch("n_pixels overflows u32".into()))?;
@@ -1303,6 +1307,10 @@ mod live {
         ///
         /// Returns [`McError`] on invalid strip bounds, driver errors, or
         /// non-zero device status codes.
+        #[allow(
+            clippy::too_many_lines,
+            reason = "manages GPU Kerr ray init, stepping, compaction, and shading"
+        )]
         pub fn render_kerr_tile(
             &mut self,
             cfg: &KerrRenderConfig,
@@ -1413,7 +1421,14 @@ mod live {
                     .launch_1d(sgrid, DEFAULT_BLOCK_DIM)?;
                 }
 
-                self.accumulate_kerr_and_check(rt, n_pixels, chunk_rays, chunk_spp)?;
+                self.accumulate_kerr_and_check(
+                    rt,
+                    n_pixels,
+                    chunk_rays,
+                    chunk_spp,
+                    "grrt_kerr_step",
+                    true,
+                )?;
                 sample_offset = sample_offset.saturating_add(chunk_spp);
             }
 
@@ -1544,7 +1559,14 @@ mod live {
                     .mut_u32(&mut ws.sc.ray_err, chunk_rays)
                     .launch_1d(grid, DEFAULT_BLOCK_DIM)?;
                 }
-                self.accumulate_kerr_and_check(rt, n_pixels, chunk_rays, chunk_spp)?;
+                self.accumulate_kerr_and_check(
+                    rt,
+                    n_pixels,
+                    chunk_rays,
+                    chunk_spp,
+                    "grrt_kerr_slowlight_trace",
+                    false,
+                )?;
                 sample_offset = sample_offset.saturating_add(chunk_spp);
             }
             self.finalize_gpu_frame(rt, cfg.width, tile_height, cfg.spp, n_pixels)
