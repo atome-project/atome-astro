@@ -496,7 +496,7 @@ fn append_gas(
                 4.6 + 2.8 * rng.next_f64()?
             };
             let phi_ring = TAU * rng.next_f64()?;
-            let z_ring = 0.016 * sample_normal(&mut rng)?;
+            let z_ring = 0.022 * sample_normal(&mut rng)?;
             (r_ring, phi_ring, z_ring)
         } else {
             let r_s = sample_exp_disk_radius(rng.next_f64()?, frame.model.r_disk * 1.04)
@@ -522,10 +522,11 @@ fn append_gas(
         let pos_l = [r * cp, r * sp, z];
         let vc = frame.model.v_circ(r.hypot(z)) * frame.v_scale;
         let v_r = 0.03 * vc * sample_normal(&mut rng)?;
+        let vz_sig = if ring_mode { 0.008 } else { 0.015 };
         let vel_l = [
             v_r * cp - vc * sp,
             v_r * sp + vc * cp,
-            0.015 * vc * sample_normal(&mut rng)?,
+            vz_sig * vc * sample_normal(&mut rng)?,
         ];
         let temp_k = 11_000.0 + 17_000.0 * rng.next_f64()?;
         let lum = 1.4 + 2.2 * rng.next_f64()?;
@@ -1073,20 +1074,21 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             s
         }
         GalaxyPreset::AntennaeMerger => {
-            // Antennae: true prograde grazing parabolic encounter (L_orb = +z
-            // aligned with disk spin) tuned for two distinct colliding cores
-            // and sweeping curved Toomre-Toomre tidal tails in 100-180 steps.
+            // Antennae: classic Toomre-Toomre (1972) bound prograde elliptical
+            // encounter (L_orb = +z aligned with disk spin) tuned for two tight
+            // colliding starburst cores and two long curving tidal antennae.
             let n1 = (cfg.n_particles / 2).max(1);
             let n2 = cfg.n_particles.saturating_sub(n1);
             let mut s = empty_state(cfg.n_particles);
             let mut ant_model = SpiralModel::standard();
-            ant_model.r_disk = 2.5;
+            ant_model.r_disk = 2.8;
             let r_sep = 8.4_f64;
-            let r_peri = 2.5_f64;
+            let r_peri = 2.0_f64;
             let m_gal = 2.0_f64;
             let m_tot = 2.0 * m_gal;
-            let v_rel = (2.0 * m_tot / r_sep).sqrt();
-            let v_tang = (2.0 * m_tot * r_peri).sqrt() / r_sep;
+            let v_esc = (2.0 * m_tot / r_sep).sqrt();
+            let v_rel = 0.76 * v_esc;
+            let v_tang = ((1.65 * m_tot * r_peri).sqrt() / r_sep).min(0.88 * v_rel);
             let v_rad = (v_rel * v_rel - v_tang * v_tang).max(0.0).sqrt();
             let half_r = 0.5 * r_sep;
             let half_vr = 0.5 * v_rad;
@@ -1098,8 +1100,8 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                     seed: cfg.seed,
                     batch: 0,
                     mass_scale: 1.0,
-                    incl_x: 0.34,
-                    incl_z: 0.20,
+                    incl_x: 0.58,
+                    incl_z: 0.30,
                     offset: [-half_r, 0.0, 0.0],
                     vel_off: [half_vr, -half_vt, 0.0],
                 },
@@ -1116,8 +1118,8 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                         seed: cfg.seed,
                         batch: 1,
                         mass_scale: 1.0,
-                        incl_x: -0.32,
-                        incl_z: -0.40,
+                        incl_x: -0.54,
+                        incl_z: -0.45,
                         offset: [half_r, 0.0, 0.0],
                         vel_off: [-half_vr, half_vt, 0.0],
                     },
@@ -1191,8 +1193,21 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                         if let Some(z) = s.z.get_mut(i) {
                             *z = pz * sc * 0.52;
                         }
+                        // Re-virialize bulge velocities for the rescaled oblate
+                        // Jeans equilibrium so the spheroid stays stable past 360 steps.
+                        let sigma = model.v_circ(r_new) * 0.48;
+                        let sigma_z = 0.70 * sigma;
+                        let vx_new = sigma * sample_normal(&mut brng)?;
+                        let vy_new = sigma * sample_normal(&mut brng)?;
+                        let vz_new = sigma_z * sample_normal(&mut brng)?;
+                        if let Some(vx) = s.vx.get_mut(i) {
+                            *vx = vx_new;
+                        }
+                        if let Some(vy) = s.vy.get_mut(i) {
+                            *vy = vy_new;
+                        }
                         if let Some(vz) = s.vz.get_mut(i) {
-                            *vz *= 0.65;
+                            *vz = vz_new;
                         }
                         let taper = (1.0 - ((r_new - 9.0) / 5.5).clamp(0.0, 1.0)).powi(2);
                         let u_gc = brng.next_f64()?;

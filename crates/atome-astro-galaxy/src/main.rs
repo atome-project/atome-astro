@@ -158,7 +158,8 @@ impl Mode {
             | Self::Hero
             | Self::Imax
             | Self::Plummer => 120,
-            Self::Merger | Self::MergerImax | Self::Antennae | Self::Cartwheel => 240,
+            Self::Merger | Self::MergerImax | Self::Cartwheel => 240,
+            Self::Antennae => 480,
         }
     }
 }
@@ -554,6 +555,12 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
             if !opts.fov_set {
                 opts.fov = 0.66;
             }
+            if !opts.dt_set {
+                let eff = f64::from(opts.steps.unwrap_or(120).max(1));
+                if eff > 180.0 {
+                    opts.dt = (2.7 / eff).clamp(0.004, 0.015);
+                }
+            }
             opts.hii_scale = 1.0;
         }
         Mode::Sombrero => {
@@ -566,20 +573,25 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
             if !opts.fov_set {
                 opts.fov = 0.58;
             }
+            if !opts.dt_set {
+                let eff = f64::from(opts.steps.unwrap_or(120).max(1));
+                opts.dt = (1.8 / eff).clamp(0.002, 0.015);
+            }
             opts.hii_scale = 0.0;
         }
         Mode::Antennae => {
             if !opts.cam_dist_set {
-                opts.cam_dist = 34.0;
+                opts.cam_dist = 48.0;
             }
             if !opts.cam_el_set {
-                opts.cam_el = 1.15;
+                opts.cam_el = 1.25;
             }
             if !opts.fov_set {
-                opts.fov = 0.68;
+                opts.fov = 0.72;
             }
             if !opts.dt_set {
-                opts.dt = 0.090;
+                let eff = f64::from(opts.steps.unwrap_or(480).max(1));
+                opts.dt = (28.0 / eff).clamp(0.005, 0.080);
             }
             opts.hii_scale = 1.55;
         }
@@ -594,7 +606,8 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
                 opts.fov = 0.66;
             }
             if !opts.dt_set {
-                opts.dt = 0.025;
+                let eff = f64::from(opts.steps.unwrap_or(240).max(1));
+                opts.dt = (4.5 / eff).clamp(0.005, 0.025);
             }
             opts.hii_scale = 1.15;
         }
@@ -994,6 +1007,52 @@ struct VisualContext<'a> {
     init_energy: f64,
 }
 
+/// Returns physically tuned cold-ISM SPH parameters for showcase modes,
+/// leaving `SphParams::default()` untouched for parity and benchmark suites.
+fn sph_params_for_mode(mode: Mode) -> SphParams {
+    match mode {
+        Mode::Sombrero => SphParams {
+            h_min: 0.12,
+            t_min: 1.0e-4,
+            t_warm: 6.0e-4,
+            t_cool: 0.25,
+            ..SphParams::default()
+        },
+        Mode::Antennae | Mode::GrandDesign | Mode::Cartwheel => SphParams {
+            h_min: 0.10,
+            t_min: 1.0e-3,
+            t_warm: 4.0e-3,
+            ..SphParams::default()
+        },
+        Mode::Parity
+        | Mode::LbvhSphParity
+        | Mode::LbvhBuildParity
+        | Mode::VolrtParity
+        | Mode::Spiral
+        | Mode::Merger
+        | Mode::Hero
+        | Mode::Imax
+        | Mode::MergerImax
+        | Mode::Plummer
+        | Mode::Snapshot
+        | Mode::Bench
+        | Mode::Regrade => SphParams::default(),
+    }
+}
+
+/// Initializes gas internal energy matching the target galaxy mode's ISM phase.
+fn init_gas_for_mode(state: &GalaxyState, mode: Mode) -> GasState {
+    let mut gas = init_gas_state(state);
+    match mode {
+        Mode::Sombrero => gas.u_int.fill(4.0e-4),
+        Mode::Antennae | Mode::GrandDesign | Mode::Cartwheel => {
+            gas.u_int.fill(2.5e-3);
+        }
+        _ => {}
+    }
+    gas
+}
+
 /// Advances simulation state by `delta_steps` on CPU or GPU.
 fn step_visual_state(
     state: &mut GalaxyState,
@@ -1005,7 +1064,7 @@ fn step_visual_state(
     if delta_steps == 0 {
         return Ok(None);
     }
-    let sph_params = SphParams::default();
+    let sph_params = sph_params_for_mode(ctx.opts.mode);
     let rep = if let Some(gpu) = gpu_session.as_mut() {
         GpuVisualSession::advance_and_download(
             gpu,
@@ -1308,7 +1367,7 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
     };
     let mut state =
         generate_galaxy(&cfg).map_err(|e| format!("generate_galaxy failed: {e}"))?;
-    let mut gas = init_gas_state(&state);
+    let mut gas = init_gas_for_mode(&state, opts.mode);
     let mut gpu_session = if opts.exec.gpu {
         let sess = GpuVisualSession::new(&state, &params, solver)?;
         // Populate initial gravitational potential on host so dE/E telemetry is physical.
@@ -1531,8 +1590,8 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         seed,
     })
     .map_err(|e| format!("generate_galaxy failed: {e}"))?;
-    let mut gas = init_gas_state(&state);
-    let sph_params = SphParams::default();
+    let mut gas = init_gas_for_mode(&state, opts.mode);
+    let sph_params = sph_params_for_mode(opts.mode);
     let mut gpu_session = if opts.exec.gpu {
         let sess = GpuVisualSession::new(&state, &params, solver)?;
         // Populate initial gravitational potential on host so dE/E telemetry is physical.
@@ -3092,6 +3151,26 @@ mod tests {
             ]))
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sombrero_and_antennae_use_cold_ism_and_epoch_scaled_dt() -> Result<(), String> {
+        let som_360 = parse_args(&args(&["--mode", "sombrero", "--steps", "360"]))?;
+        assert!((som_360.dt - 1.8 / 360.0).abs() < 1.0e-12);
+        assert!((som_360.cam_el - 0.115).abs() < 1.0e-12);
+        let som_sph = sph_params_for_mode(Mode::Sombrero);
+        assert!(som_sph.t_warm < 1.0e-3 && som_sph.h_min >= 0.10);
+
+        let ant_360 = parse_args(&args(&["--mode", "antennae", "--steps", "360"]))?;
+        assert!((ant_360.dt - 28.0 / 360.0).abs() < 1.0e-12);
+        assert!(ant_360.dt <= 0.080);
+        assert!((ant_360.cam_dist - 48.0).abs() < 1.0e-12);
+        let ant_sph = sph_params_for_mode(Mode::Antennae);
+        assert!(ant_sph.t_warm < 1.0e-2 && ant_sph.h_min >= 0.10);
+
+        // Parity mode preserves untouched SphParams::default().
+        assert_eq!(sph_params_for_mode(Mode::Parity), SphParams::default());
         Ok(())
     }
 
