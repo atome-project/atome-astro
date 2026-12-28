@@ -32,6 +32,10 @@ pub enum SolverKind {
     Direct,
     /// Approximate `O(N log N)` Barnes-Hut octree multipole evaluation.
     Tree,
+    /// Flat Morton-sorted stackless LBVH Barnes-Hut gravity.
+    Lbvh,
+    /// Stackless LBVH gravity coupled to 3D Wendland C2 SPH hydrodynamics.
+    Sph,
 }
 
 // - state and parameter types section                                                - //
@@ -144,6 +148,254 @@ fn validate_finite_slice(values: &[f64], label: &str) -> Result<(), McError> {
         )));
     }
     Ok(())
+}
+
+/// Aligned `SoA` baryonic state for `SPH` gas particles (`GasNebula` kind).
+///
+/// All fields are optional and only populated when SPH hydrodynamics is
+/// active. Empty vectors indicate a collisionless-only simulation.
+#[derive(Debug, Clone, Default)]
+pub struct GasState {
+    /// SPH mass density `rho` per gas particle.
+    pub rho: Vec<f64>,
+    /// Adaptive smoothing length `h` targeting `N_ngb = 32` neighbors.
+    pub h_smooth: Vec<f64>,
+    /// Specific internal thermal energy `u_int` (`P = (gamma-1) * rho * u`).
+    pub u_int: Vec<f64>,
+    /// Time derivative of internal energy (`PdV` work + shock heating - cooling).
+    pub du_dt: Vec<f64>,
+    /// Velocity divergence `div_v` for the Balsara switch.
+    pub div_v: Vec<f64>,
+    /// Velocity curl magnitude `|curl_v|` for the Balsara switch.
+    pub curl_v: Vec<f64>,
+    /// Balsara shear-viscosity suppression factor `f_i` in `[0, 1]`.
+    pub balsara_f: Vec<f64>,
+    /// Star-formation rate proxy (`~ rho^1.5` above threshold).
+    pub sfr: Vec<f64>,
+    /// Dust-to-gas mass ratio `Z_i`.
+    pub dust_frac: Vec<f64>,
+    /// Stellar age driving population colors (young blue vs. old golden).
+    pub star_age: Vec<f64>,
+    /// Pressure `P = (gamma - 1) * rho * u_int` per gas particle.
+    pub pressure: Vec<f64>,
+    /// Sound speed `c_s = sqrt(gamma * (gamma - 1) * u_int)` per gas particle.
+    pub sound_speed: Vec<f64>,
+    /// Particle index for each gas slot `gi -> particle_idx`.
+    pub gas_indices: Vec<u32>,
+    /// Inverse LUT `particle_idx -> gi` (`u32::MAX` for non-gas particles).
+    pub particle_to_gas: Vec<u32>,
+}
+
+impl GasState {
+    /// Number of gas particles stored in this state.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rho.len()
+    }
+
+    /// Returns `true` when no gas particles are tracked.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rho.is_empty()
+    }
+
+    /// Allocates zeroed gas state buffers for `n` gas particles.
+    #[must_use]
+    pub fn zeros(n: usize) -> Self {
+        Self {
+            rho: vec![0.0; n],
+            h_smooth: vec![0.0; n],
+            u_int: vec![0.0; n],
+            du_dt: vec![0.0; n],
+            div_v: vec![0.0; n],
+            curl_v: vec![0.0; n],
+            balsara_f: vec![1.0; n],
+            sfr: vec![0.0; n],
+            dust_frac: vec![0.0; n],
+            star_age: vec![0.0; n],
+            pressure: vec![0.0; n],
+            sound_speed: vec![0.0; n],
+            gas_indices: Vec::new(),
+            particle_to_gas: Vec::new(),
+        }
+    }
+
+    /// Rebuilds `gas_indices` and the `O(1)` inverse LUT `particle_to_gas`
+    /// from `state.kind`.
+    pub fn rebuild_index_maps(&mut self, state: &GalaxyState) {
+        self.gas_indices.clear();
+        self.particle_to_gas.clear();
+        self.particle_to_gas.resize(state.len(), u32::MAX);
+        for (i, &kind) in state.kind.iter().enumerate() {
+            if kind == ParticleKind::GasNebula
+                && let (Ok(i_u32), Ok(gi_u32)) =
+                    (u32::try_from(i), u32::try_from(self.gas_indices.len()))
+            {
+                self.gas_indices.push(i_u32);
+                if let Some(slot) = self.particle_to_gas.get_mut(i) {
+                    *slot = gi_u32;
+                }
+            }
+        }
+    }
+
+    /// Validates equal buffer lengths and finiteness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McError::Geometry`] when vector lengths disagree or any
+    /// scalar is non-finite.
+    pub fn validate(&self) -> Result<(), McError> {
+        let n = self.rho.len();
+        let ok = self.h_smooth.len() == n
+            && self.u_int.len() == n
+            && self.du_dt.len() == n
+            && self.div_v.len() == n
+            && self.curl_v.len() == n
+            && self.balsara_f.len() == n
+            && self.sfr.len() == n
+            && self.dust_frac.len() == n
+            && self.star_age.len() == n
+            && self.pressure.len() == n
+            && self.sound_speed.len() == n;
+        if !ok {
+            return Err(McError::Geometry(
+                "gas state buffers have inconsistent lengths".into(),
+            ));
+        }
+        validate_finite_slice(&self.rho, "rho")?;
+        validate_finite_slice(&self.h_smooth, "h_smooth")?;
+        validate_finite_slice(&self.u_int, "u_int")?;
+        validate_finite_slice(&self.du_dt, "du_dt")?;
+        validate_finite_slice(&self.div_v, "div_v")?;
+        validate_finite_slice(&self.curl_v, "curl_v")?;
+        validate_finite_slice(&self.balsara_f, "balsara_f")?;
+        validate_finite_slice(&self.sfr, "sfr")?;
+        validate_finite_slice(&self.dust_frac, "dust_frac")?;
+        validate_finite_slice(&self.star_age, "star_age")?;
+        validate_finite_slice(&self.pressure, "pressure")?;
+        validate_finite_slice(&self.sound_speed, "sound_speed")?;
+        Ok(())
+    }
+}
+
+/// SPH hydrodynamics parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphParams {
+    /// Adiabatic index `gamma` (5/3 for monatomic gas, 1.4 for diatomic Sod).
+    pub gamma: f64,
+    /// Target neighbor count for adaptive smoothing length.
+    pub n_ngb_target: f64,
+    /// CFL coefficient for the hydro timestep.
+    pub c_cfl: f64,
+    /// Monaghan artificial viscosity `alpha` coefficient.
+    pub alpha_visc: f64,
+    /// Monaghan artificial viscosity `beta` coefficient.
+    pub beta_visc: f64,
+    /// Minimum smoothing length floor.
+    pub h_min: f64,
+    /// Minimum internal-energy floor in code units (`u >= t_min`).
+    pub t_min: f64,
+    /// Warm diffuse equilibrium temperature in code units.
+    pub t_warm: f64,
+    /// Radiative cooling timescale in code units.
+    pub t_cool: f64,
+    /// Critical density for star formation threshold.
+    pub rho_crit_sfr: f64,
+    /// Critical temperature below which star formation can occur.
+    pub t_crit_sfr: f64,
+    /// Kennicutt-Schmidt star-formation efficiency factor.
+    pub eps_sf: f64,
+}
+
+impl Default for SphParams {
+    fn default() -> Self {
+        Self {
+            gamma: 5.0 / 3.0,
+            n_ngb_target: 32.0,
+            c_cfl: 0.3,
+            alpha_visc: 1.0,
+            beta_visc: 2.0,
+            h_min: 1.0e-4,
+            t_min: 1.0e-2,
+            t_warm: 0.2,
+            t_cool: 0.5,
+            rho_crit_sfr: 0.1,
+            t_crit_sfr: 0.05,
+            eps_sf: 0.02,
+        }
+    }
+}
+
+impl SphParams {
+    /// Validates that SPH parameters are finite and physically valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McError::Geometry`] on non-finite or out-of-range parameters.
+    pub fn validate(&self) -> Result<(), McError> {
+        if !self.gamma.is_finite() || self.gamma <= 1.0 {
+            return Err(McError::Geometry("gamma must be finite and > 1".into()));
+        }
+        if !self.n_ngb_target.is_finite() || self.n_ngb_target <= 0.0 {
+            return Err(McError::Geometry(
+                "n_ngb_target must be finite and positive".into(),
+            ));
+        }
+        if !self.c_cfl.is_finite() || self.c_cfl <= 0.0 {
+            return Err(McError::Geometry(
+                "c_cfl must be finite and positive".into(),
+            ));
+        }
+        if !self.alpha_visc.is_finite() || self.alpha_visc < 0.0 {
+            return Err(McError::Geometry(
+                "alpha_visc must be finite and non-negative".into(),
+            ));
+        }
+        if !self.beta_visc.is_finite() || self.beta_visc < 0.0 {
+            return Err(McError::Geometry(
+                "beta_visc must be finite and non-negative".into(),
+            ));
+        }
+        if !self.h_min.is_finite() || self.h_min <= 0.0 {
+            return Err(McError::Geometry(
+                "h_min must be finite and positive".into(),
+            ));
+        }
+        if !self.t_min.is_finite() || self.t_min <= 0.0 {
+            return Err(McError::Geometry(
+                "t_min must be finite and positive".into(),
+            ));
+        }
+        if !self.t_warm.is_finite() || self.t_warm < self.t_min {
+            return Err(McError::Geometry(
+                "t_warm must be finite and >= t_min".into(),
+            ));
+        }
+        if !self.t_cool.is_finite() || self.t_cool <= 0.0 {
+            return Err(McError::Geometry(
+                "t_cool must be finite and positive".into(),
+            ));
+        }
+        if !self.rho_crit_sfr.is_finite() || self.rho_crit_sfr <= 0.0 {
+            return Err(McError::Geometry(
+                "rho_crit_sfr must be finite and positive".into(),
+            ));
+        }
+        if !self.t_crit_sfr.is_finite() || self.t_crit_sfr <= 0.0 {
+            return Err(McError::Geometry(
+                "t_crit_sfr must be finite and positive".into(),
+            ));
+        }
+        if !self.eps_sf.is_finite() || self.eps_sf < 0.0 {
+            return Err(McError::Geometry(
+                "eps_sf must be finite and non-negative".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Numerical parameters for gravitational N-body evolution.

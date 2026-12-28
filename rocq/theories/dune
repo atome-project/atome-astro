@@ -1,0 +1,3 @@
+(rocq.theory
+ (name AtomeAstro)
+ (theories Stdlib))

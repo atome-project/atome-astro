@@ -1,0 +1,24 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_check_majorant_array": {
+        "tactic": "compute_specified",
+        "children": [
+          {
+            "tactic": "split_vc",
+            "children": [
+              { "prover": "alt-ergo", "time": 0.078 },
+              { "prover": "alt-ergo", "time": 0.04 },
+              { "prover": "alt-ergo", "time": 0.041 }
+            ]
+          }
+        ]
+      },
+      "vc_elim_Some": { "prover": "alt-ergo", "time": 0.027 },
+      "vc_get_f64": { "prover": "alt-ergo", "time": 0.026 },
+      "vc_is_finite_f64": { "prover": "alt-ergo", "time": 0.027 },
+      "vc_len_f64": { "prover": "alt-ergo", "time": 0.028 }
+    }
+  }
+}

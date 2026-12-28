@@ -1,0 +1,9 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_morton_code_3d": { "prover": "z3", "time": 0.008 },
+      "vc_morton_expand21": { "prover": "alt-ergo", "time": 0.013 }
+    }
+  }
+}

@@ -182,13 +182,23 @@ pub fn kerr_init_null_momentum(
     let cb = -4.0 * h * lk;
     let cc = (kx * kx + ky * ky + kz * kz) + 2.0 * h * lk * lk;
     let disc = (cb * cb - 4.0 * ca * cc).max(0.0).sqrt();
-    let kt = (-cb - disc) / (2.0 * ca);
+    let kt = if ca.abs() >= 1.0e-12 {
+        (-cb - disc) / (2.0 * ca)
+    } else if cb < -1.0e-12 {
+        -cc / cb
+    } else {
+        f64::NAN
+    };
     let l_dot_k = -kt + lk;
     let pt = -kt - 2.0 * h * l_dot_k;
     let px = kx + 2.0 * h * l_dot_k * lx;
     let py = ky + 2.0 * h * l_dot_k * ly;
     let pz = kz + 2.0 * h * l_dot_k * lz;
-    let inv_e = 1.0 / (-pt);
+    let neg_pt = -pt;
+    if !neg_pt.is_finite() || neg_pt.abs() < 1.0e-12 {
+        return [f64::NAN; 3];
+    }
+    let inv_e = 1.0 / neg_pt;
     [px * inv_e, py * inv_e, pz * inv_e]
 }
 
@@ -263,7 +273,8 @@ pub fn kerr_derivs(
     ([-vx, -vy, -vz], [-fpx, -fpy, -fpz])
 }
 
-/// Advances one exact 4th-order Runge-Kutta step along a Kerr null geodesic.
+/// Advances one exact 4th-order Runge-Kutta step along a Kerr null geodesic
+/// using in-place stage accumulation (exact left-to-right IEEE-754 order).
 #[inline]
 #[must_use]
 pub fn kerr_rk4_step(
@@ -273,34 +284,238 @@ pub fn kerr_rk4_step(
     a: f64,
     ds: f64,
 ) -> ([f64; 3], [f64; 3]) {
-    let (v1, f1) = kerr_derivs(pos, p, mass, a);
     let h = 0.5 * ds;
-    let p2 = [pos[0] + h * v1[0], pos[1] + h * v1[1], pos[2] + h * v1[2]];
-    let m2 = [p[0] + h * f1[0], p[1] + h * f1[1], p[2] + h * f1[2]];
-    let (v2, f2) = kerr_derivs(p2, m2, mass, a);
-    let p3 = [pos[0] + h * v2[0], pos[1] + h * v2[1], pos[2] + h * v2[2]];
-    let m3 = [p[0] + h * f2[0], p[1] + h * f2[1], p[2] + h * f2[2]];
-    let (v3, f3) = kerr_derivs(p3, m3, mass, a);
-    let p4 = [
-        pos[0] + ds * v3[0],
-        pos[1] + ds * v3[1],
-        pos[2] + ds * v3[2],
+    let (v, f) = kerr_derivs(pos, p, mass, a);
+    let mut acc_v = v;
+    let mut acc_f = f;
+
+    let p2 = [pos[0] + h * v[0], pos[1] + h * v[1], pos[2] + h * v[2]];
+    let m2 = [p[0] + h * f[0], p[1] + h * f[1], p[2] + h * f[2]];
+    let (v, f) = kerr_derivs(p2, m2, mass, a);
+    acc_v = [
+        acc_v[0] + 2.0 * v[0],
+        acc_v[1] + 2.0 * v[1],
+        acc_v[2] + 2.0 * v[2],
     ];
-    let m4 = [p[0] + ds * f3[0], p[1] + ds * f3[1], p[2] + ds * f3[2]];
-    let (v4, f4) = kerr_derivs(p4, m4, mass, a);
+    acc_f = [
+        acc_f[0] + 2.0 * f[0],
+        acc_f[1] + 2.0 * f[1],
+        acc_f[2] + 2.0 * f[2],
+    ];
+
+    let p3 = [pos[0] + h * v[0], pos[1] + h * v[1], pos[2] + h * v[2]];
+    let m3 = [p[0] + h * f[0], p[1] + h * f[1], p[2] + h * f[2]];
+    let (v, f) = kerr_derivs(p3, m3, mass, a);
+    acc_v = [
+        acc_v[0] + 2.0 * v[0],
+        acc_v[1] + 2.0 * v[1],
+        acc_v[2] + 2.0 * v[2],
+    ];
+    acc_f = [
+        acc_f[0] + 2.0 * f[0],
+        acc_f[1] + 2.0 * f[1],
+        acc_f[2] + 2.0 * f[2],
+    ];
+
+    let p4 = [pos[0] + ds * v[0], pos[1] + ds * v[1], pos[2] + ds * v[2]];
+    let m4 = [p[0] + ds * f[0], p[1] + ds * f[1], p[2] + ds * f[2]];
+    let (v, f) = kerr_derivs(p4, m4, mass, a);
     let s6 = ds / 6.0;
     (
         [
-            pos[0] + s6 * (v1[0] + 2.0 * v2[0] + 2.0 * v3[0] + v4[0]),
-            pos[1] + s6 * (v1[1] + 2.0 * v2[1] + 2.0 * v3[1] + v4[1]),
-            pos[2] + s6 * (v1[2] + 2.0 * v2[2] + 2.0 * v3[2] + v4[2]),
+            pos[0] + s6 * (acc_v[0] + v[0]),
+            pos[1] + s6 * (acc_v[1] + v[1]),
+            pos[2] + s6 * (acc_v[2] + v[2]),
         ],
         [
-            p[0] + s6 * (f1[0] + 2.0 * f2[0] + 2.0 * f3[0] + f4[0]),
-            p[1] + s6 * (f1[1] + 2.0 * f2[1] + 2.0 * f3[1] + f4[1]),
-            p[2] + s6 * (f1[2] + 2.0 * f2[2] + 2.0 * f3[2] + f4[2]),
+            p[0] + s6 * (acc_f[0] + f[0]),
+            p[1] + s6 * (acc_f[1] + f[1]),
+            p[2] + s6 * (acc_f[2] + f[2]),
         ],
     )
+}
+
+/// Computes the Kerr-Schild coordinate time derivative `dt_ks/ds` along a
+/// null geodesic.
+///
+/// From the Hamiltonian formulation in outgoing Kerr-Schild coordinates:
+/// `dt_ks/ds = -(p_t + 2*H*(l·p))` with `p_t = -1` for null geodesics
+/// normalized at infinity. Here `lp = l·p = -1 + lx*px + ly*py + lz*pz`
+/// already includes the `p_t = -1` contribution, so:
+/// `dt_ks/ds = 1 - 2*H*lp`.
+#[inline]
+#[must_use]
+#[allow(
+    clippy::manual_midpoint,
+    reason = "matches kerr_derivs bit-for-bit for 0-ULP parity"
+)]
+pub fn kerr_dt_ks(pos: [f64; 3], p: [f64; 3], mass: f64, a: f64) -> f64 {
+    let (x, y, z) = (pos[0], pos[1], pos[2]);
+    let (px, py, pz) = (p[0], p[1], p[2]);
+    let a2 = a * a;
+    let r2_shift = x * x + y * y + z * z - a2;
+    let disc_raw = (r2_shift * r2_shift + 4.0 * a2 * y * y).sqrt();
+    let disc = if disc_raw > KS_EPS { disc_raw } else { KS_EPS };
+    let r2_raw = 0.5 * (r2_shift + disc);
+    let r2 = if r2_raw > KS_EPS { r2_raw } else { KS_EPS };
+    let r = r2.sqrt();
+    let den_r = r2 + a2;
+    let inv_den_r = 1.0 / den_r;
+    let lx = (r * x + a * z) * inv_den_r;
+    let ly = y / r;
+    let lz = (r * z - a * x) * inv_den_r;
+    let denom_h = r2 * r2 + a2 * y * y;
+    let inv_dh = 1.0 / denom_h;
+    let h = mass * r2 * r * inv_dh;
+    let lp = -1.0 + lx * px + ly * py + lz * pz;
+    1.0 - 2.0 * h * lp
+}
+
+/// Advances one exact 4th-order Runge-Kutta step along a Kerr null geodesic,
+/// simultaneously integrating retarded Kerr-Schild coordinate time `dt_ks > 0`
+/// in a single 4-stage pass (no redundant derivative evaluations).
+#[inline]
+#[must_use]
+pub fn kerr_rk4_step_with_time(
+    pos: [f64; 3],
+    p: [f64; 3],
+    mass: f64,
+    a: f64,
+    ds: f64,
+) -> ([f64; 3], [f64; 3], f64) {
+    let h = 0.5 * ds;
+    let (v, f) = kerr_derivs(pos, p, mass, a);
+    let mut acc_v = v;
+    let mut acc_f = f;
+    let mut acc_t = kerr_dt_ks(pos, p, mass, a);
+
+    let p2 = [pos[0] + h * v[0], pos[1] + h * v[1], pos[2] + h * v[2]];
+    let m2 = [p[0] + h * f[0], p[1] + h * f[1], p[2] + h * f[2]];
+    let (v, f) = kerr_derivs(p2, m2, mass, a);
+    acc_v = [
+        acc_v[0] + 2.0 * v[0],
+        acc_v[1] + 2.0 * v[1],
+        acc_v[2] + 2.0 * v[2],
+    ];
+    acc_f = [
+        acc_f[0] + 2.0 * f[0],
+        acc_f[1] + 2.0 * f[1],
+        acc_f[2] + 2.0 * f[2],
+    ];
+    acc_t += 2.0 * kerr_dt_ks(p2, m2, mass, a);
+
+    let p3 = [pos[0] + h * v[0], pos[1] + h * v[1], pos[2] + h * v[2]];
+    let m3 = [p[0] + h * f[0], p[1] + h * f[1], p[2] + h * f[2]];
+    let (v, f) = kerr_derivs(p3, m3, mass, a);
+    acc_v = [
+        acc_v[0] + 2.0 * v[0],
+        acc_v[1] + 2.0 * v[1],
+        acc_v[2] + 2.0 * v[2],
+    ];
+    acc_f = [
+        acc_f[0] + 2.0 * f[0],
+        acc_f[1] + 2.0 * f[1],
+        acc_f[2] + 2.0 * f[2],
+    ];
+    acc_t += 2.0 * kerr_dt_ks(p3, m3, mass, a);
+
+    let p4 = [pos[0] + ds * v[0], pos[1] + ds * v[1], pos[2] + ds * v[2]];
+    let m4 = [p[0] + ds * f[0], p[1] + ds * f[1], p[2] + ds * f[2]];
+    let (v, f) = kerr_derivs(p4, m4, mass, a);
+    let kt4 = kerr_dt_ks(p4, m4, mass, a);
+    let s6 = ds / 6.0;
+    (
+        [
+            pos[0] + s6 * (acc_v[0] + v[0]),
+            pos[1] + s6 * (acc_v[1] + v[1]),
+            pos[2] + s6 * (acc_v[2] + v[2]),
+        ],
+        [
+            p[0] + s6 * (acc_f[0] + f[0]),
+            p[1] + s6 * (acc_f[1] + f[1]),
+            p[2] + s6 * (acc_f[2] + f[2]),
+        ],
+        s6 * (acc_t + kt4),
+    )
+}
+
+/// Computes the exact prograde Keplerian orbital angular frequency at radius `r`
+/// around a Kerr black hole of mass `M` and spin parameter `a`:
+/// `Omega_K = sqrt(M) / (r^(3/2) + a * sqrt(M))`.
+#[inline]
+#[must_use]
+pub fn kerr_keplerian_omega(r: f64, mass: f64, a: f64) -> f64 {
+    let sqrt_m = mass.sqrt();
+    let r32 = r * r.sqrt();
+    sqrt_m / (r32 + a * sqrt_m)
+}
+
+/// Evaluates the prograde orbiting ISCO flare hotspot emission at position `pos`,
+/// covariant photon momentum `p`, and retarded coordinate time `t_emit`.
+///
+/// Uses prograde phase `phi = flare_phase - Omega_K * t_emit` matching
+/// [`kerr_redshift_factor`] and includes relativistic Doppler/gravitational
+/// beaming `g = kerr_redshift_factor(...)`.
+#[inline]
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flare physical parameters are independent inputs"
+)]
+pub fn kerr_flare_emission(
+    pos: [f64; 3],
+    p: [f64; 3],
+    t_emit: f64,
+    mass: f64,
+    a: f64,
+    r_cam: f64,
+    flare_radius: f64,
+    flare_phase: f64,
+    flare_width: f64,
+    flare_temp_k: f64,
+) -> ([f64; 3], f64) {
+    let omega = kerr_keplerian_omega(flare_radius, mass, a);
+    // Prograde sign matches disk velocity (vx = +omega*z, vz = -omega*x).
+    let phi_flare = flare_phase - omega * t_emit;
+
+    let fx = flare_radius * phi_flare.cos();
+    let fz = flare_radius * phi_flare.sin();
+
+    let dx = pos[0] - fx;
+    let dy = pos[1];
+    let dz = pos[2] - fz;
+    let dist2 = dx * dx + dy * dy + dz * dz;
+    let w2 = flare_width * flare_width;
+    let gauss = (-dist2 / (2.0 * w2)).exp();
+
+    if gauss < 1.0e-12 {
+        return ([0.0; 3], 0.0);
+    }
+
+    let g_raw = kerr_redshift_factor(pos, p, mass, a, r_cam);
+    let g = if g_raw.is_finite() && g_raw > 0.0 {
+        g_raw.clamp(0.15, 2.5)
+    } else {
+        1.0
+    };
+    let bb = planck_blackbody_rgb(flare_temp_k * g);
+    let intensity = gauss * 50.0 * g * g * g;
+    (
+        [intensity * bb[0], intensity * bb[1], intensity * bb[2]],
+        gauss,
+    )
+}
+
+/// Computes the gravitational light-echo delay between direct (`n=0`) and
+/// first photon-ring (`n=1`) images on Schwarzschild.
+///
+/// Returns `Delta_t_echo ~ pi * b_c` where `b_c = 3*sqrt(3)*M` is the
+/// critical impact parameter.
+#[inline]
+#[must_use]
+pub fn schwarzschild_echo_delay(mass: f64) -> f64 {
+    let b_c = 3.0 * 3.0_f64.sqrt() * mass;
+    std::f64::consts::PI * b_c
 }
 
 /// Adaptive geodesic step length tightening smoothly toward the outer horizon.
@@ -458,32 +673,50 @@ impl KerrDiskCorona {
         self.mass + (self.mass * self.mass - a * a).max(0.0).sqrt()
     }
 
-    /// Evaluates `(sigma_disk, sigma_corona)` at Euclidean coordinate `pos`.
+    /// Evaluates `(sigma_disk, sigma_corona, emit_tex, fbm)` at `pos` for
+    /// explicit coordinate time `t_emit` (zero-copy cached tuple avoiding
+    /// redundant `disk_texture_at` calls during Woodcock emission).
     #[inline]
     #[must_use]
-    pub fn extinction_components(&self, pos: [f64; 3]) -> (f64, f64) {
+    pub fn extinction_components_at_time(
+        &self,
+        pos: [f64; 3],
+        t_emit: f64,
+    ) -> (f64, f64, f64, f64) {
         let r_s = 2.0 * self.mass;
         let rho2 = pos[0] * pos[0] + pos[2] * pos[2];
         let rho = rho2.sqrt();
         let r_eucl = (rho2 + pos[1] * pos[1]).sqrt();
 
-        let sigma_disk = if rho > self.rho_in && rho < self.rho_out && rho2 > 0.0 {
-            let h = 0.010 * rho + 0.009 * r_s;
-            let v_ratio = pos[1] / h;
-            let v_prof = (-0.5 * v_ratio * v_ratio).exp();
-            let t_in = ((rho - self.rho_in) / (0.65 * r_s)).clamp(0.0, 1.0);
-            let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
-            let t_out = ((self.rho_out - rho) / (2.0 * r_s)).clamp(0.0, 1.0);
-            let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
-            let inv_rho = self.rho_in / rho;
-            let inv_rho_s = inv_rho.sqrt();
-            let r_decay = inv_rho_s * inv_rho_s.sqrt();
-            let (d_tex, _, _) =
-                disk_texture_at(pos[0], pos[2], rho, r_s, self.disk_phase_shift(rho));
-            self.disk_sigma0 * s_in * s_out * r_decay * v_prof * d_tex
-        } else {
-            0.0
-        };
+        let (sigma_disk, emit_tex, fbm) =
+            if rho > self.rho_in && rho < self.rho_out && rho2 > 0.0 {
+                let h = 0.010 * rho + 0.009 * r_s;
+                let v_ratio = pos[1] / h;
+                let v_prof = (-0.5 * v_ratio * v_ratio).exp();
+                let t_in = ((rho - self.rho_in) / (0.65 * r_s)).clamp(0.0, 1.0);
+                let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
+                let t_out = ((self.rho_out - rho) / (2.0 * r_s)).clamp(0.0, 1.0);
+                let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
+                let inv_rho = self.rho_in / rho;
+                let inv_rho_s = inv_rho.sqrt();
+                let r_decay = inv_rho_s * inv_rho_s.sqrt();
+                let phase = if t_emit == 0.0 {
+                    0.0
+                } else {
+                    let sqrt_m = self.mass.sqrt();
+                    let omega = sqrt_m / (rho * rho.sqrt() + self.a() * sqrt_m);
+                    omega * t_emit
+                };
+                let (d_tex, e_tex, f_tex) =
+                    disk_texture_at(pos[0], pos[2], rho, r_s, phase);
+                (
+                    self.disk_sigma0 * s_in * s_out * r_decay * v_prof * d_tex,
+                    e_tex,
+                    f_tex,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
 
         let sigma_corona = if r_eucl > 1.05 * self.mass && r_eucl < 6.0 * self.mass {
             let rc = r_eucl / (2.5 * self.mass);
@@ -492,7 +725,70 @@ impl KerrDiskCorona {
         } else {
             0.0
         };
-        (sigma_disk, sigma_corona)
+        (sigma_disk, sigma_corona, emit_tex, fbm)
+    }
+
+    /// Evaluates `(sigma_disk, sigma_corona)` at Euclidean coordinate `pos`.
+    #[inline]
+    #[must_use]
+    pub fn extinction_components(&self, pos: [f64; 3]) -> (f64, f64) {
+        let (sd, sc, _, _) = self.extinction_components_at_time(pos, self.disk_time);
+        (sd, sc)
+    }
+
+    /// Evaluates local RGB emission reusing cached `(sd, sc, emit_tex, fbm)`
+    /// (eliminates 2 redundant `disk_texture_at` noise calls per collision).
+    #[inline]
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::imprecise_flops,
+        reason = "mirrors CUDA kernel cached texture handoff at 0-ULP"
+    )]
+    pub fn local_emission_rgb_cached(
+        &self,
+        pos: [f64; 3],
+        p: [f64; 3],
+        r_cam: f64,
+        sigma_disk: f64,
+        sigma_corona: f64,
+        emit_tex: f64,
+        fbm: f64,
+    ) -> [f64; 3] {
+        let sigma_tot = sigma_disk + sigma_corona;
+        if sigma_tot <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let disk_frac = sigma_disk / sigma_tot;
+        let corona_frac = sigma_corona / sigma_tot;
+        let r_s = 2.0 * self.mass;
+        let rho = (pos[0] * pos[0] + pos[2] * pos[2]).sqrt();
+
+        let disk_rgb = if disk_frac > 0.0 && rho > self.rho_in {
+            let x_r = rho / self.rho_in;
+            let f_nt_raw = (1.0 - (1.0 / x_r).sqrt()) / (x_r * x_r * x_r);
+            let f_nt = if f_nt_raw > 0.0 { f_nt_raw } else { 0.0 };
+            let t_norm = (f_nt / NOVIKOV_THORNE_PEAK).clamp(0.0, 1.0).sqrt().sqrt();
+            let g = kerr_redshift_factor(pos, p, self.mass, self.a(), r_cam);
+            let t_emit = self.t_peak_k * (0.20 + 0.80 * t_norm) * (0.76 + 0.34 * fbm);
+            let t_obs = t_emit * g;
+            let bb = planck_blackbody_rgb(t_obs);
+            let t_in = ((rho - self.rho_in) / (0.65 * r_s)).clamp(0.0, 1.0);
+            let s_in = t_in * t_in * (3.0 - 2.0 * t_in);
+            let t_out = ((self.rho_out - rho) / (2.0 * r_s)).clamp(0.0, 1.0);
+            let s_out = t_out * t_out * (3.0 - 2.0 * t_out);
+            let scale = 0.72 * emit_tex * (s_in * s_out);
+            [scale * bb[0], scale * bb[1], scale * bb[2]]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        let corona_rgb = [0.18, 0.16, 0.12];
+        [
+            disk_frac * disk_rgb[0] + corona_frac * corona_rgb[0],
+            disk_frac * disk_rgb[1] + corona_frac * corona_rgb[1],
+            disk_frac * disk_rgb[2] + corona_frac * corona_rgb[2],
+        ]
     }
 
     /// Analytic local majorant over any Euclidean chord of length `seg_len`
@@ -643,6 +939,18 @@ pub struct KerrRenderConfig {
     pub camera_elevation: f64,
     /// Vertical field of view (radians).
     pub fov_y_rad: f64,
+    /// Enable exact slow-light retardation (default off for bit-exact `t=0`).
+    pub slow_light: bool,
+    /// Enable orbiting ISCO magnetic flare hotspot.
+    pub flare: bool,
+    /// Flare orbital radius in units of `M` (default: ISCO prograde).
+    pub flare_radius: f64,
+    /// Flare azimuthal phase at `t=0` (radians).
+    pub flare_phase: f64,
+    /// Flare Gaussian width in units of `M`.
+    pub flare_width: f64,
+    /// Flare peak temperature in Kelvin.
+    pub flare_temp_k: f64,
 }
 
 impl Default for KerrRenderConfig {
@@ -658,6 +966,12 @@ impl Default for KerrRenderConfig {
             camera_azimuth: FRAC_PI_2,
             camera_elevation: 0.045,
             fov_y_rad: 0.72,
+            slow_light: false,
+            flare: false,
+            flare_radius: 2.2,
+            flare_phase: 0.0,
+            flare_width: 0.3,
+            flare_temp_k: 12_000.0,
         }
     }
 }
@@ -666,6 +980,7 @@ impl Default for KerrRenderConfig {
 struct KerrRayState {
     pos: [f64; 3],
     mom: [f64; 3],
+    t_ks: f64,
     rng: SplitMix64,
     throughput: [f64; 3],
     radiance: [f64; 3],
@@ -783,6 +1098,7 @@ fn init_kerr_wavefront_tile(
                 rays.push(KerrRayState {
                     pos: eye,
                     mom,
+                    t_ks: 0.0,
                     rng,
                     throughput: [1.0, 1.0, 1.0],
                     radiance: [0.0, 0.0, 0.0],
@@ -794,15 +1110,27 @@ fn init_kerr_wavefront_tile(
     Ok(rays)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single Woodcock delta-tracking step mirrors grrt_kerr.cu"
+)]
 fn step_kerr_ray(
     ray: &mut KerrRayState,
     medium: &KerrDiskCorona,
     r_plus: f64,
     r_cam: f64,
+    cfg: &KerrRenderConfig,
     tracker: &mut DeltaTracker,
     horizon_absorptions: &mut u64,
 ) -> Result<(), McError> {
     let a = medium.a();
+    if !ray.pos.iter().all(|v| v.is_finite())
+        || !ray.mom.iter().all(|v| v.is_finite())
+        || !ray.t_ks.is_finite()
+    {
+        ray.active = false;
+        return Ok(());
+    }
     let (r_ks, _, _, _, _) =
         kerr_fields(ray.pos[0], ray.pos[1], ray.pos[2], medium.mass, a);
     if r_ks <= r_plus * 1.02 {
@@ -823,7 +1151,12 @@ fn step_kerr_ray(
     }
 
     let ds = kerr_adaptive_substep(r_ks, r_plus, medium.mass);
-    let (next_pos, next_mom) = kerr_rk4_step(ray.pos, ray.mom, medium.mass, a, ds);
+    let (next_pos, next_mom, dt_ks) = if cfg.slow_light || cfg.flare {
+        kerr_rk4_step_with_time(ray.pos, ray.mom, medium.mass, a, ds)
+    } else {
+        let (np, nm) = kerr_rk4_step(ray.pos, ray.mom, medium.mass, a, ds);
+        (np, nm, 0.0)
+    };
     let cx = next_pos[0] - ray.pos[0];
     let cy = next_pos[1] - ray.pos[1];
     let cz = next_pos[2] - ray.pos[2];
@@ -831,17 +1164,23 @@ fn step_kerr_ray(
     if chord_len <= 1.0e-12 {
         ray.pos = next_pos;
         ray.mom = next_mom;
+        ray.t_ks += dt_ks;
         tracker.record_boundary();
         return Ok(());
     }
 
-    let sigma_maj = medium.segment_majorant(ray.pos, chord_len);
+    let mut sigma_maj = medium.segment_majorant(ray.pos, chord_len);
+    if cfg.flare {
+        // Sound upper bound on flare Gaussian extinction density (peak = 1.0).
+        sigma_maj = (sigma_maj + 1.0 * MAJORANT_SAFETY).max(MAJORANT_FLOOR);
+    }
     let draw = ray.rng.next_f64()?;
     let dist = -(1.0 - draw).ln() / sigma_maj;
     if chord_len <= dist {
         tracker.record_boundary();
         ray.pos = next_pos;
         ray.mom = next_mom;
+        ray.t_ks += dt_ks;
         return Ok(());
     }
 
@@ -851,24 +1190,54 @@ fn step_kerr_ray(
         ray.pos[1] + frac * cy,
         ray.pos[2] + frac * cz,
     ];
-    let (sd, sc) = medium.extinction_components(cand);
-    let sig_t = sd + sc;
+    let t_cand = ray.t_ks + frac * dt_ks;
+    let t_emit = if cfg.slow_light {
+        medium.disk_time - t_cand
+    } else {
+        medium.disk_time
+    };
+    let (sd, sc, emit_tex, fbm) = medium.extinction_components_at_time(cand, t_emit);
+    let (flare_rgb, flare_dens) = if cfg.flare {
+        kerr_flare_emission(
+            cand,
+            ray.mom,
+            t_emit,
+            medium.mass,
+            a,
+            r_cam,
+            cfg.flare_radius,
+            cfg.flare_phase,
+            cfg.flare_width,
+            cfg.flare_temp_k,
+        )
+    } else {
+        ([0.0; 3], 0.0)
+    };
+    let sig_t = sd + sc + flare_dens;
     if !sig_t.is_finite() || sig_t < 0.0 || sig_t > sigma_maj {
-        return Err(McError::Tracking(
-            "Kerr majorant violated: total xs exceeds majorant".into(),
-        ));
+        return Err(McError::Tracking(format!(
+            "Kerr majorant violated: sig_t={sig_t} > maj={sigma_maj} \
+             (sd={sd} sc={sc} fl={flare_dens})"
+        )));
     }
     let u_acc = ray.rng.next_f64()?;
     let (_, cand_mom) = kerr_rk4_step(ray.pos, ray.mom, medium.mass, a, ds * frac);
     ray.pos = cand;
     ray.mom = cand_mom;
+    ray.t_ks = t_cand;
     if u_acc < sig_t / sigma_maj {
         tracker.record_real();
-        let emit = medium.local_emission_rgb(ray.pos, ray.mom, r_cam);
+        let emit = medium
+            .local_emission_rgb_cached(ray.pos, ray.mom, r_cam, sd, sc, emit_tex, fbm);
         let em_w = 1.0 - medium.albedo;
-        ray.radiance[0] += ray.throughput[0] * em_w * emit[0];
-        ray.radiance[1] += ray.throughput[1] * em_w * emit[1];
-        ray.radiance[2] += ray.throughput[2] * em_w * emit[2];
+        let bg_frac = (sd + sc) / sig_t;
+        let fl_frac = flare_dens / sig_t;
+        let e0 = bg_frac * emit[0] + fl_frac * flare_rgb[0];
+        let e1 = bg_frac * emit[1] + fl_frac * flare_rgb[1];
+        let e2 = bg_frac * emit[2] + fl_frac * flare_rgb[2];
+        ray.radiance[0] += ray.throughput[0] * em_w * e0;
+        ray.radiance[1] += ray.throughput[1] * em_w * e1;
+        ray.radiance[2] += ray.throughput[2] * em_w * e2;
         ray.throughput[0] *= medium.albedo;
         ray.throughput[1] *= medium.albedo;
         ray.throughput[2] *= medium.albedo;
@@ -877,12 +1246,20 @@ fn step_kerr_ray(
         let (v_tan, _) = kerr_derivs(ray.pos, ray.mom, medium.mass, a);
         let cur_dir = Direction::new(v_tan[0], v_tan[1], v_tan[2])?;
         let new_dir = sample_henyey_greenstein(&cur_dir, medium.hg_asymmetry, xi1, xi2)?;
-        ray.mom = kerr_init_null_momentum(
+        let new_mom = kerr_init_null_momentum(
             ray.pos,
             [new_dir.u, new_dir.v, new_dir.w],
             medium.mass,
             a,
         );
+        if !new_mom.iter().all(|v| v.is_finite())
+            || (cfg.flare
+                && kerr_hamiltonian(ray.pos, new_mom, medium.mass, a).abs() > 1.0e-2)
+        {
+            ray.active = false;
+        } else {
+            ray.mom = new_mom;
+        }
         let max_th = ray.throughput[0]
             .max(ray.throughput[1])
             .max(ray.throughput[2]);
@@ -994,6 +1371,7 @@ fn render_kerr_wavefront_tile(
                     medium,
                     r_plus,
                     r_cam,
+                    cfg,
                     &mut tracker,
                     &mut horizon_absorptions,
                 )?;
@@ -1015,8 +1393,85 @@ fn render_kerr_wavefront_tile(
     )
 }
 
-/// Renders one rotating Kerr frame on CPU using wave-front compaction and
-/// canonical two-pass tally reduction.
+fn render_kerr_parallel_tile(
+    cfg: &KerrRenderConfig,
+    medium: &KerrDiskCorona,
+    row_start: usize,
+    tile_height: usize,
+) -> Result<FrameBuffer, McError> {
+    let cam = build_kerr_camera(cfg)?;
+    let mut rays = init_kerr_wavefront_tile(cfg, medium, &cam, row_start, tile_height)?;
+    let r_plus = medium.horizon_radius();
+    let r_cam = cfg.camera_radius;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let chunk_size = rays.len().div_ceil(threads).max(1);
+    let max_steps = cfg.max_steps;
+
+    let mut trackers: Vec<Result<(u32, u32, u32, u64), McError>> = Vec::new();
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for slice in rays.chunks_mut(chunk_size) {
+            handles.push(s.spawn(move || -> Result<(u32, u32, u32, u64), McError> {
+                let mut tr = DeltaTracker::new();
+                let mut horiz = 0_u64;
+                for ray in slice.iter_mut() {
+                    for _step in 0..max_steps {
+                        if !ray.active {
+                            break;
+                        }
+                        step_kerr_ray(
+                            ray, medium, r_plus, r_cam, cfg, &mut tr, &mut horiz,
+                        )?;
+                    }
+                }
+                Ok((
+                    tr.real_collisions(),
+                    tr.virtual_collisions(),
+                    tr.boundary_events(),
+                    horiz,
+                ))
+            }));
+        }
+        for h in handles {
+            let res = h
+                .join()
+                .unwrap_or_else(|_| Err(McError::Tracking("worker panicked".into())));
+            trackers.push(res);
+        }
+    });
+
+    let mut real_c = 0_u64;
+    let mut virt_c = 0_u64;
+    let mut bound_c = 0_u64;
+    let mut horizon_absorptions = 0_u64;
+    for res in trackers {
+        let (r, v, b, h) = res?;
+        real_c += u64::from(r);
+        virt_c += u64::from(v);
+        bound_c += u64::from(b);
+        horizon_absorptions += h;
+    }
+
+    let mut frame = finalize_kerr_frame(
+        cfg.width,
+        tile_height,
+        cfg.spp,
+        &rays,
+        &DeltaTracker::new(),
+        horizon_absorptions,
+        false,
+    )?;
+    frame.real_collisions = real_c;
+    frame.virtual_collisions = virt_c;
+    frame.boundary_events = bound_c;
+    Ok(frame)
+}
+
+/// Renders one rotating Kerr frame on CPU using multi-threaded ray-at-a-time
+/// integration and canonical two-pass tally reduction (`0`-ULP identical to
+/// wave-front GPU emulation).
 ///
 /// # Errors
 ///
@@ -1025,7 +1480,7 @@ pub fn render_kerr_frame_cpu(
     cfg: &KerrRenderConfig,
     medium: &KerrDiskCorona,
 ) -> Result<FrameBuffer, McError> {
-    render_kerr_wavefront_tile(cfg, medium, 0, cfg.height, false)
+    render_kerr_parallel_tile(cfg, medium, 0, cfg.height)
 }
 
 /// Renders horizontal strip `[row_start, row_start + tile_height)` on CPU
@@ -1040,7 +1495,7 @@ pub fn render_kerr_tile_cpu(
     row_start: usize,
     tile_height: usize,
 ) -> Result<FrameBuffer, McError> {
-    render_kerr_wavefront_tile(cfg, medium, row_start, tile_height, false)
+    render_kerr_parallel_tile(cfg, medium, row_start, tile_height)
 }
 
 /// Renders one rotating Kerr frame through the GPU wave-front emulation path
@@ -1253,6 +1708,115 @@ mod tests {
         assert_ne!(
             sha256_hex(&encode_ppm_p6(&f0)),
             sha256_hex(&encode_ppm_p6(&f1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn kerr_slow_light_echo_delay_and_flare_physics() -> Result<(), McError> {
+        let m = 1.0_f64;
+        // Direct (n=0) vs first photon-ring half-orbit (n=1) delay on Schwarzschild
+        // satisfies Delta t_echo ~ pi * b_c = pi * 3 * sqrt(3) * M ~ 16.324 M.
+        let expected = schwarzschild_echo_delay(m);
+        assert!((expected - 16.324_186).abs() < 1.0e-3);
+
+        // Trace two equatorial Schwarzschild rays just outside b_c:
+        // compare coordinate time accumulated over a half-orbit vs direct pass.
+        let trace_half_orbit_time = |spin: f64, alpha: f64| -> f64 {
+            let metric =
+                KerrMetric::new(m, spin).unwrap_or_else(|_| KerrMetric::extremal());
+            let a = metric.a();
+            let r_plus = metric.horizon_radius();
+            let r_cam = 40.0 * m;
+            let mut pos = [alpha, 0.0, r_cam];
+            let mut p = kerr_init_null_momentum(pos, [0.0, 0.0, -1.0], m, a);
+            let mut t_acc = 0.0_f64;
+            let mut phi_prev = pos[0].atan2(pos[2]);
+            let mut total_dphi = 0.0_f64;
+            let mut t_at_half = 0.0_f64;
+            let mut t_at_full = 0.0_f64;
+            for _ in 0..8_000_u32 {
+                let (r_ks, _, _, _, _) = kerr_fields(pos[0], pos[1], pos[2], m, a);
+                if r_ks <= r_plus * 1.02 || r_ks >= 50.0 * m {
+                    break;
+                }
+                let ds = kerr_adaptive_substep(r_ks, r_plus, m);
+                let (np, nm, dt) = kerr_rk4_step_with_time(pos, p, m, a, ds);
+                pos = np;
+                p = nm;
+                t_acc += dt;
+                let phi = pos[0].atan2(pos[2]);
+                let mut dphi = phi - phi_prev;
+                if dphi > std::f64::consts::PI {
+                    dphi -= std::f64::consts::TAU;
+                } else if dphi < -std::f64::consts::PI {
+                    dphi += std::f64::consts::TAU;
+                }
+                total_dphi += dphi.abs();
+                phi_prev = phi;
+                if t_at_half == 0.0 && total_dphi >= std::f64::consts::PI {
+                    t_at_half = t_acc;
+                }
+                if t_at_full == 0.0 && total_dphi >= std::f64::consts::TAU {
+                    t_at_full = t_acc;
+                    break;
+                }
+            }
+            if t_at_full > t_at_half && t_at_half > 0.0 {
+                t_at_full - t_at_half
+            } else {
+                0.0
+            }
+        };
+        let dt_schw = trace_half_orbit_time(0.0, 5.205);
+        assert!(
+            dt_schw > 0.0 && (dt_schw - expected).abs() / expected < 0.15,
+            "Schwarzschild half-orbit echo={dt_schw}, expected~{expected}"
+        );
+        // Prograde Kerr ray loops at smaller critical b_c (~2.0M) than
+        // retrograde ray (~7.0M). Scan tightly around each side to find a ray
+        // executing >= 1 full orbit (robust against coordinate sign convention).
+        let find_echo = |spin: f64, alphas: &[f64]| -> f64 {
+            for &al in alphas {
+                let t = trace_half_orbit_time(spin, al);
+                if t > 0.0 {
+                    return t;
+                }
+            }
+            0.0
+        };
+        let dt_pro =
+            find_echo(0.998, &[-2.05, -2.10, -2.20, 2.05, 2.10, 2.20, -2.35, 2.35]);
+        let dt_retro =
+            find_echo(0.998, &[7.01, 7.02, 7.05, -7.01, -7.02, -7.05, 7.10, -7.10]);
+        assert!(
+            dt_pro > 0.0 && dt_retro > 0.0 && dt_pro < dt_retro,
+            "expected prograde echo ({dt_pro}) < retrograde ({dt_retro})"
+        );
+
+        // Verify slow-light + flare runs without majorant violation and alters image.
+        let medium = KerrDiskCorona::default();
+        let base_cfg = KerrRenderConfig {
+            width: 16,
+            height: 12,
+            spp: 2,
+            max_steps: 512,
+            ..KerrRenderConfig::default()
+        };
+        let fl_cfg = KerrRenderConfig {
+            slow_light: true,
+            flare: true,
+            flare_radius: 2.2,
+            flare_phase: 1.5,
+            flare_width: 0.45,
+            flare_temp_k: 14_000.0,
+            ..base_cfg.clone()
+        };
+        let f_base = render_kerr_frame_cpu(&base_cfg, &medium)?;
+        let f_fl = render_kerr_frame_cpu(&fl_cfg, &medium)?;
+        assert_ne!(
+            sha256_hex(&encode_ppm_p6(&f_base)),
+            sha256_hex(&encode_ppm_p6(&f_fl))
         );
         Ok(())
     }

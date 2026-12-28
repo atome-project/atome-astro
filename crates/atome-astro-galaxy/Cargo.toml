@@ -31,10 +31,10 @@ cuda = ["atome-mc-cuda/cuda", "atome-astro-rt/cuda"]
 # - dependencies section                                                             - #
 
 [dependencies]
+atome-astro-kernel.workspace = true
 atome-mc-kernel.workspace = true
 atome-mc-cuda.workspace = true
 atome-astro-rt.workspace = true
-sha2.workspace = true
 
 
 # - lints section                                                                    - #

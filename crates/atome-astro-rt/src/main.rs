@@ -19,11 +19,19 @@
 #![deny(clippy::indexing_slicing)]
 
 use atome_astro_rt::gpu::DEFAULT_STEPS_PER_LAUNCH;
+use atome_astro_rt::grmhd::{
+    GrmhdGrid, SyntheticMadConfig, generate_synthetic_mad, render_kerr_grmhd_frame_cpu,
+};
 use atome_astro_rt::kerr::{
     KerrDiskCorona, KerrMetric, KerrRenderConfig, render_kerr_frame_cpu,
     render_kerr_frame_cuda_emulated, render_kerr_tile_cpu,
 };
 use atome_astro_rt::medium::SchwarzschildDiskCorona;
+use atome_astro_rt::pol::{
+    FREQ_230_GHZ, FaradayCoefficients, PolarizedAbsorption, PolarizedEmission,
+    StokesVector, encode_evpa_overlay_ppm, parallel_transport_step,
+    polarized_transfer_step, render_kerr_pol_frame_cpu,
+};
 use atome_astro_rt::ppm::{
     HdrImage, ManifestEntry, ToneMapMode, encode_parity_triptych_ppm, encode_ppm_p6,
     encode_ppm_p6_with_mode, f64_to_f32, sha256_hex,
@@ -79,6 +87,10 @@ enum Mode {
     KerrLive,
     KerrConvergence,
     KerrParity,
+    KerrGrmhd,
+    KerrPol,
+    KerrPolParity,
+    Bench,
 }
 
 /// Parsed command-line options.
@@ -116,6 +128,14 @@ struct CliOptions {
     t_peak_k: Option<f64>,
     tonemap: Option<ToneMapMode>,
     out_dir: Option<PathBuf>,
+    slow_light: bool,
+    flare: bool,
+    flare_radius: f64,
+    flare_phase: f64,
+    grmhd_grid: Option<PathBuf>,
+    synthetic_mad: bool,
+    freq_ghz: f64,
+    dual_tonemap: bool,
 }
 
 impl Default for CliOptions {
@@ -150,6 +170,14 @@ impl Default for CliOptions {
             t_peak_k: None,
             tonemap: None,
             out_dir: None,
+            slow_light: false,
+            flare: false,
+            flare_radius: 2.2,
+            flare_phase: 0.0,
+            grmhd_grid: None,
+            synthetic_mad: false,
+            freq_ghz: FREQ_230_GHZ,
+            dual_tonemap: false,
         }
     }
 }
@@ -193,6 +221,10 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "kerr-live" => Mode::KerrLive,
                 "kerr-convergence" => Mode::KerrConvergence,
                 "kerr-parity" => Mode::KerrParity,
+                "kerr-grmhd" => Mode::KerrGrmhd,
+                "kerr-pol" => Mode::KerrPol,
+                "kerr-pol-parity" => Mode::KerrPolParity,
+                "bench" => Mode::Bench,
                 _ => return Err(format!("unknown mode '{val}'")),
             };
         }
@@ -310,6 +342,26 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         }
         "--seed" => opts.seed = parse_u64(val)?,
         "--out-dir" => opts.out_dir = Some(PathBuf::from(val)),
+        "--flare-radius" => {
+            let r = parse_f64("--flare-radius", val)?;
+            if r <= 0.0 {
+                return Err("--flare-radius must be > 0".into());
+            }
+            opts.flare_radius = r;
+        }
+        "--flare-phase" => {
+            opts.flare_phase = parse_f64("--flare-phase", val)?;
+        }
+        "--grmhd-grid" => {
+            opts.grmhd_grid = Some(PathBuf::from(val));
+        }
+        "--freq" => {
+            let fq = parse_f64("--freq", val)?;
+            if fq <= 0.0 {
+                return Err("--freq must be > 0 GHz".into());
+            }
+            opts.freq_ghz = fq;
+        }
         _ => return Err(format!("unknown flag '{flag}'")),
     }
     Ok(())
@@ -328,6 +380,10 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
             "--gpu" => opts.gpu = true,
             "--bloom" => opts.bloom = true,
             "--resume" => opts.resume = true,
+            "--slow-light" => opts.slow_light = true,
+            "--flare" => opts.flare = true,
+            "--synthetic-mad" => opts.synthetic_mad = true,
+            "--dual-tonemap" => opts.dual_tonemap = true,
             _ => {
                 let val = args
                     .get(i + 1)
@@ -368,7 +424,10 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
             };
         }
         opts.bloom = true;
-    } else if matches!(opts.mode, Mode::Kerr | Mode::KerrLive) {
+    } else if matches!(
+        opts.mode,
+        Mode::Kerr | Mode::KerrLive | Mode::KerrGrmhd | Mode::KerrPol
+    ) {
         if !opts.cam_radius_set {
             opts.cam_radius = 36.0;
         }
@@ -395,8 +454,8 @@ fn print_usage() {
     println!("atome-astro — verified astrophysics & cosmology Monte Carlo renderer");
     println!(
         "usage: atome-astro [--mode hero|imax|orbit|convergence|parity|\
-         kerr|kerr-imax|kerr-orbit|kerr-live|kerr-convergence|kerr-parity] \
-         [--width N] [--height N]"
+         kerr|kerr-imax|kerr-orbit|kerr-live|kerr-convergence|kerr-parity|\
+         kerr-grmhd|kerr-pol|kerr-pol-parity|bench] [--width N] [--height N]"
     );
     println!(
         "                   [--spp N] [--frames N] [--max-steps N] \
@@ -409,6 +468,11 @@ fn print_usage() {
     println!(
         "                   [--spin F] [--duration T] [--disk-time T] \
          [--t-peak K] [--tonemap asinh|aces|orange] [--out-dir DIR]"
+    );
+    println!(
+        "                   [--slow-light] [--flare] [--flare-radius F] \
+         [--flare-phase F] [--grmhd-grid FILE] [--synthetic-mad] \
+         [--freq GHZ] [--dual-tonemap]"
     );
 }
 
@@ -785,10 +849,15 @@ fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
         | Mode::Kerr
         | Mode::KerrImax
         | Mode::KerrOrbit
-        | Mode::KerrLive => ToneMapMode::LuptonAsinh,
-        Mode::Convergence | Mode::Parity | Mode::KerrConvergence | Mode::KerrParity => {
-            ToneMapMode::AcesFilmic
-        }
+        | Mode::KerrLive
+        | Mode::KerrGrmhd
+        | Mode::KerrPol => ToneMapMode::LuptonAsinh,
+        Mode::Convergence
+        | Mode::Parity
+        | Mode::KerrConvergence
+        | Mode::KerrParity
+        | Mode::KerrPolParity
+        | Mode::Bench => ToneMapMode::AcesFilmic,
     })
 }
 
@@ -1187,6 +1256,12 @@ fn make_kerr_cfg(opts: &CliOptions, max_steps: u32) -> KerrRenderConfig {
         } else {
             base.fov_y_rad
         },
+        slow_light: opts.slow_light,
+        flare: opts.flare,
+        flare_radius: opts.flare_radius,
+        flare_phase: opts.flare_phase,
+        flare_width: base.flare_width,
+        flare_temp_k: base.flare_temp_k,
     }
 }
 
@@ -1199,7 +1274,11 @@ fn render_kerr_tile_with_backend(
     tile_height: usize,
 ) -> Result<FrameBuffer, String> {
     #[cfg(feature = "cuda")]
-    if let Some(ctx) = gpu_ctx {
+    let mut gpu_ctx = gpu_ctx;
+    #[cfg(feature = "cuda")]
+    if !(cfg.slow_light || cfg.flare)
+        && let Some(ctx) = gpu_ctx.as_deref_mut()
+    {
         let exec = atome_astro_rt::gpu::GpuExecOptions {
             steps_per_launch: opts.steps_per_launch,
             chunk_spp_override: opts.chunk_spp,
@@ -1811,6 +1890,30 @@ fn run_kerr_still(
         }
         write_results_manifest(&dir.join("manifest.txt"), &entries)
             .map_err(|e| e.to_string())?;
+        if opts.dual_tonemap {
+            let alt_tm = if tm == ToneMapMode::GargantuaOrange {
+                ToneMapMode::LuptonAsinh
+            } else {
+                ToneMapMode::GargantuaOrange
+            };
+            let alt_tag = if alt_tm == ToneMapMode::GargantuaOrange {
+                "orange"
+            } else {
+                "asinh"
+            };
+            let alt_name = out_name.strip_suffix(".ppm").map_or_else(
+                || format!("{out_name}_{alt_tag}.ppm"),
+                |stem| format!("{stem}_{alt_tag}.ppm"),
+            );
+            let alt_sha = write_hdr_ppm_p6_streaming_mode(
+                &dir.join(&alt_name),
+                &img,
+                bloom_strength,
+                alt_tm,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{label}_DUAL tm={alt_tag} file={alt_name} sha256={alt_sha}");
+        }
     } else {
         println!(
             "{label} dims={}x{} spp={} spin={:.3} t_peak={:.0}K bloom={} \
@@ -1818,6 +1921,574 @@ fn run_kerr_still(
              red_bits=0x{red_bits:016x}",
             cfg.width, cfg.height, cfg.spp, medium.spin, medium.t_peak_k, opts.bloom
         );
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary reports GRMHD render metrics to stdout"
+)]
+fn run_kerr_grmhd(opts: &CliOptions) -> Result<(), String> {
+    let grid = if let Some(path) = &opts.grmhd_grid {
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        GrmhdGrid::from_bytes(&bytes).map_err(|e| e.to_string())?
+    } else {
+        let cfg_m = SyntheticMadConfig {
+            dims: (32, 24, 32),
+            spin: opts.spin,
+            ..SyntheticMadConfig::default()
+        };
+        generate_synthetic_mad(&cfg_m).map_err(|e| e.to_string())?
+    };
+    grid.validate_majorants().map_err(|e| e.to_string())?;
+    let max_steps = opts.max_steps.max(512);
+    let cfg = make_kerr_cfg(opts, max_steps);
+    let t0 = Instant::now();
+    let frame = render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?;
+    let dt = t0.elapsed().as_secs_f64();
+    let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
+    let sha = sha256_hex(&ppm);
+    let red_bits = frame.red_channel_sum.to_bits();
+    let src_tag = if opts.grmhd_grid.is_some() {
+        "file"
+    } else {
+        "synthetic-mad"
+    };
+    println!(
+        "KERR_GRMHD src={src_tag} dims={}x{} spin={:.3} dt={dt:.2}s \
+         red_bits=0x{red_bits:016x} sha256={sha}",
+        cfg.width, cfg.height, grid.spin
+    );
+    if let Some(dir) = &opts.out_dir {
+        write_ppm_file(&dir.join("kerr_grmhd.ppm"), &ppm).map_err(|e| e.to_string())?;
+        let entries = [ManifestEntry {
+            filename: "kerr_grmhd.ppm".into(),
+            mode: "kerr-grmhd".into(),
+            dims: (cfg.width, cfg.height),
+            spp: cfg.spp,
+            seed: cfg.seed,
+            ppm_sha256: sha,
+            red_bits,
+        }];
+        write_results_manifest(&dir.join("manifest.txt"), &entries)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary reports polarized GRRT metrics to stdout"
+)]
+fn run_kerr_pol(opts: &CliOptions) -> Result<(), String> {
+    let max_steps = opts.max_steps.max(512);
+    let cfg = make_kerr_cfg(opts, max_steps);
+    let t0 = Instant::now();
+    let map = render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz)
+        .map_err(|e| e.to_string())?;
+    let dt = t0.elapsed().as_secs_f64();
+    let flux = map.total_flux();
+    let m_lin = map.unresolved_linear_fraction();
+    let v_circ = map.unresolved_circular_fraction();
+    let (b2_re, b2_im) = map.compute_beta2_mode();
+    let ppm = encode_evpa_overlay_ppm(&map);
+    let sha = sha256_hex(&ppm);
+    println!(
+        "KERR_POL dims={}x{} freq_ghz={:.1} spin={:.3} dt={dt:.2}s flux={flux:.6e} \
+         m_lin={m_lin:.6} v_circ={v_circ:.6} beta2=({b2_re:.6},{b2_im:.6}) sha256={sha}",
+        cfg.width, cfg.height, opts.freq_ghz, opts.spin
+    );
+    if let Some(dir) = &opts.out_dir {
+        write_ppm_file(&dir.join("kerr_pol_evpa.ppm"), &ppm)
+            .map_err(|e| e.to_string())?;
+        // Write raw linear Stokes (I, Q, U, V) f32 map with ATOMEIQU header.
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let stokes_path = dir.join("kerr_pol_stokes.hdrf32");
+        let file = File::create(&stokes_path).map_err(|e| e.to_string())?;
+        let mut w = BufWriter::new(file);
+        w.write_all(b"ATOMEIQU").map_err(|e| e.to_string())?;
+        w.write_all(&u32::try_from(map.width).unwrap_or(0).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&u32::try_from(map.height).unwrap_or(0).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&f64_to_f32(map.freq_ghz).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        for s in &map.pixels {
+            for c in [s.i, s.q, s.u, s.v] {
+                w.write_all(&f64_to_f32(c).to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        w.flush().map_err(|e| e.to_string())?;
+        let entries = [ManifestEntry {
+            filename: "kerr_pol_evpa.ppm".into(),
+            mode: "kerr-pol".into(),
+            dims: (cfg.width, cfg.height),
+            spp: cfg.spp,
+            seed: cfg.seed,
+            ppm_sha256: sha,
+            red_bits: flux.to_bits(),
+        }];
+        write_results_manifest(&dir.join("manifest.txt"), &entries)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary prints deterministic polarized parity digests to stdout"
+)]
+fn run_kerr_pol_parity() {
+    let mut s_acc = 0.0_f64;
+    let mut f_acc = 0.0_f64;
+    let n = 64_usize;
+    for idx in 0..n {
+        let t = f64::from(u32::try_from(idx).unwrap_or(0)) * 0.031_25;
+        let s0 = StokesVector::new(1.0 + 0.1 * t, 0.4 - 0.05 * t, 0.2 * t, -0.05);
+        let em = PolarizedEmission {
+            j_i: 0.35 + 0.02 * t,
+            j_q: 0.12,
+            j_u: -0.04,
+            j_v: 0.01,
+        };
+        let ab = PolarizedAbsorption {
+            alpha_i: 0.08 + 0.01 * t,
+            alpha_q: 0.02,
+            alpha_u: -0.01,
+            alpha_v: 0.005,
+        };
+        let fa = FaradayCoefficients {
+            rho_q: 0.15 + 0.01 * t,
+            rho_u: -0.03,
+            rho_v: 0.42 + 0.02 * t,
+        };
+        let s1 = polarized_transfer_step(&s0, &em, &ab, &fa, 0.125);
+        s_acc += s1.i + 1.5 * s1.q + 2.25 * s1.u + 3.125 * s1.v;
+
+        let pos = [5.5 + 0.1 * t, 1.2 - 0.05 * t, 4.0 + 0.08 * t];
+        let k = [1.0, -0.2, 0.05, -0.85];
+        let f = [0.05, 0.7, 0.2, -0.15];
+        let f1 = parallel_transport_step(f, k, pos, 1.0, 0.9, 0.025);
+        f_acc += f1[0] + 1.5 * f1[1] + 2.25 * f1[2] + 3.125 * f1[3];
+    }
+    println!("KERR_POL_CPU_STOKES_BITS=0x{:016x}", s_acc.to_bits());
+    println!("KERR_POL_CPU_F_BITS=0x{:016x}", f_acc.to_bits());
+}
+
+struct BhBenchRow {
+    name: &'static str,
+    backend: &'static str,
+    width: usize,
+    height: usize,
+    spp: u32,
+    max_steps: u32,
+    wall_ms: f64,
+    throughput: f64,
+    unit: &'static str,
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::too_many_lines,
+    reason = "CLI binary runs black hole CPU/GPU benchmark suite and prints rows"
+)]
+fn run_bh_bench(
+    opts: &CliOptions,
+    medium: &SchwarzschildDiskCorona,
+    mut gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), String> {
+    let mut rows: Vec<BhBenchRow> = Vec::new();
+    let emit = |rows: &mut Vec<BhBenchRow>, r: BhBenchRow| {
+        println!(
+            "BH_BENCH name={} backend={} dims={}x{} spp={} steps={} \
+             wall_ms={:.2} thr={:.4} {}",
+            r.name,
+            r.backend,
+            r.width,
+            r.height,
+            r.spp,
+            r.max_steps,
+            r.wall_ms,
+            r.throughput,
+            r.unit
+        );
+        rows.push(r);
+    };
+    let rays_m = |w: usize, h: usize, spp: u32| -> f64 {
+        f64::from(u32::try_from(w).unwrap_or(1))
+            * f64::from(u32::try_from(h).unwrap_or(1))
+            * f64::from(spp)
+            / 1.0e6
+    };
+
+    // 1. Schwarzschild GRRT CPU (256x144 @ 4 spp).
+    let schw_small = RenderConfig {
+        width: 256,
+        height: 144,
+        spp: 4,
+        max_steps: 512,
+        seed: opts.seed,
+        frame_index: 0,
+        camera_radius: 54.0,
+        camera_azimuth: 0.35,
+        camera_elevation: 0.105,
+        fov_y_rad: 0.82,
+    };
+    {
+        let t0 = Instant::now();
+        let _ = render_frame_cpu(&schw_small, medium).map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "schwarzschild_grrt",
+                backend: "cpu",
+                width: 256,
+                height: 144,
+                spp: 4,
+                max_steps: 512,
+                wall_ms: ms,
+                throughput: mr,
+                unit: "mrays/s",
+            },
+        );
+    }
+
+    // 2. Kerr a*=0.998 GRRT CPU (256x144 @ 4 spp).
+    let kerr_med = make_kerr_medium(opts)?;
+    let kerr_small = KerrRenderConfig {
+        width: 256,
+        height: 144,
+        spp: 4,
+        max_steps: 512,
+        seed: opts.seed,
+        frame_index: 0,
+        camera_radius: 36.0,
+        camera_elevation: 0.045,
+        fov_y_rad: 0.72,
+        ..KerrRenderConfig::default()
+    };
+    {
+        let t0 = Instant::now();
+        let _ =
+            render_kerr_frame_cpu(&kerr_small, &kerr_med).map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_grrt",
+                backend: "cpu",
+                width: 256,
+                height: 144,
+                spp: 4,
+                max_steps: 512,
+                wall_ms: ms,
+                throughput: mr,
+                unit: "mrays/s",
+            },
+        );
+    }
+
+    // 3. Kerr slow-light + ISCO flare CPU (256x144 @ 4 spp).
+    {
+        let mut fl_cfg = kerr_small.clone();
+        fl_cfg.slow_light = true;
+        fl_cfg.flare = true;
+        let t0 = Instant::now();
+        let _ = render_kerr_frame_cpu(&fl_cfg, &kerr_med).map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_slowlight_flare",
+                backend: "cpu",
+                width: 256,
+                height: 144,
+                spp: 4,
+                max_steps: 512,
+                wall_ms: ms,
+                throughput: mr,
+                unit: "mrays/s",
+            },
+        );
+    }
+
+    // 4. Kerr 3D GRMHD synthetic MAD CPU (256x144 @ 2 spp).
+    {
+        let cfg_m = SyntheticMadConfig {
+            dims: (32, 24, 32),
+            spin: opts.spin,
+            ..SyntheticMadConfig::default()
+        };
+        let grid = generate_synthetic_mad(&cfg_m).map_err(|e| e.to_string())?;
+        let mut g_cfg = kerr_small.clone();
+        g_cfg.spp = 2;
+        let t0 = Instant::now();
+        let _ = render_kerr_grmhd_frame_cpu(&g_cfg, &grid).map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let mr = rays_m(256, 144, 2) / (ms / 1_000.0).max(1.0e-6);
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_grmhd_mad",
+                backend: "cpu",
+                width: 256,
+                height: 144,
+                spp: 2,
+                max_steps: 512,
+                wall_ms: ms,
+                throughput: mr,
+                unit: "mrays/s",
+            },
+        );
+    }
+
+    // 5. Kerr 4-Stokes polarized 230 GHz CPU (128x128).
+    {
+        let mut p_cfg = kerr_small.clone();
+        p_cfg.width = 128;
+        p_cfg.height = 128;
+        p_cfg.spp = 1;
+        let t0 = Instant::now();
+        let _ = render_kerr_pol_frame_cpu(&p_cfg, opts.spin, FREQ_230_GHZ)
+            .map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let mr = rays_m(128, 128, 1) / (ms / 1_000.0).max(1.0e-6);
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_pol_230ghz",
+                backend: "cpu",
+                width: 128,
+                height: 128,
+                spp: 1,
+                max_steps: 512,
+                wall_ms: ms,
+                throughput: mr,
+                unit: "mrays/s",
+            },
+        );
+    }
+
+    // 6. Post-processing bloom + tonemap + PPM P6 encode (1280x720).
+    {
+        let img = HdrImage::zeros(1_280, 720);
+        let t0 = Instant::now();
+        let tmp = std::env::temp_dir().join("atome_bh_bench_pp.ppm");
+        let _ = write_hdr_ppm_p6_streaming_mode(
+            &tmp,
+            &img,
+            DEFAULT_BLOOM_STRENGTH,
+            ToneMapMode::GargantuaOrange,
+        )
+        .map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let _ = fs::remove_file(&tmp);
+        let mpx = (1_280.0 * 720.0 / 1.0e6) / (ms / 1_000.0).max(1.0e-6);
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "postproc_bloom_ppm",
+                backend: "cpu",
+                width: 1_280,
+                height: 720,
+                spp: 1,
+                max_steps: 0,
+                wall_ms: ms,
+                throughput: mpx,
+                unit: "mpx/s",
+            },
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    if let Some(ctx) = gpu_ctx.as_deref_mut() {
+        let exec = atome_astro_rt::gpu::GpuExecOptions {
+            steps_per_launch: opts.steps_per_launch,
+            chunk_spp_override: opts.chunk_spp,
+        };
+        let schw_prod = RenderConfig {
+            width: 1_920,
+            height: 1_080,
+            spp: 16,
+            max_steps: 1_024,
+            ..schw_small
+        };
+        for (name, cfg) in [
+            ("schwarzschild_grrt", &schw_small),
+            ("schwarzschild_grrt_1080p", &schw_prod),
+        ] {
+            let t0 = Instant::now();
+            let _ = ctx
+                .renderer
+                .render_tile(cfg, medium, &ctx.rt, &exec, 0, cfg.height)
+                .map_err(|e| e.to_string())?;
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let mr = rays_m(cfg.width, cfg.height, cfg.spp) / (ms / 1_000.0).max(1.0e-6);
+            emit(
+                &mut rows,
+                BhBenchRow {
+                    name,
+                    backend: "gpu",
+                    width: cfg.width,
+                    height: cfg.height,
+                    spp: cfg.spp,
+                    max_steps: cfg.max_steps,
+                    wall_ms: ms,
+                    throughput: mr,
+                    unit: "mrays/s",
+                },
+            );
+        }
+
+        let kerr_prod = KerrRenderConfig {
+            width: 1_920,
+            height: 1_080,
+            spp: 16,
+            max_steps: 1_536,
+            ..kerr_small.clone()
+        };
+        for (name, cfg) in [("kerr_grrt", &kerr_small), ("kerr_grrt_1080p", &kerr_prod)] {
+            let t0 = Instant::now();
+            let _ = ctx
+                .renderer
+                .render_kerr_tile(cfg, &kerr_med, &ctx.rt, &exec, 0, cfg.height)
+                .map_err(|e| e.to_string())?;
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let mr = rays_m(cfg.width, cfg.height, cfg.spp) / (ms / 1_000.0).max(1.0e-6);
+            emit(
+                &mut rows,
+                BhBenchRow {
+                    name,
+                    backend: "gpu",
+                    width: cfg.width,
+                    height: cfg.height,
+                    spp: cfg.spp,
+                    max_steps: cfg.max_steps,
+                    wall_ms: ms,
+                    throughput: mr,
+                    unit: "mrays/s",
+                },
+            );
+        }
+
+        // GPU 4-Stokes kernel throughput (65,536 rays x 64 steps).
+        let cache = atome_mc_cuda::driver::PtxDiskCache::from_env_or_temp(
+            "atome_astro_pol_bench",
+        );
+        let pol = atome_astro_rt::gpu::GpuKerrPolSolver::new(&ctx.rt, &cache)
+            .map_err(|e| e.to_string())?;
+        let s = ctx.rt.default_stream();
+        let n_r = 65_536_usize;
+        let mut d_i = ctx
+            .rt
+            .htod(&s, &vec![1.0_f64; n_r])
+            .map_err(|e| e.to_string())?;
+        let mut d_q = ctx
+            .rt
+            .htod(&s, &vec![0.2_f64; n_r])
+            .map_err(|e| e.to_string())?;
+        let mut d_u = ctx
+            .rt
+            .htod(&s, &vec![0.1_f64; n_r])
+            .map_err(|e| e.to_string())?;
+        let mut d_v = ctx
+            .rt
+            .alloc_zeros::<f64>(&s, n_r)
+            .map_err(|e| e.to_string())?;
+        let d_em = ctx
+            .rt
+            .htod(&s, &vec![0.3_f64; n_r])
+            .map_err(|e| e.to_string())?;
+        let d_ab = ctx
+            .rt
+            .htod(&s, &vec![0.05_f64; n_r])
+            .map_err(|e| e.to_string())?;
+        let d_fa = ctx
+            .rt
+            .htod(&s, &vec![0.15_f64; n_r])
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        for _ in 0..64_u32 {
+            pol.launch_pol_step(
+                &mut d_i,
+                &mut d_q,
+                &mut d_u,
+                &mut d_v,
+                (&d_em, &d_em, &d_em, &d_ab),
+                (&d_ab, &d_ab, &d_ab, &d_ab),
+                (&d_fa, &d_fa, &d_fa),
+                0.05,
+                u32::try_from(n_r).unwrap_or(0),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let _ = ctx.rt.dtoh_into(&s, &d_i, &mut vec![0.0_f64; n_r]);
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let msteps = (65_536.0 * 64.0 / 1.0e6) / (ms / 1_000.0).max(1.0e-6);
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_pol_step_kernel",
+                backend: "gpu",
+                width: 256,
+                height: 256,
+                spp: 64,
+                max_steps: 64,
+                wall_ms: ms,
+                throughput: msteps,
+                unit: "msteps/s",
+            },
+        );
+    }
+    let _ = &mut gpu_ctx;
+
+    if let Some(dir) = &opts.out_dir {
+        use std::fmt::Write as _;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut csv = String::from(
+            "name,backend,width,height,spp,max_steps,wall_ms,throughput,unit\n",
+        );
+        let mut json = String::from("[\n");
+        for (idx, r) in rows.iter().enumerate() {
+            let _ = writeln!(
+                csv,
+                "{},{},{},{},{},{},{:.3},{:.4},{}",
+                r.name,
+                r.backend,
+                r.width,
+                r.height,
+                r.spp,
+                r.max_steps,
+                r.wall_ms,
+                r.throughput,
+                r.unit
+            );
+            let comma = if idx + 1 < rows.len() { "," } else { "" };
+            let _ = writeln!(
+                json,
+                "  {{\"name\":\"{}\",\"backend\":\"{}\",\"width\":{},\
+                 \"height\":{},\"spp\":{},\"max_steps\":{},\"wall_ms\":{:.3},\
+                 \"throughput\":{:.4},\"unit\":\"{}\"}}{comma}",
+                r.name,
+                r.backend,
+                r.width,
+                r.height,
+                r.spp,
+                r.max_steps,
+                r.wall_ms,
+                r.throughput,
+                r.unit
+            );
+        }
+        json.push_str("]\n");
+        fs::write(dir.join("bench_blackhole.csv"), csv).map_err(|e| e.to_string())?;
+        fs::write(dir.join("bench_blackhole.json"), json).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1863,6 +2534,13 @@ fn main() -> ExitCode {
         Mode::KerrLive => run_kerr_live(&opts, gpu_ctx.as_mut()),
         Mode::KerrConvergence => run_kerr_convergence(&opts, gpu_ctx.as_mut()),
         Mode::KerrParity => run_kerr_parity(&opts, gpu_ctx.as_mut()),
+        Mode::KerrGrmhd => run_kerr_grmhd(&opts),
+        Mode::KerrPol => run_kerr_pol(&opts),
+        Mode::KerrPolParity => {
+            run_kerr_pol_parity();
+            Ok(())
+        }
+        Mode::Bench => run_bh_bench(&opts, &medium, gpu_ctx.as_mut()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -1983,6 +2661,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_v030_kerr_grmhd_pol_and_flare_flags() -> Result<(), String> {
+        let g = parse_cli(&[
+            "--mode".into(),
+            "kerr-grmhd".into(),
+            "--synthetic-mad".into(),
+            "--dual-tonemap".into(),
+        ])?
+        .ok_or_else(|| "expected kerr-grmhd".to_string())?;
+        assert_eq!(g.mode, Mode::KerrGrmhd);
+        assert!(g.synthetic_mad);
+        assert!(g.dual_tonemap);
+
+        let p = parse_cli(&[
+            "--mode".into(),
+            "kerr-pol".into(),
+            "--freq".into(),
+            "345.0".into(),
+        ])?
+        .ok_or_else(|| "expected kerr-pol".to_string())?;
+        assert_eq!(p.mode, Mode::KerrPol);
+        assert!((p.freq_ghz - 345.0).abs() < 1.0e-12);
+
+        let pp = parse_cli(&["--mode".into(), "kerr-pol-parity".into()])?
+            .ok_or_else(|| "expected kerr-pol-parity".to_string())?;
+        assert_eq!(pp.mode, Mode::KerrPolParity);
+
+        let fl = parse_cli(&[
+            "--mode".into(),
+            "kerr".into(),
+            "--slow-light".into(),
+            "--flare".into(),
+            "--flare-radius".into(),
+            "2.2".into(),
+        ])?
+        .ok_or_else(|| "expected flare opts".to_string())?;
+        assert!(fl.slow_light && fl.flare);
+        assert!((fl.flare_radius - 2.2).abs() < 1.0e-12);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unknown_mode_and_invalid_flags() {
         assert!(parse_cli(&["--mode".into(), "bogus".into()]).is_err());
         assert!(parse_cli(&["--bogus".into(), "1".into()]).is_err());
@@ -1990,5 +2709,6 @@ mod tests {
         assert!(parse_cli(&["--steps-per-launch".into(), "0".into()]).is_err());
         assert!(parse_cli(&["--cam-radius".into(), "1.0".into()]).is_err());
         assert!(parse_cli(&["--fov".into(), "5.0".into()]).is_err());
+        assert!(parse_cli(&["--freq".into(), "0.0".into()]).is_err());
     }
 }

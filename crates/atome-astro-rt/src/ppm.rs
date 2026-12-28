@@ -156,7 +156,12 @@ fn idx_floor_usize(x: f64, max_idx: usize) -> usize {
     lo
 }
 
-/// Runs a deterministic 9-tap separable Gaussian blur (`sigma = 1.6`, `r = 4`).
+/// Runs a deterministic 9-tap separable Gaussian blur (`sigma = 1.6`, `r = 4`)
+/// using parallel row workers (`std::thread::scope`, zero `unsafe`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "parallel separable horizontal and vertical 9-tap Gaussian passes"
+)]
 fn blur_9tap_separable(buf: &mut [[f32; 3]], w: usize, h: usize) {
     if w == 0 || h == 0 || buf.len() != w.saturating_mul(h) {
         return;
@@ -173,37 +178,101 @@ fn blur_9tap_separable(buf: &mut [[f32; 3]], w: usize, h: usize) {
         0.043_82_f32,
         0.011_66_f32,
     ];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
     let mut tmp = vec![[0.0_f32; 3]; w * h];
     let w_max = w.saturating_sub(1);
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut acc = [0.0_f32; 3];
-            for (k, &wt) in weights.iter().enumerate() {
-                let sx = (x + k).saturating_sub(4).min(w_max);
-                let px = buf.get(row + sx).copied().unwrap_or([0.0; 3]);
-                acc[0] += px[0] * wt;
-                acc[1] += px[1] * wt;
-                acc[2] += px[2] * wt;
+    let src_ref: &[[f32; 3]] = buf;
+    if h >= 64 && threads > 1 {
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in tmp.chunks_mut(rows_per * w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_start + ry;
+                        if y >= h {
+                            break;
+                        }
+                        let row = y * w;
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let mut acc = [0.0_f32; 3];
+                            for (k, &wt) in weights.iter().enumerate() {
+                                let sx = (x + k).saturating_sub(4).min(w_max);
+                                let px =
+                                    src_ref.get(row + sx).copied().unwrap_or([0.0; 3]);
+                                acc[0] += px[0] * wt;
+                                acc[1] += px[1] * wt;
+                                acc[2] += px[2] * wt;
+                            }
+                            *dst = acc;
+                        }
+                    }
+                });
             }
-            if let Some(dst) = tmp.get_mut(row + x) {
-                *dst = acc;
+        });
+    } else {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = [0.0_f32; 3];
+                for (k, &wt) in weights.iter().enumerate() {
+                    let sx = (x + k).saturating_sub(4).min(w_max);
+                    let px = src_ref.get(row + sx).copied().unwrap_or([0.0; 3]);
+                    acc[0] += px[0] * wt;
+                    acc[1] += px[1] * wt;
+                    acc[2] += px[2] * wt;
+                }
+                if let Some(dst) = tmp.get_mut(row + x) {
+                    *dst = acc;
+                }
             }
         }
     }
     let h_max = h.saturating_sub(1);
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0_f32; 3];
-            for (k, &wt) in weights.iter().enumerate() {
-                let sy = (y + k).saturating_sub(4).min(h_max);
-                let px = tmp.get(sy * w + x).copied().unwrap_or([0.0; 3]);
-                acc[0] += px[0] * wt;
-                acc[1] += px[1] * wt;
-                acc[2] += px[2] * wt;
+    let tmp_ref: &[[f32; 3]] = &tmp;
+    if h >= 64 && threads > 1 {
+        let rows_per = h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in buf.chunks_mut(rows_per * w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                        let y = y_start + ry;
+                        if y >= h {
+                            break;
+                        }
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let mut acc = [0.0_f32; 3];
+                            for (k, &wt) in weights.iter().enumerate() {
+                                let sy = (y + k).saturating_sub(4).min(h_max);
+                                let px =
+                                    tmp_ref.get(sy * w + x).copied().unwrap_or([0.0; 3]);
+                                acc[0] += px[0] * wt;
+                                acc[1] += px[1] * wt;
+                                acc[2] += px[2] * wt;
+                            }
+                            *dst = acc;
+                        }
+                    }
+                });
             }
-            if let Some(dst) = buf.get_mut(y * w + x) {
-                *dst = acc;
+        });
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0.0_f32; 3];
+                for (k, &wt) in weights.iter().enumerate() {
+                    let sy = (y + k).saturating_sub(4).min(h_max);
+                    let px = tmp_ref.get(sy * w + x).copied().unwrap_or([0.0; 3]);
+                    acc[0] += px[0] * wt;
+                    acc[1] += px[1] * wt;
+                    acc[2] += px[2] * wt;
+                }
+                if let Some(dst) = buf.get_mut(y * w + x) {
+                    *dst = acc;
+                }
             }
         }
     }
@@ -229,10 +298,13 @@ fn compute_pyramid_bloom(img: &HdrImage, bloom_strength: f64) -> Option<BloomMap
     let l0_w = img.width.div_ceil(2).max(1);
     let l0_h = img.height.div_ceil(2).max(1);
     let mut l0 = vec![[0.0_f32; 3]; l0_w * l0_h];
-    for y in 0..l0_h {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let fill_l0_row = |y: usize, dst_row: &mut [[f32; 3]]| {
         let sy0 = (y * 2).min(img.height - 1);
         let sy1 = (sy0 + 1).min(img.height - 1);
-        for x in 0..l0_w {
+        for (x, dst) in dst_row.iter_mut().enumerate() {
             let sx0 = (x * 2).min(img.width - 1);
             let sx1 = (sx0 + 1).min(img.width - 1);
             let p00 = img
@@ -261,13 +333,31 @@ fn compute_pyramid_bloom(img: &HdrImage, bloom_strength: f64) -> Option<BloomMap
                     + soft_knee_bright(p10.get(c).copied().unwrap_or(0.0))
                     + soft_knee_bright(p01.get(c).copied().unwrap_or(0.0))
                     + soft_knee_bright(p11.get(c).copied().unwrap_or(0.0));
-                if let Some(dst) = acc.get_mut(c) {
-                    *dst = 0.25 * s;
+                if let Some(d) = acc.get_mut(c) {
+                    *d = 0.25 * s;
                 }
             }
-            if let Some(dst) = l0.get_mut(y * l0_w + x) {
-                *dst = acc;
+            *dst = acc;
+        }
+    };
+    if l0_h >= 64 && threads > 1 {
+        let rows_per = l0_h.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in l0.chunks_mut(rows_per * l0_w).enumerate() {
+                let y_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(l0_w).enumerate() {
+                        let y = y_start + ry;
+                        if y < l0_h {
+                            fill_l0_row(y, dst_row);
+                        }
+                    }
+                });
             }
+        });
+    } else {
+        for (y, dst_row) in l0.chunks_mut(l0_w).enumerate() {
+            fill_l0_row(y, dst_row);
         }
     }
 
@@ -331,15 +421,42 @@ fn compute_pyramid_bloom(img: &HdrImage, bloom_strength: f64) -> Option<BloomMap
     let bh_f = f64::from(u32::try_from(base_h).unwrap_or(1));
     for (idx, (lw, lh, buf)) in levels.iter().enumerate().skip(1) {
         let wt = weights.get(idx).copied().unwrap_or(0.06) * inv_wsum;
-        for y in 0..base_h {
-            let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / bh_f;
-            for x in 0..base_w {
-                let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5) / bw_f;
-                let s = sample_bilinear(buf, *lw, *lh, u, v);
-                if let Some(dst) = accum.get_mut(y * base_w + x) {
-                    dst[0] += wt * s[0];
-                    dst[1] += wt * s[1];
-                    dst[2] += wt * s[2];
+        if base_h >= 64 && threads > 1 {
+            let rows_per = base_h.div_ceil(threads).max(1);
+            std::thread::scope(|s| {
+                for (ci, chunk) in accum.chunks_mut(rows_per * base_w).enumerate() {
+                    let y_start = ci * rows_per;
+                    s.spawn(move || {
+                        for (ry, dst_row) in chunk.chunks_mut(base_w).enumerate() {
+                            let y = y_start + ry;
+                            if y >= base_h {
+                                break;
+                            }
+                            let v =
+                                (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / bh_f;
+                            for (x, dst) in dst_row.iter_mut().enumerate() {
+                                let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5)
+                                    / bw_f;
+                                let sp = sample_bilinear(buf, *lw, *lh, u, v);
+                                dst[0] += wt * sp[0];
+                                dst[1] += wt * sp[1];
+                                dst[2] += wt * sp[2];
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for y in 0..base_h {
+                let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / bh_f;
+                for x in 0..base_w {
+                    let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5) / bw_f;
+                    let sp = sample_bilinear(buf, *lw, *lh, u, v);
+                    if let Some(dst) = accum.get_mut(y * base_w + x) {
+                        dst[0] += wt * sp[0];
+                        dst[1] += wt * sp[1];
+                        dst[2] += wt * sp[2];
+                    }
                 }
             }
         }
@@ -357,6 +474,9 @@ fn compute_pyramid_bloom(img: &HdrImage, bloom_strength: f64) -> Option<BloomMap
 #[must_use]
 pub fn aces_filmic(x: f64) -> f64 {
     let v = if x > 0.0 && x.is_finite() { x } else { 0.0 };
+    if v >= 1.0e100 {
+        return 1.0;
+    }
     let num = v * (2.51 * v + 0.03);
     let den = v * (2.43 * v + 0.59) + 0.14;
     (num / den).clamp(0.0, 1.0)
@@ -435,11 +555,12 @@ fn planck_log_br(temp_k: f64) -> f64 {
     (b / r).ln()
 }
 
-/// Monotonic 24-step bisection inverting `ln(B/R)` to Planck temperature `T`
+/// Reference monotonic 24-step bisection inverting `ln(B/R)` to Planck `T`
 /// inside `[400, 120_000] K` (zero `as`, zero `powf`).
+#[cfg(test)]
 #[inline]
 #[must_use]
-fn invert_planck_temp_k(log_br: f64) -> f64 {
+fn invert_planck_temp_k_bisect(log_br: f64) -> f64 {
     let mut lo = 400.0_f64.ln();
     let mut hi = 120_000.0_f64.ln();
     if log_br <= planck_log_br(400.0) {
@@ -457,6 +578,86 @@ fn invert_planck_temp_k(log_br: f64) -> f64 {
         }
     }
     f64::midpoint(lo, hi).exp()
+}
+
+/// Number of sub-intervals in the Planck inversion lookup table.
+const PLANCK_LUT_N: usize = 128;
+
+/// Returns cached monotonic `ln(B/R)` table on uniform `ln(T)` nodes.
+fn planck_log_br_lut() -> &'static [f64; PLANCK_LUT_N + 1] {
+    static LUT: std::sync::OnceLock<[f64; PLANCK_LUT_N + 1]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let lo = 400.0_f64.ln();
+        let hi = 120_000.0_f64.ln();
+        let step = (hi - lo) / f64::from(u32::try_from(PLANCK_LUT_N).unwrap_or(1));
+        let mut arr = [0.0_f64; PLANCK_LUT_N + 1];
+        for (i, dst) in arr.iter_mut().enumerate() {
+            let ln_t = lo + f64::from(u32::try_from(i).unwrap_or(0)) * step;
+            *dst = planck_log_br(ln_t.exp());
+        }
+        arr
+    })
+}
+
+/// Fast 128-entry LUT + linear interpolation + 2 secant/Newton refinement
+/// steps inverting `ln(B/R)` to Planck temperature `T` in `[400, 120_000] K`.
+#[inline]
+#[must_use]
+pub fn invert_planck_temp_k(log_br: f64) -> f64 {
+    let lut = planck_log_br_lut();
+    let y_min = lut[0];
+    let y_max = lut[PLANCK_LUT_N];
+    if log_br <= y_min {
+        return 400.0;
+    }
+    if log_br >= y_max {
+        return 120_000.0;
+    }
+    let lo_ln = 400.0_f64.ln();
+    let hi_ln = 120_000.0_f64.ln();
+    let step = (hi_ln - lo_ln) / f64::from(u32::try_from(PLANCK_LUT_N).unwrap_or(1));
+
+    // Exact 7-step binary search on monotonic 129-entry table.
+    let mut lo = 0_usize;
+    let mut hi = PLANCK_LUT_N;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if lut.get(mid).copied().unwrap_or(y_max) < log_br {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let y0 = lut.get(lo).copied().unwrap_or(y_min);
+    let y1 = lut.get(hi).copied().unwrap_or(y_max);
+    let x0 = lo_ln + f64::from(u32::try_from(lo).unwrap_or(0)) * step;
+    let x1 = x0 + step;
+    let frac = if (y1 - y0).abs() > 1.0e-18 {
+        (log_br - y0) / (y1 - y0)
+    } else {
+        0.5
+    };
+    let mut x = x0 + frac * step;
+    let mut fx = planck_log_br(x.exp()) - log_br;
+    let mut xp = x0;
+    let mut fxp = y0 - log_br;
+    if fx.abs() > (y1 - log_br).abs() {
+        xp = x1;
+        fxp = y1 - log_br;
+    }
+    // 2 secant/Newton refinement steps (guarded within bracket [x0, x1]).
+    for _ in 0..2_u32 {
+        let denom = fx - fxp;
+        if denom.abs() <= 1.0e-18 {
+            break;
+        }
+        let next = (x - fx * (x - xp) / denom).clamp(x0, x1);
+        xp = x;
+        fxp = fx;
+        x = next;
+        fx = planck_log_br(x.exp()) - log_br;
+    }
+    x.exp().clamp(400.0, 120_000.0)
 }
 
 /// Regrades a linear HDR RGB pixel from unclamped blue-Doppler Planck radiance
@@ -517,14 +718,40 @@ pub fn regrade_gargantua_orange_rgb(rgb: [f64; 3]) -> [f64; 3] {
 /// linear HDR space so downstream pyramid bloom glows molten gold-orange.
 #[must_use]
 fn regrade_hdr_gargantua_orange(img: &HdrImage) -> HdrImage {
-    let mut rgb_f32 = Vec::with_capacity(img.rgb_f32.len());
-    for &px in &img.rgb_f32 {
-        let rg = regrade_gargantua_orange_rgb([
-            f64::from(px[0]),
-            f64::from(px[1]),
-            f64::from(px[2]),
-        ]);
-        rgb_f32.push([f64_to_f32(rg[0]), f64_to_f32(rg[1]), f64_to_f32(rg[2])]);
+    let mut rgb_f32 = vec![[0.0_f32; 3]; img.rgb_f32.len()];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    if img.rgb_f32.len() >= 16_384 && threads > 1 {
+        let chunk = img.rgb_f32.len().div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, dst_slice) in rgb_f32.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                let src_slice = img
+                    .rgb_f32
+                    .get(start..start + dst_slice.len())
+                    .unwrap_or(&[]);
+                s.spawn(move || {
+                    for (dst, &px) in dst_slice.iter_mut().zip(src_slice) {
+                        let rg = regrade_gargantua_orange_rgb([
+                            f64::from(px[0]),
+                            f64::from(px[1]),
+                            f64::from(px[2]),
+                        ]);
+                        *dst = [f64_to_f32(rg[0]), f64_to_f32(rg[1]), f64_to_f32(rg[2])];
+                    }
+                });
+            }
+        });
+    } else {
+        for (dst, &px) in rgb_f32.iter_mut().zip(&img.rgb_f32) {
+            let rg = regrade_gargantua_orange_rgb([
+                f64::from(px[0]),
+                f64::from(px[1]),
+                f64::from(px[2]),
+            ]);
+            *dst = [f64_to_f32(rg[0]), f64_to_f32(rg[1]), f64_to_f32(rg[2])];
+        }
     }
     HdrImage {
         width: img.width,
@@ -1090,5 +1317,23 @@ mod tests {
             sky[0] < 16 && sky[1] < 16 && sky[2] < 16,
             "expected dark deep sky under orange grade, got {sky:?}"
         );
+    }
+
+    #[test]
+    fn invert_planck_lut_matches_bisection_tightly() {
+        let lo = 400.0_f64.ln();
+        let hi = 120_000.0_f64.ln();
+        let mut max_err_k = 0.0_f64;
+        for i in 0..1000_u32 {
+            let t = (lo + (hi - lo) * (f64::from(i) / 999.0)).exp();
+            let lbr = planck_log_br(t);
+            let fast = invert_planck_temp_k(lbr);
+            let ref_t = invert_planck_temp_k_bisect(lbr);
+            // Relative tolerance well within 1e-4 K at 1000K, scaled cleanly at 120kK.
+            let rel = (fast - ref_t).abs() / ref_t.max(1.0);
+            assert!(rel < 1.0e-5, "LUT drift at T={t}: fast={fast} ref={ref_t}");
+            max_err_k = max_err_k.max((fast - ref_t).abs());
+        }
+        assert!(max_err_k < 2.0, "max_err_k={max_err_k}");
     }
 }

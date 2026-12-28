@@ -7,24 +7,41 @@ SHELL := /usr/bin/env bash
 CXX ?= c++
 CXXFLAGS_STRICT := -std=c++20 -O2 -ffp-contract=off -Wall -Wextra -Werror -pthread
 ATOME_REQUIRE_CXX ?= 0
+ROCQ_SWITCH ?= atome-rocq
 
 .PHONY: help build test clippy doc-check cuda-check fmt fmt-check rust-style \
-        cuda-style faial-drf opgraph check-all clean
+        cuda-style faial-drf opgraph rocq rocq-clean check-axioms \
+        check-axioms-strict check-rocq-style check-assumptions \
+        check-bridge-map check-trusted creusot-frontend creusot-prove creusot \
+        kani deny machete cuda-sanitize proof-all check-all clean
 
 help:
 	@printf 'atome-astro targets:\n'
-	@printf '  make build       - build workspace (Rust)\n'
-	@printf '  make test        - run workspace unit and doc tests\n'
-	@printf '  make clippy      - strict clippy -D warnings across all targets\n'
-	@printf '  make doc-check   - rustdoc with -D warnings\n'
-	@printf '  make fmt         - format all Rust sources\n'
-	@printf '  make fmt-check   - check rustfmt formatting\n'
-	@printf '  make rust-style  - audit 90-col Rust/TOML style and banners\n'
-	@printf '  make cuda-style  - audit 79-col CUDA style and SPDX headers\n'
-	@printf '  make faial-drf   - run Faial DRF / NVRTC header-free audit on .cu\n'
-	@printf '  make opgraph     - C++20 host emulation + 0-ULP CPU<->CUDA parity\n'
-	@printf '  make check-all   - fmt-check, style, clippy, doc-check, cuda-check, test, faial-drf, opgraph\n'
-	@printf '  make clean       - remove build artifacts\n'
+	@printf '  make build               - build workspace (Rust)\n'
+	@printf '  make test                - run workspace unit and doc tests\n'
+	@printf '  make clippy              - strict clippy -D warnings across all targets\n'
+	@printf '  make doc-check           - rustdoc with -D warnings\n'
+	@printf '  make fmt                 - format all Rust sources\n'
+	@printf '  make fmt-check           - check rustfmt formatting\n'
+	@printf '  make rust-style          - audit 90-col Rust/TOML style and banners\n'
+	@printf '  make cuda-style          - audit 79-col CUDA style and SPDX headers\n'
+	@printf '  make faial-drf           - run Faial DRF / NVRTC header-free audit (8/8 .cu)\n'
+	@printf '  make opgraph             - C++20 0-ULP emulation + ExprDag 100%% mutation-kill\n'
+	@printf '  make rocq                - compile L1 Rocq theories (switch $(ROCQ_SWITCH))\n'
+	@printf '  make check-axioms-strict - fail closed on Admitted/Axiom + require Qed.\n'
+	@printf '  make check-rocq-style    - audit 80-col Rocq style and banners\n'
+	@printf '  make check-assumptions   - Print Assumptions audit on L1 headline theorems\n'
+	@printf '  make check-bridge-map    - verify doc/BRIDGE-MAP.md ASTRO-* bijection\n'
+	@printf '  make check-trusted       - verify #[trusted] count lock (0/0)\n'
+	@printf '  make creusot-frontend    - fast Creusot compile check (no prover)\n'
+	@printf '  make creusot-prove       - full Creusot prove run on atome-astro-kernel\n'
+	@printf '  make creusot             - replay Creusot proofs on atome-astro-kernel\n'
+	@printf '  make kani                - run symbolic Kani harnesses across 3 crates\n'
+	@printf '  make deny                - cargo-deny policy check\n'
+	@printf '  make machete             - unused dependency check\n'
+	@printf '  make proof-all           - run all 5 formal proof layers locally\n'
+	@printf '  make check-all           - fast deterministic quality + opgraph gates\n'
+	@printf '  make clean               - remove build artifacts\n'
 
 build:
 	cargo build --workspace
@@ -56,6 +73,61 @@ cuda-style:
 faial-drf:
 	./scripts/check_faial_drf.sh
 
+rocq:
+	@if command -v dune >/dev/null 2>&1 && command -v rocq >/dev/null 2>&1; then \
+		cd rocq && dune build; \
+	elif command -v opam >/dev/null 2>&1 && opam switch list --color=never --short 2>/dev/null | grep -qx "$(ROCQ_SWITCH)"; then \
+		cd rocq && opam exec --switch="$(ROCQ_SWITCH)" -- dune build; \
+	else \
+		echo "error: neither 'dune'+'rocq' in PATH nor opam switch '$(ROCQ_SWITCH)' found." >&2; \
+		exit 1; \
+	fi
+
+rocq-clean:
+	rm -rf rocq/_build
+	find rocq -type f \( -name '*.vo' -o -name '*.vok' -o -name '*.vos' -o -name '*.glob' -o -name '.*.aux' \) -delete
+
+check-axioms:
+	./scripts/check_rocq_axioms.sh
+
+check-axioms-strict:
+	./scripts/check_rocq_axioms.sh --strict
+
+check-rocq-style:
+	./scripts/check_rocq_style.sh
+
+check-assumptions:
+	ROCQ_SWITCH="$(ROCQ_SWITCH)" ./scripts/check_rocq_assumptions.sh
+
+check-bridge-map:
+	./scripts/check_bridge_map.sh
+
+check-trusted:
+	./scripts/check_trusted_count.sh
+
+creusot-frontend:
+	PATH="/Users/ugo/.opam/default/bin:/opt/homebrew/bin:$$PATH" cargo creusot -p atome-astro-kernel --dry-run-why3find
+
+creusot-prove:
+	PATH="/Users/ugo/.opam/default/bin:/opt/homebrew/bin:$$PATH" cargo creusot -p atome-astro-kernel
+
+creusot:
+	PATH="/Users/ugo/.opam/default/bin:/opt/homebrew/bin:$$PATH" cargo creusot -p atome-astro-kernel --replay
+
+kani:
+	cargo +stable kani -p atome-astro-kernel -j --output-format terse
+	cargo +stable kani -p atome-astro-rt -j --output-format terse
+	cargo +stable kani -p atome-astro-galaxy -j --output-format terse
+
+deny:
+	cargo deny check
+
+machete:
+	cargo machete
+
+cuda-sanitize:
+	@echo "NOTE: run 4-tool compute-sanitizer on NVIDIA GPU silicon via Colab/G4 scripts."
+
 opgraph:
 	@if ! command -v $(CXX) >/dev/null 2>&1; then \
 		if [ "$(ATOME_REQUIRE_CXX)" = "1" ]; then \
@@ -84,15 +156,9 @@ opgraph:
 		echo "$$rs_out"; \
 		rs_sha="$$(printf '%s\n' "$$rs_out" | awk -F= '/^ASTRO_CPU_PPM_SHA256=/{print $$2}')"; \
 		rs_red="$$(printf '%s\n' "$$rs_out" | awk -F= '/^ASTRO_CPU_RED_BITS=/{print $$2}')"; \
-		if [ -z "$$cu_sha" ] || [ "$$cu_sha" != "$$rs_sha" ]; then \
-			echo "FAIL: PPM SHA-256 mismatch: CUDA=$$cu_sha vs CPU=$$rs_sha" >&2; \
-			exit 1; \
-		fi; \
-		if [ -z "$$cu_red" ] || [ "$$cu_red" != "$$rs_red" ]; then \
-			echo "FAIL: red_bits mismatch: CUDA=$$cu_red vs CPU=$$rs_red" >&2; \
-			exit 1; \
-		fi; \
-		echo "PASS: 0-ULP pixel-for-pixel identity between live .cu kernels and Rust CPU (SHA-256=$$rs_sha, red_bits=$$rs_red)"
+		test -n "$$cu_sha" && test "$$cu_sha" = "$$rs_sha" || { echo "FAIL: GRRT SHA mismatch" >&2; exit 1; }; \
+		test -n "$$cu_red" && test "$$cu_red" = "$$rs_red" || { echo "FAIL: GRRT red_bits mismatch" >&2; exit 1; }; \
+		echo "PASS: 0-ULP GRRT parity (SHA-256=$$rs_sha, red_bits=$$rs_red)"
 	@echo "==> Compiling C++20 N-body galaxy host-emulation parity binary"
 	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-galaxy/kernels \
 		-I../atome-mc/crates/atome-mc-cuda/kernels \
@@ -107,15 +173,72 @@ opgraph:
 		echo "$$rs_out"; \
 		rs_e="$$(printf '%s\n' "$$rs_out" | awk -F= '/^GALAXY_CPU_ENERGY_BITS=/{print $$2}')"; \
 		rs_p="$$(printf '%s\n' "$$rs_out" | awk -F= '/^GALAXY_CPU_POS_BITS=/{print $$2}')"; \
-		if [ -z "$$cu_e" ] || [ "$$cu_e" != "$$rs_e" ]; then \
-			echo "FAIL: galaxy energy_bits mismatch: CUDA=$$cu_e vs CPU=$$rs_e" >&2; \
-			exit 1; \
-		fi; \
-		if [ -z "$$cu_p" ] || [ "$$cu_p" != "$$rs_p" ]; then \
-			echo "FAIL: galaxy pos_bits mismatch: CUDA=$$cu_p vs CPU=$$rs_p" >&2; \
-			exit 1; \
-		fi; \
-		echo "PASS: 0-ULP bit-for-bit galaxy parity (energy_bits=$$rs_e, pos_bits=$$rs_p)"
+		test -n "$$cu_e" && test "$$cu_e" = "$$rs_e" || { echo "FAIL: galaxy energy mismatch" >&2; exit 1; }; \
+		test -n "$$cu_p" && test "$$cu_p" = "$$rs_p" || { echo "FAIL: galaxy pos mismatch" >&2; exit 1; }; \
+		echo "PASS: 0-ULP galaxy parity (energy_bits=$$rs_e, pos_bits=$$rs_p)"
+	@echo "==> Compiling C++20 LBVH+SPH host-emulation parity binary"
+	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-galaxy/kernels \
+		-I../atome-mc/crates/atome-mc-cuda/kernels \
+		opgraph/cpp/galaxy_tree_sph_emulation_test.cpp -o opgraph/build/galaxy_tree_sph_emulation_test
+	@echo "==> Verifying 0-ULP LBVH+SPH parity (6/6 kernels)"
+	@set -euo pipefail; \
+		cu_out="$$(opgraph/build/galaxy_tree_sph_emulation_test)"; \
+		echo "$$cu_out"; \
+		rs_out="$$(cargo run -q -p atome-astro-galaxy --bin atome-galaxy -- --mode lbvh-sph-parity)"; \
+		echo "$$rs_out"; \
+		for pair in "GALAXY_TREE_CUDA_AX_BITS:GALAXY_TREE_CPU_AX_BITS" \
+		            "GALAXY_SPH_CUDA_RHO_BITS:GALAXY_SPH_CPU_RHO_BITS" \
+		            "GALAXY_SPH_CUDA_H_BITS:GALAXY_SPH_CPU_H_BITS" \
+		            "GALAXY_SPH_CUDA_FX_BITS:GALAXY_SPH_CPU_FX_BITS" \
+		            "GALAXY_SPH_CUDA_DU_BITS:GALAXY_SPH_CPU_DU_BITS" \
+		            "GALAXY_SPH_CUDA_U_BITS:GALAXY_SPH_CPU_U_BITS"; do \
+			ck="$${pair%%:*}"; rk="$${pair##*:}"; \
+			cv="$$(printf '%s\n' "$$cu_out" | awk -F= -v k="$$ck" '$$1==k{print $$2}')"; \
+			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
+			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
+		done; \
+		echo "PASS: 0-ULP LBVH+SPH parity (6/6 keys bit-identical)"
+	@echo "==> Compiling C++20 GPU LBVH build host-emulation parity binary"
+	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-galaxy/kernels \
+		opgraph/cpp/galaxy_lbvh_build_emulation_test.cpp \
+		-o opgraph/build/galaxy_lbvh_build_emulation_test
+	@echo "==> Verifying 0-ULP GPU LBVH build parity (4/4 kernels)"
+	@set -euo pipefail; \
+		cu_out="$$(opgraph/build/galaxy_lbvh_build_emulation_test)"; \
+		echo "$$cu_out"; \
+		rs_out="$$(cargo run -q -p atome-astro-galaxy --bin atome-galaxy -- --mode lbvh-build-parity)"; \
+		echo "$$rs_out"; \
+		for pair in "GALAXY_LBVH_BUILD_CUDA_MORTON_BITS:GALAXY_LBVH_BUILD_CPU_MORTON_BITS" \
+		            "GALAXY_LBVH_BUILD_CUDA_TOPO_BITS:GALAXY_LBVH_BUILD_CPU_TOPO_BITS" \
+		            "GALAXY_LBVH_BUILD_CUDA_AABB_BITS:GALAXY_LBVH_BUILD_CPU_AABB_BITS" \
+		            "GALAXY_LBVH_BUILD_CUDA_COM_BITS:GALAXY_LBVH_BUILD_CPU_COM_BITS"; do \
+			ck="$${pair%%:*}"; rk="$${pair##*:}"; \
+			cv="$$(printf '%s\n' "$$cu_out" | awk -F= -v k="$$ck" '$$1==k{print $$2}')"; \
+			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
+			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
+		done; \
+		echo "PASS: 0-ULP GPU LBVH build parity (4/4 keys bit-identical)"
+	@echo "==> Compiling C++20 VolRT host-emulation parity binary"
+	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-galaxy/kernels \
+		-I../atome-mc/crates/atome-mc-cuda/kernels \
+		opgraph/cpp/galaxy_volrt_emulation_test.cpp -o opgraph/build/galaxy_volrt_emulation_test
+	@echo "==> Verifying 0-ULP VolRT parity (4/4 kernels)"
+	@set -euo pipefail; \
+		cu_out="$$(opgraph/build/galaxy_volrt_emulation_test)"; \
+		echo "$$cu_out"; \
+		rs_out="$$(cargo run -q -p atome-astro-galaxy --bin atome-galaxy -- --mode volrt-parity)"; \
+		echo "$$rs_out"; \
+		for pair in "GALAXY_VOLRT_CUDA_KAPPA_BITS:GALAXY_VOLRT_CPU_KAPPA_BITS" \
+		            "GALAXY_VOLRT_CUDA_JR_BITS:GALAXY_VOLRT_CPU_JR_BITS" \
+		            "GALAXY_VOLRT_CUDA_SIGMA_BITS:GALAXY_VOLRT_CPU_SIGMA_BITS" \
+		            "GALAXY_VOLRT_CUDA_TR0_BITS:GALAXY_VOLRT_CPU_TR0_BITS" \
+		            "GALAXY_VOLRT_CUDA_NESTED_BITS:GALAXY_VOLRT_CPU_NESTED_BITS"; do \
+			ck="$${pair%%:*}"; rk="$${pair##*:}"; \
+			cv="$$(printf '%s\n' "$$cu_out" | awk -F= -v k="$$ck" '$$1==k{print $$2}')"; \
+			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
+			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
+		done; \
+		echo "PASS: 0-ULP VolRT parity (5/5 keys bit-identical)"
 	@echo "==> Compiling C++20 Kerr-Schild RK4 host-emulation parity binary"
 	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-rt/kernels \
 		-I../atome-mc/crates/atome-mc-cuda/kernels \
@@ -130,18 +253,34 @@ opgraph:
 		echo "$$rs_out"; \
 		rs_sha="$$(printf '%s\n' "$$rs_out" | awk -F= '/^KERR_CPU_PPM_SHA256=/{print $$2}')"; \
 		rs_red="$$(printf '%s\n' "$$rs_out" | awk -F= '/^KERR_CPU_RED_BITS=/{print $$2}')"; \
-		if [ -z "$$cu_sha" ] || [ "$$cu_sha" != "$$rs_sha" ]; then \
-			echo "FAIL: Kerr PPM SHA-256 mismatch: CUDA=$$cu_sha vs CPU=$$rs_sha" >&2; \
-			exit 1; \
-		fi; \
-		if [ -z "$$cu_red" ] || [ "$$cu_red" != "$$rs_red" ]; then \
-			echo "FAIL: Kerr red_bits mismatch: CUDA=$$cu_red vs CPU=$$rs_red" >&2; \
-			exit 1; \
-		fi; \
-		echo "PASS: 0-ULP pixel-for-pixel Kerr parity (SHA-256=$$rs_sha, red_bits=$$rs_red)"
+		test -n "$$cu_sha" && test "$$cu_sha" = "$$rs_sha" || { echo "FAIL: Kerr SHA mismatch" >&2; exit 1; }; \
+		test -n "$$cu_red" && test "$$cu_red" = "$$rs_red" || { echo "FAIL: Kerr red_bits mismatch" >&2; exit 1; }; \
+		echo "PASS: 0-ULP Kerr parity (SHA-256=$$rs_sha, red_bits=$$rs_red)"
+	@echo "==> Compiling C++20 Kerr polarized host-emulation parity binary"
+	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-rt/kernels \
+		-I../atome-mc/crates/atome-mc-cuda/kernels \
+		opgraph/cpp/kerr_pol_emulation_test.cpp -o opgraph/build/kerr_pol_emulation_test
+	@echo "==> Verifying 0-ULP Kerr polarized parity (2/2 kernels)"
+	@set -euo pipefail; \
+		cu_out="$$(opgraph/build/kerr_pol_emulation_test)"; \
+		echo "$$cu_out"; \
+		rs_out="$$(cargo run -q -p atome-astro-rt -- --mode kerr-pol-parity)"; \
+		echo "$$rs_out"; \
+		for pair in "KERR_POL_CUDA_STOKES_BITS:KERR_POL_CPU_STOKES_BITS" \
+		            "KERR_POL_CUDA_F_BITS:KERR_POL_CPU_F_BITS"; do \
+			ck="$${pair%%:*}"; rk="$${pair##*:}"; \
+			cv="$$(printf '%s\n' "$$cu_out" | awk -F= -v k="$$ck" '$$1==k{print $$2}')"; \
+			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
+			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
+		done; \
+		echo "PASS: 0-ULP Kerr polarized parity (2/2 keys bit-identical)"
+	@echo "==> Running symbolic ExprDag + 100% mutation-kill crate"
+	cargo test --manifest-path opgraph/Cargo.toml
 
-check-all: fmt-check rust-style cuda-style clippy doc-check cuda-check test faial-drf opgraph
+proof-all: rocq check-axioms-strict check-rocq-style check-assumptions check-bridge-map creusot check-trusted kani faial-drf opgraph
+
+check-all: fmt-check rust-style cuda-style clippy doc-check cuda-check test check-trusted faial-drf opgraph
 
 clean:
 	cargo clean
-	rm -rf opgraph/build export
+	rm -rf opgraph/build opgraph/target rocq/_build export

@@ -24,6 +24,18 @@ pub enum GalaxyPreset {
     MajorMerger,
     /// Virialized isotropic Plummer sphere (`2K / |W| ~ 1`).
     PlummerSphere,
+    /// Emergent grand-design spiral (M51/M74): Hernquist DM halo + bulge +
+    /// cold gas+star disk (`Q ~ 1.15`, `20%` SPH gas).
+    GrandDesignSpiral,
+    /// Antennae major merger (1:1, 500k): two inclined spirals on wide
+    /// parabolic orbit (`r_sep = 32 kpc`, `r_peri = 6 kpc`).
+    AntennaeMerger,
+    /// Edge-on Sombrero (M104): dominant bulge (`B/T = 0.55`) + gas-rich
+    /// outer ring at `86°` inclination.
+    SombreroEdgeOn,
+    /// Cartwheel collisional ring: bull's-eye perpendicular compact intruder
+    /// (`M_int = 0.35 M_disk`) punching through disk center.
+    CartwheelRing,
 }
 
 /// Configuration passed to [`generate_galaxy`].
@@ -643,6 +655,10 @@ fn generate_plummer(n: usize, seed: u64) -> Result<GalaxyState, McError> {
 ///
 /// Returns [`McError::Rng`] when `n_particles == 0`, exceeds `u32::MAX`, or
 /// counter-space allocation fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "match dispatches to 7 preset generators with inline placement configs"
+)]
 pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
     if cfg.n_particles == 0 {
         return Err(McError::Rng("n_particles must be strictly positive".into()));
@@ -703,9 +719,206 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             recenter_com(&mut s);
             s
         }
+        GalaxyPreset::GrandDesignSpiral => {
+            // M51/M74: Hernquist DM halo + bulge + cold gas+star disk (20% gas).
+            let mut s = empty_state(cfg.n_particles);
+            append_spiral_galaxy(
+                &mut s,
+                SpiralPlacement {
+                    n_total: cfg.n_particles,
+                    seed: cfg.seed,
+                    batch: 0,
+                    mass_scale: 1.0,
+                    incl_x: 0.0,
+                    incl_z: 0.0,
+                    offset: [0.0, 0.0, 0.0],
+                    vel_off: [0.0, 0.0, 0.0],
+                },
+            )?;
+            // Upgrade outer disk stars to GasNebula to hit 20% baryonic gas fraction.
+            let mut n_gas_target = (cfg.n_particles / 5).max(1);
+            for (k, m) in s.kind.iter_mut().zip(s.mass.iter_mut()) {
+                if *k == ParticleKind::GasNebula {
+                    n_gas_target = n_gas_target.saturating_sub(1);
+                } else if *k == ParticleKind::DiskStar && n_gas_target > 0 {
+                    *k = ParticleKind::GasNebula;
+                    *m *= 1.05;
+                    n_gas_target = n_gas_target.saturating_sub(1);
+                }
+            }
+            recenter_com(&mut s);
+            s
+        }
+        GalaxyPreset::AntennaeMerger => {
+            // Antennae: exact two-body parabolic orbit (r_sep = 32 kpc, r_peri = 6 kpc).
+            let n1 = (cfg.n_particles / 2).max(1);
+            let n2 = cfg.n_particles.saturating_sub(n1);
+            let mut s = empty_state(cfg.n_particles);
+            let r_sep = 32.0_f64;
+            let r_peri = 6.0_f64;
+            let m_gal = 2.0_f64; // SpiralModel::standard() total mass.
+            let m_tot = 2.0 * m_gal;
+            let v_rel = (2.0 * m_tot / r_sep).sqrt();
+            let v_tang = (2.0 * m_tot * r_peri).sqrt() / r_sep;
+            let v_rad = (v_rel * v_rel - v_tang * v_tang).max(0.0).sqrt();
+            let half_r = 0.5 * r_sep;
+            let half_vr = 0.5 * v_rad;
+            let half_vt = 0.5 * v_tang;
+            append_spiral_galaxy(
+                &mut s,
+                SpiralPlacement {
+                    n_total: n1,
+                    seed: cfg.seed,
+                    batch: 0,
+                    mass_scale: 1.0,
+                    incl_x: 0.55,
+                    incl_z: 0.35,
+                    offset: [-half_r, 0.0, 0.0],
+                    vel_off: [half_vr, half_vt, 0.0],
+                },
+            )?;
+            if n2 > 0 {
+                append_spiral_galaxy(
+                    &mut s,
+                    SpiralPlacement {
+                        n_total: n2,
+                        seed: cfg.seed,
+                        batch: 1,
+                        mass_scale: 1.0,
+                        incl_x: -0.45,
+                        incl_z: -0.65,
+                        offset: [half_r, 0.0, 0.0],
+                        vel_off: [-half_vr, -half_vt, 0.0],
+                    },
+                )?;
+            }
+            recenter_com(&mut s);
+            s
+        }
+        GalaxyPreset::SombreroEdgeOn => {
+            // M104: dominant bulge (B/T = 0.55 of baryons) + outer gas ring at 86 deg.
+            let mut s = empty_state(cfg.n_particles);
+            append_spiral_galaxy(
+                &mut s,
+                SpiralPlacement {
+                    n_total: cfg.n_particles,
+                    seed: cfg.seed,
+                    batch: 0,
+                    mass_scale: 1.0,
+                    incl_x: 86.0_f64.to_radians(),
+                    incl_z: 0.0,
+                    offset: [0.0, 0.0, 0.0],
+                    vel_off: [0.0, 0.0, 0.0],
+                },
+            )?;
+            let mut m_bulge = 0.0_f64;
+            let mut m_disk_gas = 0.0_f64;
+            for (&k, &m) in s.kind.iter().zip(&s.mass) {
+                match k {
+                    ParticleKind::Bulge => m_bulge += m,
+                    ParticleKind::DiskStar | ParticleKind::GasNebula => m_disk_gas += m,
+                    _ => {}
+                }
+            }
+            if m_bulge > 0.0 && m_disk_gas > 0.0 {
+                // Scale bulge mass so B / (B + D + G) = 0.55.
+                let target_b = (0.55 / 0.45) * m_disk_gas;
+                let scale = target_b / m_bulge;
+                for (k, m) in s.kind.iter().zip(s.mass.iter_mut()) {
+                    if *k == ParticleKind::Bulge {
+                        *m *= scale;
+                    }
+                }
+            }
+            recenter_com(&mut s);
+            s
+        }
+        GalaxyPreset::CartwheelRing => {
+            // Cartwheel: target disk + compact perpendicular Plummer intruder
+            // (M_int = 0.35 * M_disk, a_int = 0.8 kpc, z0 = -15 kpc).
+            let n_disk = (cfg.n_particles * 85 / 100).max(1);
+            let n_intruder = cfg.n_particles.saturating_sub(n_disk);
+            let mut s = empty_state(cfg.n_particles);
+            append_spiral_galaxy(
+                &mut s,
+                SpiralPlacement {
+                    n_total: n_disk,
+                    seed: cfg.seed,
+                    batch: 0,
+                    mass_scale: 1.0,
+                    incl_x: 0.0,
+                    incl_z: 0.0,
+                    offset: [0.0, 0.0, 0.0],
+                    vel_off: [0.0, 0.0, 0.0],
+                },
+            )?;
+            let mut m_target_disk = 0.0_f64;
+            for (&k, &m) in s.kind.iter().zip(&s.mass) {
+                if matches!(k, ParticleKind::DiskStar | ParticleKind::GasNebula) {
+                    m_target_disk += m;
+                }
+            }
+            if n_intruder > 0 {
+                let mut intruder = generate_plummer(n_intruder, cfg.seed ^ 0xCA47_0001)?;
+                let m_int_cur: f64 = intruder.mass.iter().copied().sum();
+                let m_scale = if m_int_cur > 0.0 {
+                    (0.35 * m_target_disk) / m_int_cur
+                } else {
+                    1.0
+                };
+                for i in 0..intruder.len() {
+                    let pos = [
+                        intruder.x.get(i).copied().unwrap_or(0.0) * 0.8,
+                        intruder.y.get(i).copied().unwrap_or(0.0) * 0.8,
+                        intruder.z.get(i).copied().unwrap_or(0.0) * 0.8 - 15.0,
+                    ];
+                    let vel = [
+                        intruder.vx.get(i).copied().unwrap_or(0.0) * 0.35,
+                        intruder.vy.get(i).copied().unwrap_or(0.0) * 0.35,
+                        intruder.vz.get(i).copied().unwrap_or(0.0) * 0.35 + 0.65,
+                    ];
+                    let m = intruder.mass.get(i).copied().unwrap_or(0.0) * m_scale;
+                    push_particle(
+                        &mut s,
+                        ParticleInit {
+                            pos,
+                            vel,
+                            mass: m,
+                            kind: ParticleKind::Bulge,
+                            temp_k: 4_800.0,
+                            lum: 0.9,
+                        },
+                    );
+                }
+                let _ = &mut intruder;
+            }
+            recenter_com(&mut s);
+            s
+        }
     };
     state.time = 0.0;
     Ok(state)
+}
+
+/// Generates `(GalaxyState, GasState)` with initialized SPH index maps,
+/// thermal energy, and dust fraction ready for coupled SPH + `VolRT` runs.
+///
+/// # Errors
+///
+/// Returns [`McError::Rng`] when generation fails.
+pub fn generate_galaxy_with_gas(
+    cfg: &GalaxyIcConfig,
+) -> Result<(GalaxyState, crate::types::GasState), McError> {
+    let state = generate_galaxy(cfg)?;
+    let mut gas = crate::types::GasState::default();
+    gas.rebuild_index_maps(&state);
+    let n_gas = gas.gas_indices.len();
+    let mut full = crate::types::GasState::zeros(n_gas);
+    full.u_int.fill(0.05);
+    full.dust_frac.fill(0.015);
+    full.gas_indices = gas.gas_indices;
+    full.particle_to_gas = gas.particle_to_gas;
+    Ok((state, full))
 }
 
 /// Generates the 0-ULP cross-language parity cluster shared with CUDA and C++20.
@@ -882,6 +1095,69 @@ mod tests {
         compute_direct_accel(&mut a, &SimParams::default())?;
         let ax0 = a.ax.first().copied().unwrap_or(0.0);
         assert!(ax0.abs() > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a3_showcases_satisfy_mass_orbit_and_gas_specs() -> Result<(), McError> {
+        let (gd, gd_gas) = generate_galaxy_with_gas(&GalaxyIcConfig {
+            preset: GalaxyPreset::GrandDesignSpiral,
+            n_particles: 500,
+            seed: 11,
+        })?;
+        assert!(
+            gd_gas.len() >= 90,
+            "expected ~20% gas count, got {}",
+            gd_gas.len()
+        );
+        assert_eq!(gd_gas.particle_to_gas.len(), gd.len());
+
+        let ant = generate_galaxy(&GalaxyIcConfig {
+            preset: GalaxyPreset::AntennaeMerger,
+            n_particles: 512,
+            seed: 12,
+        })?;
+        let mut smbh = Vec::new();
+        for (i, &k) in ant.kind.iter().enumerate() {
+            if k == ParticleKind::Smbh {
+                smbh.push([
+                    ant.x.get(i).copied().unwrap_or(0.0),
+                    ant.y.get(i).copied().unwrap_or(0.0),
+                    ant.z.get(i).copied().unwrap_or(0.0),
+                ]);
+            }
+        }
+        assert_eq!(smbh.len(), 2);
+        let (Some(a), Some(b)) = (smbh.first(), smbh.get(1)) else {
+            return Err(McError::Geometry("missing Antennae SMBH pair".into()));
+        };
+        let sep = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2))
+            .sqrt();
+        assert!((sep - 32.0).abs() < 1.0, "expected r_sep~32 kpc, got {sep}");
+
+        let som = generate_galaxy(&GalaxyIcConfig {
+            preset: GalaxyPreset::SombreroEdgeOn,
+            n_particles: 500,
+            seed: 13,
+        })?;
+        let mut mb = 0.0;
+        let mut mdg = 0.0;
+        for (&k, &m) in som.kind.iter().zip(&som.mass) {
+            if k == ParticleKind::Bulge {
+                mb += m;
+            } else if matches!(k, ParticleKind::DiskStar | ParticleKind::GasNebula) {
+                mdg += m;
+            }
+        }
+        let bt = mb / (mb + mdg);
+        assert!((bt - 0.55).abs() < 0.03, "expected B/T=0.55, got {bt}");
+
+        let cw = generate_galaxy(&GalaxyIcConfig {
+            preset: GalaxyPreset::CartwheelRing,
+            n_particles: 500,
+            seed: 14,
+        })?;
+        assert_eq!(cw.len(), 500);
         Ok(())
     }
 }

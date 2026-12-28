@@ -11,9 +11,26 @@ use crate::gravity::{
     compute_conservation, compute_direct_accel, compute_direct_accel_validated,
 };
 use crate::tree::{BarnesHutTree, BarnesHutWorkspace};
-use crate::types::{ConservationReport, GalaxyState, SimParams, SolverKind};
+use crate::types::{
+    ConservationReport, GalaxyState, GasState, SimParams, SolverKind, SphParams,
+};
 
 // - integrator section                                                               - //
+
+/// Allocates and initializes a [`GasState`] aligned to `state`'s `GasNebula`
+/// particles with default internal energy (`0.05`) and dust fraction (`0.015`).
+#[must_use]
+pub fn init_gas_state(state: &GalaxyState) -> GasState {
+    let mut gas_tmp = GasState::default();
+    gas_tmp.rebuild_index_maps(state);
+    let n_gas = gas_tmp.gas_indices.len();
+    let mut gas = GasState::zeros(n_gas);
+    gas.u_int.fill(0.05);
+    gas.dust_frac.fill(0.015);
+    gas.gas_indices = gas_tmp.gas_indices;
+    gas.particle_to_gas = gas_tmp.particle_to_gas;
+    gas
+}
 
 /// Evaluates initial accelerations and potentials for the chosen `solver`.
 ///
@@ -30,6 +47,12 @@ pub fn initialize_accel(
         SolverKind::Tree => {
             let tree = BarnesHutTree::build(state)?;
             tree.compute_accel(state, params)
+        }
+        SolverKind::Lbvh | SolverKind::Sph => {
+            let tree = crate::lbvh::FlatLbvH::build(state)?;
+            let eps2 = params.softening * params.softening;
+            tree.compute_accel(state, params.g_const, eps2, params.theta);
+            Ok(())
         }
     }
 }
@@ -101,24 +124,35 @@ pub fn step_kdk(
             ws.build_validated(state);
             ws.compute_accel_validated(state, params);
         }
+        SolverKind::Lbvh | SolverKind::Sph => {
+            let mut ws = crate::lbvh::LbvhWorkspace::new();
+            let mut tree = crate::lbvh::FlatLbvH::default();
+            tree.rebuild_into(state, &mut ws)?;
+            let eps2 = params.softening * params.softening;
+            tree.compute_accel(state, params.g_const, eps2, params.theta);
+        }
     }
     kick_close_in_place(state, half_dt);
     state.time += dt;
     Ok(())
 }
 
-/// Evolves an already-initialized `state` by `steps` KDK steps, reusing buffers.
+/// Evolves an already-initialized `state` (and optional SPH `gas` state) by
+/// `steps` KDK steps, reusing tree workspaces across steps.
 ///
-/// Validates `state` and `params` once at entry and reuses a single
-/// [`BarnesHutWorkspace`] across all steps when `solver == SolverKind::Tree`.
+/// For [`SolverKind::Sph`], initializes `gas` via [`init_gas_state`] when
+/// empty and gas particles exist, then runs coupled Wendland C2 SPH
+/// hydrodynamics with radiative cooling and Kennicutt-Schmidt SFR.
 ///
 /// # Errors
 ///
 /// Returns [`McError::Geometry`] on invalid input or [`McError::Estimator`] on
 /// empty or non-finite conservation reduction.
-pub fn advance_steps(
+pub fn advance_steps_with_gas(
     state: &mut GalaxyState,
+    gas: &mut GasState,
     params: &SimParams,
+    sph_params: &SphParams,
     solver: SolverKind,
     steps: u32,
 ) -> Result<ConservationReport, McError> {
@@ -146,8 +180,73 @@ pub fn advance_steps(
                 state.time += dt;
             }
         }
+        SolverKind::Lbvh => {
+            let mut ws = crate::lbvh::LbvhWorkspace::new();
+            let mut tree = crate::lbvh::FlatLbvH::default();
+            let eps2 = params.softening * params.softening;
+            for _ in 0..steps {
+                kick_drift_in_place(state, dt, half_dt);
+                tree.rebuild_into(state, &mut ws)?;
+                tree.compute_accel(state, params.g_const, eps2, params.theta);
+                kick_close_in_place(state, half_dt);
+                state.time += dt;
+            }
+        }
+        SolverKind::Sph => {
+            if gas.is_empty() {
+                *gas = init_gas_state(state);
+            }
+            let mut ws = crate::lbvh::LbvhWorkspace::new();
+            let mut tree = crate::lbvh::FlatLbvH::default();
+            let eps2 = params.softening * params.softening;
+            if gas.is_empty() {
+                for _ in 0..steps {
+                    kick_drift_in_place(state, dt, half_dt);
+                    tree.rebuild_into(state, &mut ws)?;
+                    tree.compute_accel(state, params.g_const, eps2, params.theta);
+                    kick_close_in_place(state, half_dt);
+                    state.time += dt;
+                }
+            } else {
+                for _ in 0..steps {
+                    crate::sph::advance_hydro_kdk_step(
+                        state,
+                        gas,
+                        &mut tree,
+                        &mut ws,
+                        sph_params,
+                        params.g_const,
+                        eps2,
+                        params.theta,
+                        dt,
+                        true,
+                        true,
+                    )?;
+                }
+            }
+        }
     }
     compute_conservation(state)
+}
+
+/// Evolves an already-initialized `state` by `steps` KDK steps, reusing buffers.
+///
+/// Validates `state` and `params` once at entry and reuses a single
+/// [`BarnesHutWorkspace`] across all steps when `solver == SolverKind::Tree`.
+///
+/// # Errors
+///
+/// Returns [`McError::Geometry`] on invalid input or [`McError::Estimator`] on
+/// empty or non-finite conservation reduction.
+pub fn advance_steps(
+    state: &mut GalaxyState,
+    params: &SimParams,
+    solver: SolverKind,
+    steps: u32,
+) -> Result<ConservationReport, McError> {
+    let mut gas = GasState::default();
+    let sph_params = SphParams::default();
+    advance_steps_with_gas(state, &mut gas, params, &sph_params, solver, steps)
 }
 
 /// Initializes accelerations, evolves `steps` KDK steps, and returns diagnostics.

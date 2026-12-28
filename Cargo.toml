@@ -30,9 +30,13 @@ publish = false
 [workspace]
 resolver = "3"
 members = [
+  "crates/atome-astro-kernel",
   "crates/atome-astro-rt",
   "crates/atome-astro-galaxy",
 ]
+
+[workspace.metadata.creusot]
+default-members = ["atome-astro-kernel"]
 
 [workspace.package]
 version = "0.2.0"
@@ -47,16 +51,24 @@ categories = ["science", "simulation"]
 [workspace.dependencies]
 atome-mc-kernel = { version = "0.1.0", path = "../atome-mc/crates/atome-mc-kernel" }
 atome-mc-cuda = { version = "0.2.0", path = "../atome-mc/crates/atome-mc-cuda" }
+atome-astro-kernel = { version = "0.2.0", path = "crates/atome-astro-kernel" }
 atome-astro-rt = { version = "0.2.0", path = "crates/atome-astro-rt" }
 atome-astro-galaxy = { version = "0.2.0", path = "crates/atome-astro-galaxy" }
+creusot-std = "0.16"
 sha2 = "0.10"
 
 
 # - facade dependencies section                                                      - #
 
 [dependencies]
+atome-astro-kernel.workspace = true
 atome-astro-rt.workspace = true
 atome-astro-galaxy.workspace = true
+# Required by `cargo creusot` so workspace-level Creusot patching applies.
+creusot-std.workspace = true
+
+[package.metadata.cargo-machete]
+ignored = ["creusot-std"]
 
 
 # - features section                                                                 - #
@@ -69,6 +81,7 @@ cuda = ["atome-astro-rt/cuda", "atome-astro-galaxy/cuda"]
 # - lints section (mirrored from atome-core / atome-mc)                              - #
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(creusot)', 'cfg(kani)'] }
 unsafe_code = "forbid"
 missing_docs = "warn"
 non_ascii_idents = "warn"

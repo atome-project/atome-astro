@@ -1088,29 +1088,41 @@ kerr_rk4_step(const f64 x,
               f64&      npy,
               f64&      npz)
 {
-    f64 v1x = 0.0, v1y = 0.0, v1z = 0.0, f1x = 0.0, f1y = 0.0, f1z = 0.0;
-    f64 v2x = 0.0, v2y = 0.0, v2z = 0.0, f2x = 0.0, f2y = 0.0, f2z = 0.0;
-    f64 v3x = 0.0, v3y = 0.0, v3z = 0.0, f3x = 0.0, f3y = 0.0, f3z = 0.0;
-    f64 v4x = 0.0, v4y = 0.0, v4z = 0.0, f4x = 0.0, f4y = 0.0, f4z = 0.0;
+    f64 vx = 0.0, vy = 0.0, vz = 0.0, fx = 0.0, fy = 0.0, fz = 0.0;
     const f64 h = 0.5 * ds;
-    kerr_derivs(x, y, z, px, py, pz, mass, a,
-                v1x, v1y, v1z, f1x, f1y, f1z);
-    kerr_derivs(x + h * v1x, y + h * v1y, z + h * v1z,
-                px + h * f1x, py + h * f1y, pz + h * f1z,
-                mass, a, v2x, v2y, v2z, f2x, f2y, f2z);
-    kerr_derivs(x + h * v2x, y + h * v2y, z + h * v2z,
-                px + h * f2x, py + h * f2y, pz + h * f2z,
-                mass, a, v3x, v3y, v3z, f3x, f3y, f3z);
-    kerr_derivs(x + ds * v3x, y + ds * v3y, z + ds * v3z,
-                px + ds * f3x, py + ds * f3y, pz + ds * f3z,
-                mass, a, v4x, v4y, v4z, f4x, f4y, f4z);
+    kerr_derivs(x, y, z, px, py, pz, mass, a, vx, vy, vz, fx, fy, fz);
+    f64 avx = vx, avy = vy, avz = vz, afx = fx, afy = fy, afz = fz;
+
+    kerr_derivs(x + h * vx, y + h * vy, z + h * vz,
+                px + h * fx, py + h * fy, pz + h * fz,
+                mass, a, vx, vy, vz, fx, fy, fz);
+    avx = avx + 2.0 * vx;
+    avy = avy + 2.0 * vy;
+    avz = avz + 2.0 * vz;
+    afx = afx + 2.0 * fx;
+    afy = afy + 2.0 * fy;
+    afz = afz + 2.0 * fz;
+
+    kerr_derivs(x + h * vx, y + h * vy, z + h * vz,
+                px + h * fx, py + h * fy, pz + h * fz,
+                mass, a, vx, vy, vz, fx, fy, fz);
+    avx = avx + 2.0 * vx;
+    avy = avy + 2.0 * vy;
+    avz = avz + 2.0 * vz;
+    afx = afx + 2.0 * fx;
+    afy = afy + 2.0 * fy;
+    afz = afz + 2.0 * fz;
+
+    kerr_derivs(x + ds * vx, y + ds * vy, z + ds * vz,
+                px + ds * fx, py + ds * fy, pz + ds * fz,
+                mass, a, vx, vy, vz, fx, fy, fz);
     const f64 s6 = ds / 6.0;
-    nx           = x + s6 * (v1x + 2.0 * v2x + 2.0 * v3x + v4x);
-    ny           = y + s6 * (v1y + 2.0 * v2y + 2.0 * v3y + v4y);
-    nz           = z + s6 * (v1z + 2.0 * v2z + 2.0 * v3z + v4z);
-    npx          = px + s6 * (f1x + 2.0 * f2x + 2.0 * f3x + f4x);
-    npy          = py + s6 * (f1y + 2.0 * f2y + 2.0 * f3y + f4y);
-    npz          = pz + s6 * (f1z + 2.0 * f2z + 2.0 * f3z + f4z);
+    nx           = x + s6 * (avx + vx);
+    ny           = y + s6 * (avy + vy);
+    nz           = z + s6 * (avz + vz);
+    npx          = px + s6 * (afx + fx);
+    npy          = py + s6 * (afy + fy);
+    npz          = pz + s6 * (afz + fz);
 }
 
 [[nodiscard]] __device__ __forceinline__ f64

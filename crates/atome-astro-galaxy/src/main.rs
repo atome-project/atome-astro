@@ -22,10 +22,15 @@ use atome_astro_galaxy::hubble::{render_galaxy_hubble_hdr, render_galaxy_hubble_
 use atome_astro_galaxy::ic::{
     GalaxyIcConfig, GalaxyPreset, generate_galaxy, generate_parity_cluster,
 };
-use atome_astro_galaxy::integrator::{advance_steps, initialize_accel, simulate_steps};
+use atome_astro_galaxy::integrator::{
+    advance_steps_with_gas, init_gas_state, initialize_accel, simulate_steps,
+};
 use atome_astro_galaxy::reduce::canonical_reduce_f64;
 use atome_astro_galaxy::render::GalaxyCamera;
-use atome_astro_galaxy::types::{ConservationReport, GalaxyState, SimParams, SolverKind};
+use atome_astro_galaxy::types::{
+    ConservationReport, GalaxyState, GasState, SimParams, SolverKind, SphParams,
+};
+use atome_astro_galaxy::volrt::VolRtGridPreset;
 use atome_astro_rt::ppm::{
     HdrImage, ManifestEntry, ToneMapMode, write_hdr_downsampled_preview_ppm_mode,
     write_hdr_ppm_p6_streaming_mode, write_results_manifest,
@@ -74,55 +79,96 @@ const VISUAL_DEFAULT_PARTICLES: usize = 4_096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Parity,
+    LbvhSphParity,
+    LbvhBuildParity,
+    VolrtParity,
     Spiral,
     Merger,
+    GrandDesign,
+    Antennae,
+    Sombrero,
+    Cartwheel,
     Hero,
     Imax,
     MergerImax,
     Plummer,
     Snapshot,
+    Bench,
 }
 
 impl Mode {
     fn label(self) -> &'static str {
         match self {
             Self::Parity => "parity",
+            Self::LbvhSphParity => "lbvh_sph_parity",
+            Self::LbvhBuildParity => "lbvh_build_parity",
+            Self::VolrtParity => "volrt_parity",
             Self::Spiral => "spiral",
             Self::Merger => "merger",
+            Self::GrandDesign => "grand_design",
+            Self::Antennae => "antennae",
+            Self::Sombrero => "sombrero",
+            Self::Cartwheel => "cartwheel",
             Self::Hero => "galaxy_hero",
             Self::Imax => "galaxy_imax",
             Self::MergerImax => "merger_imax",
             Self::Plummer => "plummer",
             Self::Snapshot => "snapshot",
+            Self::Bench => "bench",
         }
     }
 
     fn preset(self) -> GalaxyPreset {
         match self {
             Self::Merger | Self::MergerImax => GalaxyPreset::MajorMerger,
+            Self::GrandDesign => GalaxyPreset::GrandDesignSpiral,
+            Self::Antennae => GalaxyPreset::AntennaeMerger,
+            Self::Sombrero => GalaxyPreset::SombreroEdgeOn,
+            Self::Cartwheel => GalaxyPreset::CartwheelRing,
             Self::Plummer => GalaxyPreset::PlummerSphere,
-            Self::Parity | Self::Spiral | Self::Hero | Self::Imax | Self::Snapshot => {
-                GalaxyPreset::IsolatedSpiral
-            }
+            Self::Parity
+            | Self::LbvhSphParity
+            | Self::LbvhBuildParity
+            | Self::VolrtParity
+            | Self::Spiral
+            | Self::Hero
+            | Self::Imax
+            | Self::Snapshot
+            | Self::Bench => GalaxyPreset::IsolatedSpiral,
         }
     }
 
     fn default_steps(self) -> u32 {
         match self {
-            Self::Parity => PARITY_DEFAULT_STEPS,
+            Self::Parity
+            | Self::LbvhSphParity
+            | Self::LbvhBuildParity
+            | Self::VolrtParity
+            | Self::Bench => PARITY_DEFAULT_STEPS,
             Self::Snapshot => 0,
-            Self::Spiral | Self::Hero | Self::Imax | Self::Plummer => 120,
-            Self::Merger | Self::MergerImax => 240,
+            Self::Spiral
+            | Self::GrandDesign
+            | Self::Sombrero
+            | Self::Hero
+            | Self::Imax
+            | Self::Plummer => 120,
+            Self::Merger | Self::MergerImax | Self::Antennae | Self::Cartwheel => 240,
         }
     }
 }
 
 /// Visual rendering layer and post-processing toggles.
 #[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent visual rendering and VolRT CLI toggles"
+)]
 struct LayerFlags {
     show_dm: bool,
     no_bg: bool,
     bloom: bool,
+    volrt: bool,
+    imax: bool,
 }
 
 /// Backend execution and checkpointing toggles.
@@ -161,6 +207,7 @@ struct CliOptions {
     fov_set: bool,
     exposure: f64,
     tonemap: ToneMapMode,
+    volrt_preset: Option<VolRtGridPreset>,
     layers: LayerFlags,
     exec: ExecFlags,
     seed: Option<u64>,
@@ -194,10 +241,13 @@ impl Default for CliOptions {
             fov_set: false,
             exposure: cam.exposure,
             tonemap: ToneMapMode::LuptonAsinh,
+            volrt_preset: None,
             layers: LayerFlags {
                 show_dm: cam.show_dark_matter,
                 no_bg: false,
                 bloom: false,
+                volrt: false,
+                imax: false,
             },
             exec: ExecFlags::default(),
             seed: None,
@@ -251,16 +301,25 @@ fn parse_f64(val: &str, flag: &str) -> Result<f64, String> {
 fn parse_mode(val: &str) -> Result<Mode, String> {
     match val {
         "parity" => Ok(Mode::Parity),
+        "lbvh-sph-parity" => Ok(Mode::LbvhSphParity),
+        "lbvh-build-parity" => Ok(Mode::LbvhBuildParity),
+        "volrt-parity" => Ok(Mode::VolrtParity),
         "spiral" => Ok(Mode::Spiral),
         "merger" => Ok(Mode::Merger),
+        "grand-design" => Ok(Mode::GrandDesign),
+        "antennae" => Ok(Mode::Antennae),
+        "sombrero" => Ok(Mode::Sombrero),
+        "cartwheel" => Ok(Mode::Cartwheel),
         "hero" => Ok(Mode::Hero),
         "imax" => Ok(Mode::Imax),
         "merger-imax" => Ok(Mode::MergerImax),
         "plummer" => Ok(Mode::Plummer),
         "snapshot" => Ok(Mode::Snapshot),
+        "bench" => Ok(Mode::Bench),
         _ => Err(format!(
             "unknown --mode '{val}' (expected \
-             parity|spiral|merger|hero|imax|merger-imax|plummer|snapshot)"
+             parity|lbvh-sph-parity|volrt-parity|spiral|merger|grand-design|\
+             antennae|sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|bench)"
         )),
     }
 }
@@ -270,7 +329,11 @@ fn parse_solver(val: &str) -> Result<SolverKind, String> {
     match val {
         "direct" => Ok(SolverKind::Direct),
         "tree" => Ok(SolverKind::Tree),
-        _ => Err(format!("unknown --solver '{val}' (expected direct|tree)")),
+        "lbvh" => Ok(SolverKind::Lbvh),
+        "sph" => Ok(SolverKind::Sph),
+        _ => Err(format!(
+            "unknown --solver '{val}' (expected direct|tree|lbvh|sph)"
+        )),
     }
 }
 
@@ -343,6 +406,23 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--show-dm" => opts.layers.show_dm = true,
             "--no-bg" => opts.layers.no_bg = true,
             "--bloom" => opts.layers.bloom = true,
+            "--volrt" => opts.layers.volrt = true,
+            "--imax" => opts.layers.imax = true,
+            "--volrt-preset" => {
+                let raw = next_arg(args, &mut i, flag)?;
+                opts.volrt_preset = Some(match raw.as_str() {
+                    "tiny" => VolRtGridPreset::Tiny,
+                    "medium" => VolRtGridPreset::Medium,
+                    "standard" => VolRtGridPreset::Standard,
+                    "high" => VolRtGridPreset::High,
+                    _ => {
+                        return Err(format!(
+                            "unknown --volrt-preset '{raw}' \
+                             (expected tiny|medium|standard|high)"
+                        ));
+                    }
+                });
+            }
             "--gpu" => opts.exec.gpu = true,
             "--resume" => opts.exec.resume = true,
             "--seed" => opts.seed = Some(parse_u64_seed(&next_arg(args, &mut i, flag)?)?),
@@ -404,7 +484,7 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
             }
             opts.layers.bloom = true;
         }
-        Mode::Spiral => {
+        Mode::Spiral | Mode::GrandDesign => {
             if !opts.cam_dist_set {
                 opts.cam_dist = 25.0;
             }
@@ -412,7 +492,69 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
                 opts.cam_el = 1.10;
             }
         }
-        Mode::Parity | Mode::Merger | Mode::Plummer | Mode::Snapshot => {}
+        Mode::Sombrero => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 26.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.08;
+            }
+        }
+        Mode::Antennae => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 52.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.65;
+            }
+        }
+        Mode::Cartwheel => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 32.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.25;
+            }
+        }
+        Mode::Parity
+        | Mode::LbvhSphParity
+        | Mode::LbvhBuildParity
+        | Mode::VolrtParity
+        | Mode::Merger
+        | Mode::Plummer
+        | Mode::Snapshot
+        | Mode::Bench => {}
+    }
+    if opts.layers.imax {
+        apply_imax_overrides(opts);
+    }
+}
+
+/// Applies 18K IMAX resolution, particle count, and bloom defaults when `--imax` is set.
+fn apply_imax_overrides(opts: &mut CliOptions) {
+    if !opts.width_set {
+        opts.width = IMAX_DEFAULT_WIDTH;
+    }
+    if !opts.height_set {
+        opts.height = IMAX_DEFAULT_HEIGHT;
+    }
+    if opts.particles.is_none() {
+        opts.particles = Some(65_536);
+    }
+    opts.layers.bloom = true;
+}
+
+/// Resolves the active `VolRT` preset from CLI flag or safe CPU/GPU defaults.
+fn resolve_volrt_preset(opts: &CliOptions) -> VolRtGridPreset {
+    if let Some(p) = opts.volrt_preset {
+        return p;
+    }
+    if opts.exec.gpu {
+        VolRtGridPreset::Standard
+    } else if opts.width <= 320 {
+        VolRtGridPreset::Tiny
+    } else {
+        VolRtGridPreset::Medium
     }
 }
 
@@ -452,11 +594,12 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
 
 /// Returns concise CLI usage documentation.
 fn usage_text() -> &'static str {
-    "Usage: atome-galaxy [--mode parity|spiral|merger|hero|imax|merger-imax|\
-     plummer|snapshot]\n\
+    "Usage: atome-galaxy [--mode parity|spiral|merger|grand-design|antennae|\
+     sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|bench]\n\
      \x20 [--particles N] [--steps N] [--dt F] [--softening F] [--theta F]\n\
-     \x20 [--solver direct|tree] [--frames N] [--width N] [--height N]\n\
-     \x20 [--tile-height N] [--tonemap asinh|aces]\n\
+     \x20 [--solver direct|tree|lbvh|sph] [--frames N] [--width N] [--height N]\n\
+     \x20 [--tile-height N] [--tonemap asinh|aces] [--imax]\n\
+     \x20 [--volrt] [--volrt-preset tiny|medium|standard|high]\n\
      \x20 [--cam-dist F] [--cam-el F] [--cam-az F] [--fov F] [--exposure F]\n\
      \x20 [--show-dm] [--no-bg] [--bloom] [--gpu] [--resume]\n\
      \x20 [--seed HEX|DEC] [--out-dir DIR]"
@@ -495,45 +638,93 @@ fn err_line(msg: &str) {
 #[cfg(feature = "cuda")]
 struct GpuVisualSession {
     rt: atome_mc_cuda::driver::CudaRuntime,
-    solver: atome_astro_galaxy::gpu::GpuGalaxySolver,
+    cache: atome_mc_cuda::driver::PtxDiskCache,
+    direct: Option<atome_astro_galaxy::gpu::GpuGalaxySolver>,
+    tree_sph: Option<atome_astro_galaxy::gpu::GpuTreeSphRunner>,
+    volrt_renderer: Option<atome_astro_galaxy::gpu::GpuVolrtRenderer>,
 }
 
 #[cfg(feature = "cuda")]
 impl GpuVisualSession {
-    fn new(state: &GalaxyState, params: &SimParams) -> Result<Self, String> {
-        use atome_astro_galaxy::gpu::GpuGalaxySolver;
+    fn new(
+        state: &GalaxyState,
+        params: &SimParams,
+        solver: SolverKind,
+    ) -> Result<Self, String> {
+        use atome_astro_galaxy::gpu::{GpuGalaxySolver, GpuTreeSphRunner};
         use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache};
 
         let rt =
             CudaRuntime::try_init(0).map_err(|e| format!("CUDA init failed: {e}"))?;
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_cli");
-        let mut solver =
-            GpuGalaxySolver::new(&rt, &cache).map_err(|e| format!("solver init: {e}"))?;
-        solver
-            .upload_state(&rt, state)
-            .map_err(|e| format!("GPU upload: {e}"))?;
-        solver
-            .initialize_accel(&rt, params)
-            .map_err(|e| format!("GPU init accel: {e}"))?;
-        Ok(Self { rt, solver })
+        let (direct, tree_sph) = match solver {
+            SolverKind::Lbvh | SolverKind::Sph => (
+                None,
+                Some(
+                    GpuTreeSphRunner::new(&rt, &cache)
+                        .map_err(|e| format!("tree/sph init: {e}"))?,
+                ),
+            ),
+            SolverKind::Direct | SolverKind::Tree => {
+                let mut d = GpuGalaxySolver::new(&rt, &cache)
+                    .map_err(|e| format!("solver init: {e}"))?;
+                d.upload_state(&rt, state)
+                    .map_err(|e| format!("GPU upload: {e}"))?;
+                d.initialize_accel(&rt, params)
+                    .map_err(|e| format!("GPU init accel: {e}"))?;
+                (Some(d), None)
+            }
+        };
+        Ok(Self {
+            rt,
+            cache,
+            direct,
+            tree_sph,
+            volrt_renderer: None,
+        })
     }
 
     fn advance_and_download(
         session: &mut Self,
         state: &mut GalaxyState,
+        gas: &mut GasState,
         params: &SimParams,
+        sph_params: &SphParams,
+        solver: SolverKind,
         steps: u32,
     ) -> Result<ConservationReport, String> {
-        let _energy = session
-            .solver
-            .step_kdk_n(&session.rt, params, steps)
-            .map_err(|e| format!("GPU step_kdk_n: {e}"))?;
-        session
-            .solver
-            .download_state(&session.rt, state)
-            .map_err(|e| format!("GPU download: {e}"))?;
-        state.time += f64::from(steps) * params.dt;
+        if let Some(runner) = session.tree_sph.as_mut() {
+            match solver {
+                SolverKind::Sph => {
+                    let _t = runner
+                        .step_sph_n(&session.rt, state, gas, params, sph_params, steps)
+                        .map_err(|e| format!("GPU step_sph_n: {e}"))?;
+                }
+                _ => {
+                    let _t = runner
+                        .step_lbvh_n(&session.rt, state, params, steps)
+                        .map_err(|e| format!("GPU step_lbvh_n: {e}"))?;
+                }
+            }
+        } else if let Some(direct) = session.direct.as_mut() {
+            let _energy = direct
+                .step_kdk_n(&session.rt, params, steps)
+                .map_err(|e| format!("GPU step_kdk_n: {e}"))?;
+            direct
+                .download_state(&session.rt, state)
+                .map_err(|e| format!("GPU download: {e}"))?;
+            state.time += f64::from(steps) * params.dt;
+        }
         compute_conservation(state).map_err(|e| format!("conservation failed: {e}"))
+    }
+
+    fn ensure_volrt_renderer(&mut self) -> Result<(), String> {
+        if self.volrt_renderer.is_none() {
+            let r = atome_astro_galaxy::gpu::GpuVolrtRenderer::new(&self.rt, &self.cache)
+                .map_err(|e| format!("VolRT init: {e}"))?;
+            self.volrt_renderer = Some(r);
+        }
+        Ok(())
     }
 }
 
@@ -543,14 +734,21 @@ struct GpuVisualSession;
 
 #[cfg(not(feature = "cuda"))]
 impl GpuVisualSession {
-    fn new(_state: &GalaxyState, _params: &SimParams) -> Result<Self, String> {
+    fn new(
+        _state: &GalaxyState,
+        _params: &SimParams,
+        _solver: SolverKind,
+    ) -> Result<Self, String> {
         Err("--gpu requires compiling with `--features cuda`".into())
     }
 
     fn advance_and_download(
         _session: &mut Self,
         _state: &mut GalaxyState,
+        _gas: &mut GasState,
         _params: &SimParams,
+        _sph_params: &SphParams,
+        _solver: SolverKind,
         _steps: u32,
     ) -> Result<ConservationReport, String> {
         Err("--gpu requires compiling with `--features cuda`".into())
@@ -703,9 +901,10 @@ struct VisualContext<'a> {
     init_energy: f64,
 }
 
-/// Advances simulation state by `delta_steps` on CPU (`advance_steps`) or GPU.
+/// Advances simulation state by `delta_steps` on CPU or GPU.
 fn step_visual_state(
     state: &mut GalaxyState,
+    gas: &mut GasState,
     ctx: &VisualContext<'_>,
     gpu_session: &mut Option<GpuVisualSession>,
     delta_steps: u32,
@@ -713,19 +912,61 @@ fn step_visual_state(
     if delta_steps == 0 {
         return Ok(None);
     }
+    let sph_params = SphParams::default();
     let rep = if let Some(gpu) = gpu_session.as_mut() {
-        GpuVisualSession::advance_and_download(gpu, state, &ctx.params, delta_steps)?
+        GpuVisualSession::advance_and_download(
+            gpu,
+            state,
+            gas,
+            &ctx.params,
+            &sph_params,
+            ctx.solver,
+            delta_steps,
+        )?
     } else {
-        advance_steps(state, &ctx.params, ctx.solver, delta_steps)
-            .map_err(|e| format!("advance_steps failed: {e}"))?
+        advance_steps_with_gas(
+            state,
+            gas,
+            &ctx.params,
+            &sph_params,
+            ctx.solver,
+            delta_steps,
+        )
+        .map_err(|e| format!("advance_steps failed: {e}"))?
     };
     Ok(Some(rep))
+}
+
+/// Ensures `gas` holds valid SPH densities and `tree.max_h_smooth` is built.
+fn prepare_volrt_inputs(
+    state: &GalaxyState,
+    gas: &mut GasState,
+) -> Result<atome_astro_galaxy::lbvh::FlatLbvH, String> {
+    use atome_astro_galaxy::lbvh::FlatLbvH;
+    use atome_astro_galaxy::sph::{build_h_by_particle, compute_sph_density_h};
+
+    let mut tree =
+        FlatLbvH::build(state).map_err(|e| format!("LBVH build failed: {e}"))?;
+    if gas.is_empty() {
+        *gas = init_gas_state(state);
+    }
+    let sph_p = SphParams::default();
+    if gas.rho.iter().all(|&r| r <= 0.0) && !gas.is_empty() {
+        compute_sph_density_h(state, gas, &tree, &sph_p)
+            .map_err(|e| format!("SPH density failed: {e}"))?;
+    }
+    let mut h_by_p = Vec::new();
+    build_h_by_particle(state.len(), gas, &mut h_by_p);
+    tree.propagate_max_h_smooth(&h_by_p);
+    Ok(tree)
 }
 
 /// Renders one frame (or resumes existing PPM), prints telemetry, and builds manifest.
 fn render_and_record_frame(
     state: &GalaxyState,
+    gas: &mut GasState,
     ctx: &VisualContext<'_>,
+    gpu_session: &mut Option<GpuVisualSession>,
     frame_idx: u32,
     rep: &ConservationReport,
 ) -> Result<ManifestEntry, String> {
@@ -756,8 +997,22 @@ fn render_and_record_frame(
     let (sha, red_sum) = if opts.exec.resume && path.exists() {
         (file_sha256_hex(&path)?, 0.0)
     } else {
-        let hdr = render_galaxy_hubble_hdr(state, &cam, ctx.seed)
-            .map_err(|e| format!("render failed: {e}"))?;
+        let hdr = if opts.layers.volrt {
+            let preset = resolve_volrt_preset(opts);
+            let tree = prepare_volrt_inputs(state, gas)?;
+            render_volrt_full_frame(
+                state,
+                gas,
+                &tree,
+                &cam,
+                ctx.seed,
+                preset,
+                gpu_session,
+            )?
+        } else {
+            render_galaxy_hubble_hdr(state, &cam, ctx.seed)
+                .map_err(|e| format!("render failed: {e}"))?
+        };
         let red = hdr_red_sum(&hdr)?;
         let digest = write_hdr_ppm_p6_streaming_mode(
             &path,
@@ -788,6 +1043,48 @@ fn render_and_record_frame(
         ppm_sha256: sha,
         red_bits: red_sum.to_bits(),
     })
+}
+
+/// Dispatches a full `VolRT` frame on GPU when available, else CPU.
+fn render_volrt_full_frame(
+    state: &GalaxyState,
+    gas: &GasState,
+    tree: &atome_astro_galaxy::lbvh::FlatLbvH,
+    cam: &GalaxyCamera,
+    seed: u64,
+    preset: VolRtGridPreset,
+    gpu_session: &mut Option<GpuVisualSession>,
+) -> Result<HdrImage, String> {
+    #[cfg(feature = "cuda")]
+    if let Some(gpu) = gpu_session.as_mut() {
+        gpu.ensure_volrt_renderer()?;
+        let renderer = gpu
+            .volrt_renderer
+            .as_ref()
+            .ok_or_else(|| "missing VolRT renderer".to_string())?;
+        let (scene, dep_t) = atome_astro_galaxy::gpu::GpuVolrtScene::upload_and_deposit(
+            &gpu.rt, renderer, state, gas, tree, preset,
+        )
+        .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
+        let (img, ren_ms) = scene
+            .render_tile(&gpu.rt, renderer, cam, 0, cam.height, seed)
+            .map_err(|e| format!("GPU VolRT render failed: {e}"))?;
+        out_line(&format!(
+            "VOLRT_GPU preset={preset:?} voxels={} deposit_ms={:.2} \
+             majorant_ms={:.2} render_ms={ren_ms:.2}",
+            scene.total_voxels, dep_t.deposit_ms, dep_t.majorant_ms
+        ));
+        return Ok(img);
+    }
+    let _ = gpu_session;
+    let mut grid =
+        atome_astro_galaxy::volrt::NestedVoxelGrid::with_preset(preset, [0.0; 3])
+            .map_err(|e| format!("VolRT grid alloc failed: {e}"))?;
+    atome_astro_galaxy::volrt::deposit_particles_to_grid(state, gas, tree, &mut grid)
+        .map_err(|e| format!("VolRT deposit failed: {e}"))?;
+    Ok(atome_astro_galaxy::volrt::render_volrt_hdr(
+        &grid, cam, seed,
+    ))
 }
 
 /// Executes `spiral`, `merger`, `plummer`, or `snapshot` rendering modes.
@@ -821,8 +1118,9 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
     };
     let mut state =
         generate_galaxy(&cfg).map_err(|e| format!("generate_galaxy failed: {e}"))?;
+    let mut gas = init_gas_state(&state);
     let mut gpu_session = if opts.exec.gpu {
-        Some(GpuVisualSession::new(&state, &params)?)
+        Some(GpuVisualSession::new(&state, &params, solver)?)
     } else {
         initialize_accel(&mut state, &params, solver)
             .map_err(|e| format!("init accel failed: {e}"))?;
@@ -854,11 +1152,20 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
             u32::try_from(num / u64::from(opts.frames)).unwrap_or(total_steps)
         };
         let delta = target.saturating_sub(steps_done);
-        if let Some(rep) = step_visual_state(&mut state, &ctx, &mut gpu_session, delta)? {
+        if let Some(rep) =
+            step_visual_state(&mut state, &mut gas, &ctx, &mut gpu_session, delta)?
+        {
             last_rep = rep;
             steps_done = target;
         }
-        entries.push(render_and_record_frame(&state, &ctx, frame_idx, &last_rep)?);
+        entries.push(render_and_record_frame(
+            &state,
+            &mut gas,
+            &ctx,
+            &mut gpu_session,
+            frame_idx,
+            &last_rep,
+        )?);
     }
 
     write_results_manifest(&ctx.out_dir.join("manifest.txt"), &entries)
@@ -869,6 +1176,8 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
         match solver {
             SolverKind::Direct => "direct",
             SolverKind::Tree => "tree",
+            SolverKind::Lbvh => "lbvh",
+            SolverKind::Sph => "sph",
         }
     };
     out_line(&format!(
@@ -1011,19 +1320,35 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         seed,
     })
     .map_err(|e| format!("generate_galaxy failed: {e}"))?;
-    let rep = if opts.exec.gpu {
-        let mut gpu = GpuVisualSession::new(&state, &params)?;
-        GpuVisualSession::advance_and_download(
-            &mut gpu,
-            &mut state,
-            &params,
-            total_steps,
-        )?
+    let mut gas = init_gas_state(&state);
+    let sph_params = SphParams::default();
+    let mut gpu_session = if opts.exec.gpu {
+        Some(GpuVisualSession::new(&state, &params, solver)?)
     } else {
         initialize_accel(&mut state, &params, solver)
             .map_err(|e| format!("init accel failed: {e}"))?;
-        advance_steps(&mut state, &params, solver, total_steps)
-            .map_err(|e| format!("advance_steps failed: {e}"))?
+        None
+    };
+    let rep = if let Some(gpu) = gpu_session.as_mut() {
+        GpuVisualSession::advance_and_download(
+            gpu,
+            &mut state,
+            &mut gas,
+            &params,
+            &sph_params,
+            solver,
+            total_steps,
+        )?
+    } else {
+        advance_steps_with_gas(
+            &mut state,
+            &mut gas,
+            &params,
+            &sph_params,
+            solver,
+            total_steps,
+        )
+        .map_err(|e| format!("advance_steps failed: {e}"))?
     };
 
     let cam = GalaxyCamera {
@@ -1046,6 +1371,46 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     let mut img = HdrImage::zeros(cam.width, cam.height);
     let t_total = Instant::now();
     let label = opts.mode.label().to_ascii_uppercase();
+
+    // Build nested VolRT scene ONCE before the tile loop when --volrt is enabled.
+    let cpu_volrt_grid = if opts.layers.volrt && !opts.exec.gpu {
+        let preset = resolve_volrt_preset(opts);
+        let tree = prepare_volrt_inputs(&state, &mut gas)?;
+        let mut g =
+            atome_astro_galaxy::volrt::NestedVoxelGrid::with_preset(preset, [0.0; 3])
+                .map_err(|e| format!("VolRT grid alloc failed: {e}"))?;
+        atome_astro_galaxy::volrt::deposit_particles_to_grid(&state, &gas, &tree, &mut g)
+            .map_err(|e| format!("VolRT deposit failed: {e}"))?;
+        Some(g)
+    } else {
+        None
+    };
+    #[cfg(feature = "cuda")]
+    let gpu_volrt_scene = if opts.layers.volrt && opts.exec.gpu {
+        let preset = resolve_volrt_preset(opts);
+        let tree = prepare_volrt_inputs(&state, &mut gas)?;
+        if let Some(gpu) = gpu_session.as_mut() {
+            gpu.ensure_volrt_renderer()?;
+            let renderer = gpu
+                .volrt_renderer
+                .as_ref()
+                .ok_or_else(|| "missing VolRT renderer".to_string())?;
+            let (sc, dep_t) = atome_astro_galaxy::gpu::GpuVolrtScene::upload_and_deposit(
+                &gpu.rt, renderer, &state, &gas, &tree, preset,
+            )
+            .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
+            out_line(&format!(
+                "{label}_VOLRT_DEPOSIT preset={preset:?} voxels={} \
+                 deposit_ms={:.2} majorant_ms={:.2}",
+                sc.total_voxels, dep_t.deposit_ms, dep_t.majorant_ms
+            ));
+            Some(sc)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     for t_idx in 0..n_tiles {
         let row_start = t_idx * tile_h;
@@ -1070,8 +1435,28 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
             continue;
         }
         let t0 = Instant::now();
-        let tile = render_galaxy_hubble_tile(&state, &cam, seed, row_start, th)
-            .map_err(|e| format!("render tile failed: {e}"))?;
+        let tile = if let Some(ref g) = cpu_volrt_grid {
+            atome_astro_galaxy::volrt::render_volrt_tile(g, &cam, row_start, th, seed)
+        } else {
+            #[cfg(feature = "cuda")]
+            if let (Some(sc), Some(gpu)) =
+                (gpu_volrt_scene.as_ref(), gpu_session.as_ref())
+                && let Some(renderer) = gpu.volrt_renderer.as_ref()
+            {
+                let (im, _ms) = sc
+                    .render_tile(&gpu.rt, renderer, &cam, row_start, th, seed)
+                    .map_err(|e| format!("GPU VolRT tile failed: {e}"))?;
+                im
+            } else {
+                render_galaxy_hubble_tile(&state, &cam, seed, row_start, th)
+                    .map_err(|e| format!("render tile failed: {e}"))?
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                render_galaxy_hubble_tile(&state, &cam, seed, row_start, th)
+                    .map_err(|e| format!("render tile failed: {e}"))?
+            }
+        };
         if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
             dst.copy_from_slice(&tile.rgb_f32);
             save_tile_checkpoint(&ckpt, &hdr, dst)?;
@@ -1088,7 +1473,11 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     } else {
         0.0
     };
-    let out_name = format!("{}_18k.ppm", opts.mode.label());
+    let stem = match opts.mode {
+        Mode::Imax | Mode::MergerImax => opts.mode.label().to_owned(),
+        _ => format!("{}_imax", opts.mode.label()),
+    };
+    let out_name = format!("{stem}_18k.ppm");
     let red_bits = hdr_red_sum(&img)?.to_bits();
     let sha = write_hdr_ppm_p6_streaming_mode(
         &out_dir.join(&out_name),
@@ -1115,7 +1504,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         red_bits,
     }];
     if cam.width > 4_096 {
-        let prev_name = format!("{}_preview_4k.ppm", opts.mode.label());
+        let prev_name = format!("{stem}_preview_4k.ppm");
         let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
             &out_dir.join(&prev_name),
             &img,
@@ -1140,6 +1529,791 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs deterministic LBVH + SPH CPU parity digests for `opgraph` comparison.
+fn run_lbvh_sph_parity() -> Result<(), String> {
+    use atome_astro_galaxy::lbvh::{FlatLbvH, LbvhWorkspace};
+    use atome_astro_galaxy::sph::{
+        apply_sph_cool_sfr, build_h_by_particle, compute_sph_density_h,
+        compute_sph_hydro_forces,
+    };
+    use atome_astro_galaxy::types::{GasState, ParticleKind, SphParams};
+    let n = 64_usize;
+    let mut state = generate_parity_cluster(n, 0x5048_2026)
+        .map_err(|e| format!("parity cluster failed: {e}"))?;
+    state.kind.fill(ParticleKind::GasNebula);
+    let mut ws = LbvhWorkspace::new();
+    let mut tree = FlatLbvH::default();
+    tree.rebuild_into(&state, &mut ws)
+        .map_err(|e| format!("LBVH build failed: {e}"))?;
+    tree.compute_accel(&mut state, 1.0, 0.01, 0.5);
+    let tree_ax_sum = canonical_reduce_f64(&state.ax)
+        .map_err(|e| format!("reduce tree ax failed: {e}"))?;
+
+    let mut gas = GasState::zeros(n);
+    gas.u_int.fill(0.1);
+    gas.rebuild_index_maps(&state);
+    let sph_p = SphParams::default();
+    compute_sph_density_h(&state, &mut gas, &tree, &sph_p)
+        .map_err(|e| format!("SPH density failed: {e}"))?;
+    let mut h_by_p = Vec::new();
+    build_h_by_particle(n, &gas, &mut h_by_p);
+    tree.propagate_max_h_smooth(&h_by_p);
+    let mut ax_h = vec![0.0_f64; n];
+    let mut ay_h = vec![0.0_f64; n];
+    let mut az_h = vec![0.0_f64; n];
+    let mut du = vec![0.0_f64; n];
+    compute_sph_hydro_forces(
+        &state, &gas, &tree, &sph_p, &mut ax_h, &mut ay_h, &mut az_h, &mut du,
+    )
+    .map_err(|e| format!("SPH forces failed: {e}"))?;
+    let rho_sum =
+        canonical_reduce_f64(&gas.rho).map_err(|e| format!("reduce rho failed: {e}"))?;
+    let h_sum = canonical_reduce_f64(&gas.h_smooth)
+        .map_err(|e| format!("reduce h failed: {e}"))?;
+    let fx_sum =
+        canonical_reduce_f64(&ax_h).map_err(|e| format!("reduce ax_h failed: {e}"))?;
+    let du_sum =
+        canonical_reduce_f64(&du).map_err(|e| format!("reduce du failed: {e}"))?;
+    gas.du_dt = du;
+    apply_sph_cool_sfr(&mut gas, &sph_p, 0.01)
+        .map_err(|e| format!("SPH cool failed: {e}"))?;
+    let u_sum =
+        canonical_reduce_f64(&gas.u_int).map_err(|e| format!("reduce u failed: {e}"))?;
+    out_line(&format!(
+        "GALAXY_TREE_CPU_AX_BITS=0x{:016x}",
+        tree_ax_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_SPH_CPU_RHO_BITS=0x{:016x}",
+        rho_sum.to_bits()
+    ));
+    out_line(&format!("GALAXY_SPH_CPU_H_BITS=0x{:016x}", h_sum.to_bits()));
+    out_line(&format!(
+        "GALAXY_SPH_CPU_FX_BITS=0x{:016x}",
+        fx_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_SPH_CPU_DU_BITS=0x{:016x}",
+        du_sum.to_bits()
+    ));
+    out_line(&format!("GALAXY_SPH_CPU_U_BITS=0x{:016x}", u_sum.to_bits()));
+    Ok(())
+}
+
+/// Runs deterministic Karras (2012) LBVH build CPU parity digests.
+fn run_lbvh_build_parity() -> Result<(), String> {
+    use atome_astro_galaxy::lbvh::{
+        FlatLbvH, build_karras_aabbs_cpu, build_karras_topology_cpu, morton_codes_cpu,
+    };
+    let n = 64_usize;
+    let state = generate_parity_cluster(n, PARITY_DEFAULT_SEED)
+        .map_err(|e| format!("parity cluster failed: {e}"))?;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut min_z = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for ((&px, &py), &pz) in state.x.iter().zip(&state.y).zip(&state.z) {
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        min_z = min_z.min(pz);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+        max_z = max_z.max(pz);
+    }
+    let span = (max_x - min_x)
+        .max(max_y - min_y)
+        .max(max_z - min_z)
+        .max(1.0e-12);
+    let scale = f64::from(atome_astro_kernel::morton::MORTON_MAX_COORD) / span;
+    let codes =
+        morton_codes_cpu(&state.x, &state.y, &state.z, [min_x, min_y, min_z], scale);
+    let mut morton_hash = 0_u64;
+    for (i, &c) in codes.iter().enumerate() {
+        let w = u64::try_from(i).unwrap_or(0).wrapping_add(1);
+        morton_hash ^= c.wrapping_mul(w.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    }
+
+    let ref_tree =
+        FlatLbvH::build(&state).map_err(|e| format!("LBVH build failed: {e}"))?;
+    let (left, right) = build_karras_topology_cpu(&ref_tree.sorted_codes)
+        .map_err(|e| format!("Karras topology failed: {e}"))?;
+    let mut topo_hash = 0_u64;
+    for (i, (&l, &r)) in left.iter().zip(&right).enumerate() {
+        let iw = u64::try_from(i).unwrap_or(0).wrapping_add(1);
+        topo_hash = topo_hash
+            .wrapping_mul(1_099_511_628_211)
+            .wrapping_add(u64::from(l) ^ (u64::from(r) << 17) ^ iw);
+    }
+
+    let data = build_karras_aabbs_cpu(&state, &ref_tree.sorted_indices, &left, &right)
+        .map_err(|e| format!("Karras AABBs failed: {e}"))?;
+    let aabb_sum = canonical_reduce_f64(&data.aabb_min_x)
+        .map_err(|e| format!("reduce min_x failed: {e}"))?
+        + canonical_reduce_f64(&data.aabb_max_z)
+            .map_err(|e| format!("reduce max_z failed: {e}"))?;
+    let com_sum = canonical_reduce_f64(&data.com_x)
+        .map_err(|e| format!("reduce com_x failed: {e}"))?
+        + canonical_reduce_f64(&data.node_mass)
+            .map_err(|e| format!("reduce mass failed: {e}"))?;
+
+    out_line(&format!(
+        "GALAXY_LBVH_BUILD_CPU_MORTON_BITS=0x{morton_hash:016x}"
+    ));
+    out_line(&format!(
+        "GALAXY_LBVH_BUILD_CPU_TOPO_BITS=0x{topo_hash:016x}"
+    ));
+    out_line(&format!(
+        "GALAXY_LBVH_BUILD_CPU_AABB_BITS=0x{:016x}",
+        aabb_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_LBVH_BUILD_CPU_COM_BITS=0x{:016x}",
+        com_sum.to_bits()
+    ));
+    Ok(())
+}
+
+/// Runs deterministic `VolRT` CPU parity digests for `opgraph` comparison.
+#[allow(
+    clippy::too_many_lines,
+    reason = "computes deposit, majorant, Woodcock, and nested VolRT parity digests"
+)]
+fn run_volrt_parity() -> Result<(), String> {
+    use atome_astro_galaxy::lbvh::FlatLbvH;
+    use atome_astro_galaxy::sph::{build_h_by_particle, compute_sph_density_h};
+    use atome_astro_galaxy::types::{GasState, ParticleKind, SphParams};
+    use atome_astro_galaxy::volrt::{
+        VoxelGrid, compute_voxel_majorants, deposit_to_single_grid, woodcock_track_grid,
+    };
+    use atome_mc_kernel::rng::SplitMix64;
+    let n = 64_usize;
+    let mut state = generate_parity_cluster(n, 0x564F_4C52)
+        .map_err(|e| format!("parity cluster failed: {e}"))?;
+    for (i, k) in state.kind.iter_mut().enumerate() {
+        *k = if i % 4 == 0 {
+            ParticleKind::GasNebula
+        } else if i % 4 == 1 {
+            ParticleKind::Bulge
+        } else {
+            ParticleKind::DiskStar
+        };
+    }
+    let mut tree =
+        FlatLbvH::build(&state).map_err(|e| format!("LBVH build failed: {e}"))?;
+    let mut gas_tmp = GasState::default();
+    gas_tmp.rebuild_index_maps(&state);
+    let ng = gas_tmp.gas_indices.len();
+    let mut gas = GasState::zeros(ng);
+    gas.u_int.fill(0.05);
+    gas.dust_frac.fill(0.2);
+    gas.gas_indices = gas_tmp.gas_indices;
+    gas.particle_to_gas = gas_tmp.particle_to_gas;
+    compute_sph_density_h(&state, &mut gas, &tree, &SphParams::default())
+        .map_err(|e| format!("SPH density failed: {e}"))?;
+    let mut h_by_p = Vec::new();
+    build_h_by_particle(n, &gas, &mut h_by_p);
+    tree.propagate_max_h_smooth(&h_by_p);
+    let mut grid = VoxelGrid::zeros([8, 8, 8], [0.0; 3], [6.0; 3])
+        .map_err(|e| format!("grid alloc failed: {e}"))?;
+    deposit_to_single_grid(&state, &gas, &gas.particle_to_gas, &tree, &mut grid);
+    compute_voxel_majorants(&mut grid);
+
+    let kappa_f64: Vec<f64> = grid.kappa_dust.iter().map(|&v| f64::from(v)).collect();
+    let jr_f64: Vec<f64> = grid.j_emit_r.iter().map(|&v| f64::from(v)).collect();
+    let k_sum = canonical_reduce_f64(&kappa_f64)
+        .map_err(|e| format!("reduce kappa failed: {e}"))?;
+    let jr_sum =
+        canonical_reduce_f64(&jr_f64).map_err(|e| format!("reduce jr failed: {e}"))?;
+    let sm_sum = canonical_reduce_f64(&grid.block_sigma_max)
+        .map_err(|e| format!("reduce sigma failed: {e}"))?;
+    let mut rng = SplitMix64::from_state(0x1234_5678_9ABC_DEF0);
+    let tr = woodcock_track_grid(
+        &grid,
+        [0.0, 0.0, -8.0],
+        [0.0, 0.0, 1.0],
+        20.0,
+        &mut rng,
+        false,
+    )
+    .map_err(|e| format!("track failed: {e}"))?;
+
+    let nested = atome_astro_galaxy::volrt::NestedVoxelGrid {
+        inner: grid.clone(),
+        outer: grid.clone(),
+    };
+    let ncam = GalaxyCamera {
+        width: 8,
+        height: 6,
+        distance: 20.0,
+        azimuth: 0.4,
+        elevation: 0.7,
+        fov_y_rad: 0.72,
+        exposure: 1.0,
+        show_dark_matter: false,
+        show_background: false,
+    };
+    let (nr, _nt) = atome_astro_galaxy::volrt::render_volrt_tile_raw(
+        &nested,
+        &ncam,
+        0,
+        6,
+        0x564F_4C52,
+    );
+    let mut nested_sum = 0.0_f64;
+    for px in &nr {
+        nested_sum += px[0] + px[1] + px[2];
+    }
+
+    out_line(&format!(
+        "GALAXY_VOLRT_CPU_KAPPA_BITS=0x{:016x}",
+        k_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_VOLRT_CPU_JR_BITS=0x{:016x}",
+        jr_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_VOLRT_CPU_SIGMA_BITS=0x{:016x}",
+        sm_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_VOLRT_CPU_TR0_BITS=0x{:016x}",
+        tr.transmittance[0].to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_VOLRT_CPU_NESTED_BITS=0x{:016x}",
+        nested_sum.to_bits()
+    ));
+    Ok(())
+}
+
+/// One row of the galaxy performance benchmark report.
+struct GalBenchRow {
+    name: &'static str,
+    backend: &'static str,
+    n_particles: usize,
+    steps: u32,
+    wall_ms: f64,
+    ms_per_step: f64,
+    lbvh_ms: f64,
+    grav_ms: f64,
+    dens_ms: f64,
+    force_ms: f64,
+    cool_ms: f64,
+    throughput: f64,
+    unit: &'static str,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "runs deterministic galaxy CPU/GPU benchmark suite and emits CSV/JSON"
+)]
+fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
+    use atome_astro_galaxy::lbvh::{
+        FlatLbvH, LbvhWorkspace, build_karras_aabbs_cpu, build_karras_topology_cpu,
+        morton_codes_cpu,
+    };
+    use atome_astro_galaxy::sph::{
+        advance_hydro_kdk_step, build_h_by_particle, compute_sph_density_h,
+    };
+    use atome_astro_galaxy::volrt::{
+        NestedVoxelGrid, deposit_particles_to_grid, render_volrt_tile_raw,
+    };
+    use atome_astro_kernel::morton::MORTON_MAX_COORD;
+
+    let params = SimParams::default();
+    let sph_p = SphParams::default();
+    let seed = opts.seed.unwrap_or(0xB34C_6A1A_0001_u64);
+    let mut rows: Vec<GalBenchRow> = Vec::new();
+    let record = |rows: &mut Vec<GalBenchRow>, r: GalBenchRow| {
+        out_line(&format!(
+            "GAL_BENCH name={} backend={} n={} steps={} wall_ms={:.2} \
+             ms_step={:.2} lbvh={:.2} grav={:.2} dens={:.2} force={:.2} \
+             cool={:.2} thr={:.3} {}",
+            r.name,
+            r.backend,
+            r.n_particles,
+            r.steps,
+            r.wall_ms,
+            r.ms_per_step,
+            r.lbvh_ms,
+            r.grav_ms,
+            r.dens_ms,
+            r.force_ms,
+            r.cool_ms,
+            r.throughput,
+            r.unit
+        ));
+        rows.push(r);
+    };
+
+    let make_spiral = |n: usize| -> Result<GalaxyState, String> {
+        generate_galaxy(&GalaxyIcConfig {
+            preset: GalaxyPreset::GrandDesignSpiral,
+            n_particles: n,
+            seed,
+        })
+        .map_err(|e| format!("bench IC failed: {e}"))
+    };
+
+    // 1. Direct O(N^2) CPU (N=2048).
+    {
+        let n = 2_048_usize;
+        let steps = 3_u32;
+        let mut s = make_spiral(n)?;
+        initialize_accel(&mut s, &params, SolverKind::Direct)
+            .map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let _ = simulate_steps(&mut s, &params, SolverKind::Direct, steps)
+            .map_err(|e| e.to_string())?;
+        let w = t0.elapsed().as_secs_f64() * 1_000.0;
+        let mps = w / f64::from(steps);
+        record(
+            &mut rows,
+            GalBenchRow {
+                name: "direct_nbody",
+                backend: "cpu",
+                n_particles: n,
+                steps,
+                wall_ms: w,
+                ms_per_step: mps,
+                lbvh_ms: 0.0,
+                grav_ms: mps,
+                dens_ms: 0.0,
+                force_ms: 0.0,
+                cool_ms: 0.0,
+                throughput: 1_000.0 / mps.max(1.0e-6),
+                unit: "steps/s",
+            },
+        );
+    }
+
+    // 2. LBVH Gravity CPU (N=4096).
+    {
+        let n = 4_096_usize;
+        let steps = 3_u32;
+        let mut s = make_spiral(n)?;
+        let mut ws = LbvhWorkspace::new();
+        let mut tree = FlatLbvH::default();
+        let eps2 = params.softening * params.softening;
+        let (mut lb_ms, mut gr_ms) = (0.0_f64, 0.0_f64);
+        let t_all = Instant::now();
+        for _ in 0..steps {
+            let tb = Instant::now();
+            tree.rebuild_into(&s, &mut ws).map_err(|e| e.to_string())?;
+            lb_ms += tb.elapsed().as_secs_f64() * 1_000.0;
+            let tg = Instant::now();
+            tree.compute_accel(&mut s, params.g_const, eps2, params.theta);
+            gr_ms += tg.elapsed().as_secs_f64() * 1_000.0;
+        }
+        let w = t_all.elapsed().as_secs_f64() * 1_000.0;
+        let st = f64::from(steps);
+        record(
+            &mut rows,
+            GalBenchRow {
+                name: "lbvh_gravity",
+                backend: "cpu",
+                n_particles: n,
+                steps,
+                wall_ms: w,
+                ms_per_step: w / st,
+                lbvh_ms: lb_ms / st,
+                grav_ms: gr_ms / st,
+                dens_ms: 0.0,
+                force_ms: 0.0,
+                cool_ms: 0.0,
+                throughput: 1_000.0 / (w / st).max(1.0e-6),
+                unit: "steps/s",
+            },
+        );
+    }
+
+    // 3. Coupled LBVH + SPH CPU (N=2048, 3 steps).
+    {
+        let n = 2_048_usize;
+        let steps = 3_u32;
+        let mut s = make_spiral(n)?;
+        let mut g = init_gas_state(&s);
+        let mut ws = LbvhWorkspace::new();
+        let mut tree = FlatLbvH::default();
+        let eps2 = params.softening * params.softening;
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            advance_hydro_kdk_step(
+                &mut s,
+                &mut g,
+                &mut tree,
+                &mut ws,
+                &sph_p,
+                params.g_const,
+                eps2,
+                params.theta,
+                params.dt,
+                true,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let w = t0.elapsed().as_secs_f64() * 1_000.0;
+        let mps = w / f64::from(steps);
+        record(
+            &mut rows,
+            GalBenchRow {
+                name: "sph_coupled",
+                backend: "cpu",
+                n_particles: n,
+                steps,
+                wall_ms: w,
+                ms_per_step: mps,
+                lbvh_ms: 0.0,
+                grav_ms: 0.0,
+                dens_ms: 0.0,
+                force_ms: 0.0,
+                cool_ms: 0.0,
+                throughput: 1_000.0 / mps.max(1.0e-6),
+                unit: "steps/s",
+            },
+        );
+    }
+
+    // 4. Karras CPU build benchmark (N=4096).
+    {
+        let n = 4_096_usize;
+        let s = make_spiral(n)?;
+        let ref_tree = FlatLbvH::build(&s).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let _codes = morton_codes_cpu(
+            &s.x,
+            &s.y,
+            &s.z,
+            [
+                ref_tree.aabb_min_x.first().copied().unwrap_or(-1.0),
+                ref_tree.aabb_min_y.first().copied().unwrap_or(-1.0),
+                ref_tree.aabb_min_z.first().copied().unwrap_or(-1.0),
+            ],
+            f64::from(MORTON_MAX_COORD) / 100.0,
+        );
+        let (l, r) = build_karras_topology_cpu(&ref_tree.sorted_codes)
+            .map_err(|e| e.to_string())?;
+        let _ = build_karras_aabbs_cpu(&s, &ref_tree.sorted_indices, &l, &r)
+            .map_err(|e| e.to_string())?;
+        let w = t0.elapsed().as_secs_f64() * 1_000.0;
+        record(
+            &mut rows,
+            GalBenchRow {
+                name: "karras_build",
+                backend: "cpu",
+                n_particles: n,
+                steps: 1,
+                wall_ms: w,
+                ms_per_step: w,
+                lbvh_ms: w,
+                grav_ms: 0.0,
+                dens_ms: 0.0,
+                force_ms: 0.0,
+                cool_ms: 0.0,
+                throughput: (f64::from(u32::try_from(n).unwrap_or(1)) / 1.0e3)
+                    / (w / 1_000.0).max(1.0e-6),
+                unit: "kpart/s",
+            },
+        );
+    }
+
+    // 5. VolRT Medium CPU (deposit + render 640x360).
+    {
+        let n = 2_048_usize;
+        let s = make_spiral(n)?;
+        let mut g = init_gas_state(&s);
+        let mut tree = FlatLbvH::build(&s).map_err(|e| e.to_string())?;
+        compute_sph_density_h(&s, &mut g, &tree, &sph_p).map_err(|e| e.to_string())?;
+        let mut h_by_p = Vec::new();
+        build_h_by_particle(n, &g, &mut h_by_p);
+        tree.propagate_max_h_smooth(&h_by_p);
+        let mut grid = NestedVoxelGrid::with_preset(VolRtGridPreset::Tiny, [0.0; 3])
+            .map_err(|e| e.to_string())?;
+        let td = Instant::now();
+        deposit_particles_to_grid(&s, &g, &tree, &mut grid).map_err(|e| e.to_string())?;
+        let dep_ms = td.elapsed().as_secs_f64() * 1_000.0;
+        let cam = GalaxyCamera {
+            width: 320,
+            height: 180,
+            distance: 28.0,
+            azimuth: 0.35,
+            elevation: 1.05,
+            fov_y_rad: 0.72,
+            exposure: 1.0,
+            show_dark_matter: false,
+            show_background: false,
+        };
+        let tr = Instant::now();
+        let _ = render_volrt_tile_raw(&grid, &cam, 0, cam.height, seed);
+        let ren_ms = tr.elapsed().as_secs_f64() * 1_000.0;
+        let w = dep_ms + ren_ms;
+        record(
+            &mut rows,
+            GalBenchRow {
+                name: "volrt_tiny_320x180",
+                backend: "cpu",
+                n_particles: n,
+                steps: 1,
+                wall_ms: w,
+                ms_per_step: ren_ms,
+                lbvh_ms: 0.0,
+                grav_ms: 0.0,
+                dens_ms: dep_ms,
+                force_ms: 0.0,
+                cool_ms: 0.0,
+                throughput: (320.0 * 180.0 / 1.0e6) / (ren_ms / 1_000.0).max(1.0e-6),
+                unit: "mrays/s",
+            },
+        );
+    }
+
+    // 6. Hubble 2D splat CPU (1280x720, N=4096).
+    {
+        let n = 4_096_usize;
+        let s = make_spiral(n)?;
+        let cam = GalaxyCamera {
+            width: 1_280,
+            height: 720,
+            distance: 29.0,
+            azimuth: 0.35,
+            elevation: 1.18,
+            fov_y_rad: 0.72,
+            exposure: 1.0,
+            show_dark_matter: false,
+            show_background: true,
+        };
+        let t0 = Instant::now();
+        let _ = render_galaxy_hubble_hdr(&s, &cam, seed).map_err(|e| e.to_string())?;
+        let w = t0.elapsed().as_secs_f64() * 1_000.0;
+        record(
+            &mut rows,
+            GalBenchRow {
+                name: "hubble_splat_720p",
+                backend: "cpu",
+                n_particles: n,
+                steps: 1,
+                wall_ms: w,
+                ms_per_step: w,
+                lbvh_ms: 0.0,
+                grav_ms: 0.0,
+                dens_ms: 0.0,
+                force_ms: 0.0,
+                cool_ms: 0.0,
+                throughput: (1_280.0 * 720.0 / 1.0e6) / (w / 1_000.0).max(1.0e-6),
+                unit: "mpx/s",
+            },
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    if opts.exec.gpu {
+        use atome_astro_galaxy::gpu::{
+            GpuGalaxySolver, GpuTreeSphRunner, GpuVolrtRenderer, GpuVolrtScene,
+        };
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache};
+        let rt = CudaRuntime::try_init(0).map_err(|e| e.to_string())?;
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_bench");
+
+        // GPU Direct O(N^2) (N=2048 & N=16384).
+        let mut dsolver = GpuGalaxySolver::new(&rt, &cache).map_err(|e| e.to_string())?;
+        for &n in &[2_048_usize, 16_384_usize] {
+            let steps = 5_u32;
+            let s = make_spiral(n)?;
+            dsolver.upload_state(&rt, &s).map_err(|e| e.to_string())?;
+            dsolver
+                .initialize_accel(&rt, &params)
+                .map_err(|e| e.to_string())?;
+            let t0 = Instant::now();
+            let _ = dsolver
+                .step_kdk_n(&rt, &params, steps)
+                .map_err(|e| e.to_string())?;
+            let w = t0.elapsed().as_secs_f64() * 1_000.0;
+            let mps = w / f64::from(steps);
+            record(
+                &mut rows,
+                GalBenchRow {
+                    name: "direct_nbody",
+                    backend: "gpu",
+                    n_particles: n,
+                    steps,
+                    wall_ms: w,
+                    ms_per_step: mps,
+                    lbvh_ms: 0.0,
+                    grav_ms: mps,
+                    dens_ms: 0.0,
+                    force_ms: 0.0,
+                    cool_ms: 0.0,
+                    throughput: 1_000.0 / mps.max(1.0e-6),
+                    unit: "steps/s",
+                },
+            );
+        }
+
+        // GPU LBVH & Coupled SPH (per-phase!).
+        let mut runner = GpuTreeSphRunner::new(&rt, &cache).map_err(|e| e.to_string())?;
+        for &n in &[4_096_usize, 16_384_usize, 65_536_usize] {
+            let steps = 5_u32;
+            let mut s = make_spiral(n)?;
+            let tim = runner
+                .step_lbvh_n(&rt, &mut s, &params, steps)
+                .map_err(|e| e.to_string())?;
+            let st = f64::from(steps);
+            record(
+                &mut rows,
+                GalBenchRow {
+                    name: "lbvh_gravity",
+                    backend: "gpu",
+                    n_particles: n,
+                    steps,
+                    wall_ms: tim.total_ms,
+                    ms_per_step: tim.total_ms / st,
+                    lbvh_ms: tim.lbvh_build_ms / st,
+                    grav_ms: tim.gravity_ms / st,
+                    dens_ms: 0.0,
+                    force_ms: 0.0,
+                    cool_ms: 0.0,
+                    throughput: 1_000.0 / (tim.total_ms / st).max(1.0e-6),
+                    unit: "steps/s",
+                },
+            );
+        }
+        for &n in &[4_096_usize, 16_384_usize, 65_536_usize] {
+            let steps = 3_u32;
+            let mut s = make_spiral(n)?;
+            let mut g = init_gas_state(&s);
+            let tim = runner
+                .step_sph_n(&rt, &mut s, &mut g, &params, &sph_p, steps)
+                .map_err(|e| e.to_string())?;
+            let st = f64::from(steps);
+            record(
+                &mut rows,
+                GalBenchRow {
+                    name: "sph_coupled",
+                    backend: "gpu",
+                    n_particles: n,
+                    steps,
+                    wall_ms: tim.total_ms,
+                    ms_per_step: tim.total_ms / st,
+                    lbvh_ms: tim.lbvh_build_ms / st,
+                    grav_ms: tim.gravity_ms / st,
+                    dens_ms: tim.sph_density_ms / st,
+                    force_ms: tim.sph_forces_ms / st,
+                    cool_ms: tim.sph_cool_ms / st,
+                    throughput: 1_000.0 / (tim.total_ms / st).max(1.0e-6),
+                    unit: "steps/s",
+                },
+            );
+        }
+
+        // GPU 3D VolRT (Standard & High @ 1920x1080, N=16384).
+        let vren = GpuVolrtRenderer::new(&rt, &cache).map_err(|e| e.to_string())?;
+        let n_v = 16_384_usize;
+        let s = make_spiral(n_v)?;
+        let mut g = init_gas_state(&s);
+        let tree = prepare_volrt_inputs(&s, &mut g)?;
+        let cam_v = GalaxyCamera {
+            width: 1_920,
+            height: 1_080,
+            distance: 28.0,
+            azimuth: 0.35,
+            elevation: 1.05,
+            fov_y_rad: 0.72,
+            exposure: 1.0,
+            show_dark_matter: false,
+            show_background: true,
+        };
+        for (pname, preset) in [
+            ("volrt_standard_1080p", VolRtGridPreset::Standard),
+            ("volrt_high_1080p", VolRtGridPreset::High),
+        ] {
+            let (sc, dep) =
+                GpuVolrtScene::upload_and_deposit(&rt, &vren, &s, &g, &tree, preset)
+                    .map_err(|e| e.to_string())?;
+            let (_im, ren_ms) = sc
+                .render_tile(&rt, &vren, &cam_v, 0, cam_v.height, seed)
+                .map_err(|e| e.to_string())?;
+            record(
+                &mut rows,
+                GalBenchRow {
+                    name: pname,
+                    backend: "gpu",
+                    n_particles: n_v,
+                    steps: 1,
+                    wall_ms: dep.total_ms + ren_ms,
+                    ms_per_step: ren_ms,
+                    lbvh_ms: 0.0,
+                    grav_ms: 0.0,
+                    dens_ms: dep.deposit_ms,
+                    force_ms: dep.majorant_ms,
+                    cool_ms: 0.0,
+                    throughput: (1_920.0 * 1_080.0 / 1.0e6)
+                        / (ren_ms / 1_000.0).max(1.0e-6),
+                    unit: "mrays/s",
+                },
+            );
+        }
+    }
+
+    if let Some(dir) = &opts.out_dir {
+        use std::fmt::Write as _;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut csv = String::from(
+            "name,backend,particles,steps,wall_ms,ms_per_step,lbvh_ms,grav_ms,\
+             dens_ms,force_ms,cool_ms,throughput,unit\n",
+        );
+        let mut json = String::from("[\n");
+        for (idx, r) in rows.iter().enumerate() {
+            let _ = writeln!(
+                csv,
+                "{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{}",
+                r.name,
+                r.backend,
+                r.n_particles,
+                r.steps,
+                r.wall_ms,
+                r.ms_per_step,
+                r.lbvh_ms,
+                r.grav_ms,
+                r.dens_ms,
+                r.force_ms,
+                r.cool_ms,
+                r.throughput,
+                r.unit
+            );
+            let comma = if idx + 1 < rows.len() { "," } else { "" };
+            let _ = writeln!(
+                json,
+                "  {{\"name\":\"{}\",\"backend\":\"{}\",\"particles\":{},\
+                 \"steps\":{},\"wall_ms\":{:.3},\"ms_per_step\":{:.3},\
+                 \"lbvh_ms\":{:.3},\"grav_ms\":{:.3},\"dens_ms\":{:.3},\
+                 \"force_ms\":{:.3},\"cool_ms\":{:.3},\"throughput\":{:.4},\
+                 \"unit\":\"{}\"}}{comma}",
+                r.name,
+                r.backend,
+                r.n_particles,
+                r.steps,
+                r.wall_ms,
+                r.ms_per_step,
+                r.lbvh_ms,
+                r.grav_ms,
+                r.dens_ms,
+                r.force_ms,
+                r.cool_ms,
+                r.throughput,
+                r.unit
+            );
+        }
+        json.push_str("]\n");
+        fs::write(dir.join("bench_galaxy.csv"), csv).map_err(|e| e.to_string())?;
+        fs::write(dir.join("bench_galaxy.json"), json).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Binary entry point returning structured exit codes.
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -1152,9 +2326,25 @@ fn main() -> ExitCode {
     };
     let result = match opts.mode {
         Mode::Parity => run_parity_mode(&opts),
+        Mode::LbvhSphParity => run_lbvh_sph_parity(),
+        Mode::LbvhBuildParity => run_lbvh_build_parity(),
+        Mode::VolrtParity => run_volrt_parity(),
+        Mode::Bench => run_galaxy_bench_mode(&opts),
         Mode::Imax | Mode::MergerImax => run_imax_mode(&opts),
-        Mode::Spiral | Mode::Merger | Mode::Hero | Mode::Plummer | Mode::Snapshot => {
-            run_visual_mode(&opts)
+        Mode::Spiral
+        | Mode::Merger
+        | Mode::GrandDesign
+        | Mode::Antennae
+        | Mode::Sombrero
+        | Mode::Cartwheel
+        | Mode::Hero
+        | Mode::Plummer
+        | Mode::Snapshot => {
+            if opts.layers.imax {
+                run_imax_mode(&opts)
+            } else {
+                run_visual_mode(&opts)
+            }
         }
     };
     match result {

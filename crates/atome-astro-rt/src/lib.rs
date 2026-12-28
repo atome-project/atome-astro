@@ -34,8 +34,13 @@
 pub use atome_mc_cuda::reduce;
 
 pub mod gpu;
+pub mod grmhd;
 pub mod kerr;
 pub mod medium;
 pub mod metric;
+pub mod pol;
 pub mod ppm;
 pub mod render;
+
+#[cfg(kani)]
+mod kani_harnesses;

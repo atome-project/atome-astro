@@ -1,0 +1,10 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_is_finite_f64": { "prover": "alt-ergo", "time": 0.035 },
+      "vc_set_INFINITY": { "prover": "alt-ergo", "time": 0.03 },
+      "vc_set_NEG_INFINITY": { "prover": "alt-ergo", "time": 0.03 }
+    }
+  }
+}

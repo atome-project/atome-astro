@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+
+# - package section                                                                  - #
+
+[package]
+name = "atome-astro-kernel"
+description = "Creusot/Kani-verified pure integer, indexing, and invariant kernels for atome-astro"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+exclude = [
+  "why3find.proofs/",
+  "verif/",
+  "*.proofs",
+]
+
+
+# - dependencies section                                                             - #
+
+[dependencies]
+creusot-std.workspace = true
+
+
+# - lints section                                                                    - #
+
+[lints]
+workspace = true

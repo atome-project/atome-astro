@@ -1,0 +1,6 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": { "vc_u32_to_usize": { "prover": "alt-ergo", "time": 0.016 } }
+  }
+}

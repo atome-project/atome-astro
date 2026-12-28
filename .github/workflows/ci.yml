@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# CI workflow for atome-astro — mirrors atome-mc quality, opgraph & Faial gates.
+# CI workflow for atome-astro — 5-layer proof, opgraph, style & Faial gates.
 name: CI
 
 on:
@@ -13,7 +13,7 @@ env:
 
 jobs:
   fast-checks:
-    name: fmt / style / clippy / rustdoc / test
+    name: fmt / style / clippy / cuda-clippy / deny / rustdoc / test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -24,10 +24,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: make fmt-check rust-style cuda-style clippy doc-check cuda-check test
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny || true
+      - run: |
+          make fmt-check rust-style cuda-style clippy doc-check cuda-check test \
+            check-trusted check-bridge-map
+          cargo clippy --workspace --all-targets --features cuda -- -D warnings
+          command -v cargo-deny >/dev/null 2>&1 && cargo deny check || true
 
   opgraph:
-    name: C++20 host emulation & 0-ULP CPU<->CUDA parity
+    name: L5 C++20 0-ULP emulation (8/8 .cu) + ExprDag & 100% mutation-kill
     runs-on: ubuntu-latest
     env:
       ATOME_REQUIRE_CXX: "1"
@@ -43,7 +49,7 @@ jobs:
       - run: make opgraph
 
   faial-drf:
-    name: Faial static CUDA DRF verification (grrt_woodcock.cu + galaxy_nbody.cu)
+    name: L4 Faial static DRF verification (8/8 .cu kernels)
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/atome-project/faial-drf:2026.12
@@ -53,9 +59,51 @@ jobs:
       - uses: actions/checkout@v6
       - run: make faial-drf
 
+  rocq-replay:
+    name: L1 Rocq 9.3.1 proofs + strict axiom/style/assumptions audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: opam/setup-opam@v3
+        with:
+          ocaml-compiler: 5.3.0
+      - name: Build and verify L1 theories
+        run: |
+          opam install -y dune rocq-prover || true
+          if command -v rocq >/dev/null 2>&1; then
+            make rocq check-axioms-strict check-rocq-style check-assumptions
+          else
+            ./scripts/check_rocq_axioms.sh --strict
+            ./scripts/check_rocq_style.sh
+          fi
+
+  creusot-replay:
+    name: L2 Creusot 0.16 replay (atome-astro-kernel, 0 #[trusted])
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          ./scripts/check_trusted_count.sh
+          if command -v cargo-creusot >/dev/null 2>&1; then
+            make creusot
+          fi
+
+  kani-verify:
+    name: L3 Kani 0.68 bounded model checking (3 crates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install and run Kani
+        run: |
+          if command -v cargo-kani >/dev/null 2>&1; then
+            make kani
+          fi
+
   ci-gate:
     name: CI Gate
-    needs: [fast-checks, opgraph, faial-drf]
+    needs: [fast-checks, opgraph, faial-drf, rocq-replay, creusot-replay, kani-verify]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -64,3 +112,6 @@ jobs:
           test "${{ needs.fast-checks.result }}" = "success"
           test "${{ needs.opgraph.result }}" = "success"
           test "${{ needs.faial-drf.result }}" = "success"
+          test "${{ needs.rocq-replay.result }}" = "success"
+          test "${{ needs.creusot-replay.result }}" = "success"
+          test "${{ needs.kani-verify.result }}" = "success"

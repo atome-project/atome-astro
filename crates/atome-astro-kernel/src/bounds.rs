@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+
+//! # Overflow-free VRAM chunking and binary header integer validation
+//!
+//! Pure integer sizing helpers shared by `atome-astro-rt`'s GPU chunk planner
+//! and `.atgrmhd` binary snapshot loader.
+
+use creusot_std::prelude::*;
+
+use crate::grid_index::checked_grmhd_payload_bytes;
+
+// - chunk and header bounds section                                                  - //
+
+/// Pure Creusot-friendly `u32 -> usize` conversion on 32/64-bit targets.
+#[inline]
+#[must_use]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "Creusot-native exact widening/checked cast with zero extern specs"
+)]
+fn u32_to_usize(v: u32) -> usize {
+    v as usize
+}
+
+/// Pure Creusot-friendly checked `usize -> u32` conversion.
+#[inline]
+#[must_use]
+#[ensures(match result {
+    Some(u) => u@ == v@ && v@ <= u32::MAX@,
+    None => v@ > u32::MAX@,
+})]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::checked_conversions,
+    reason = "guarded against u32::MAX before narrowing cast; Creusot-native"
+)]
+fn usize_to_u32_checked(v: usize) -> Option<u32> {
+    if v <= u32::MAX as usize {
+        Some(v as u32)
+    } else {
+        None
+    }
+}
+
+/// Computes a safe `chunk_spp` in `[1, spp]` so that
+/// `pixels * chunk_spp * bytes_per_ray` fits within `vram_budget_bytes`
+/// without integer overflow. Returns `1` when even a single spp exceeds the
+/// budget (caller handles tiling).
+#[must_use]
+#[requires(spp@ >= 1)]
+#[ensures(result@ >= 1 && result@ <= spp@)]
+pub fn auto_chunk_spp_checked(
+    pixels: usize,
+    spp: u32,
+    vram_budget_bytes: usize,
+    bytes_per_ray: usize,
+) -> u32 {
+    if pixels == 0 || bytes_per_ray == 0 {
+        return spp;
+    }
+    let Some(bytes_per_spp) = pixels.checked_mul(bytes_per_ray) else {
+        return 1;
+    };
+    if bytes_per_spp == 0 {
+        return spp;
+    }
+    let fit = vram_budget_bytes / bytes_per_spp;
+    if fit == 0 {
+        return 1;
+    }
+    let Some(fit_u32) = usize_to_u32_checked(fit) else {
+        return spp;
+    };
+    if fit_u32 < spp { fit_u32 } else { spp }
+}
+
+/// Validates `.atgrmhd` integer header dimensions `(nr, ntheta, nphi)` and
+/// returns the exact expected payload byte count (10 `f64` fields per cell)
+/// when `payload_bytes` matches exactly.
+#[must_use]
+pub fn validate_grmhd_header_ints(
+    nr: u32,
+    ntheta: u32,
+    nphi: u32,
+    payload_bytes: usize,
+) -> Option<usize> {
+    let nr_us = u32_to_usize(nr);
+    let nt_us = u32_to_usize(ntheta);
+    let np_us = u32_to_usize(nphi);
+    let expected = checked_grmhd_payload_bytes(nr_us, nt_us, np_us, 10)?;
+    if payload_bytes == expected {
+        Some(expected)
+    } else {
+        None
+    }
+}
+
+// - tests section                                                                    - //
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_chunk_spp_and_header_validation() {
+        assert_eq!(auto_chunk_spp_checked(100, 16, 1024, 1), 10);
+        assert_eq!(auto_chunk_spp_checked(100, 4, 1024, 1), 4);
+        assert_eq!(auto_chunk_spp_checked(10_000, 16, 1024, 1), 1);
+        assert_eq!(auto_chunk_spp_checked(0, 16, 1024, 1), 16);
+        assert_eq!(validate_grmhd_header_ints(2, 3, 4, 1920), Some(1920));
+        assert_eq!(validate_grmhd_header_ints(2, 3, 4, 1919), None);
+        assert_eq!(validate_grmhd_header_ints(0, 3, 4, 0), None);
+    }
+}

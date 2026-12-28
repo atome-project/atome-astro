@@ -11,3 +11,12 @@ opgraph/**/*.o
 
 # Rendered frames and temporary export artifacts
 export/
+
+# Python bytecode caches
+__pycache__/
+*.pyc
+
+# Proof build caches
+verif/
+rocq/_build/
+.why3find/

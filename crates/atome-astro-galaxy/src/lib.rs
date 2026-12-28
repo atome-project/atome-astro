@@ -32,6 +32,13 @@ pub mod gravity;
 pub mod hubble;
 pub mod ic;
 pub mod integrator;
+pub mod lbvh;
+pub mod periodic_hydro;
 pub mod render;
+pub mod sph;
 pub mod tree;
 pub mod types;
+pub mod volrt;
+
+#[cfg(kani)]
+mod kani_harnesses;

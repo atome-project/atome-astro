@@ -22,6 +22,9 @@ pub const GRRT_WOODCOCK_SRC: &str = include_str!("../kernels/grrt_woodcock.cu");
 /// Embedded header-free CUDA C++20 source for all three `grrt_kerr_*` kernels.
 pub const GRRT_KERR_SRC: &str = include_str!("../kernels/grrt_kerr.cu");
 
+/// Embedded header-free CUDA C++20 source for both `grrt_kerr_pol_*` kernels.
+pub const GRRT_KERR_POL_SRC: &str = include_str!("../kernels/grrt_kerr_pol.cu");
+
 /// Static [`KernelDescriptor`] matching `grrt_init_rays` (40 parameters).
 #[rustfmt::skip]
 pub const GRRT_INIT_RAYS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
@@ -155,6 +158,47 @@ pub const KERR_DESCRIPTORS: [KernelDescriptor; 3] = [
     GRRT_KERR_INIT_RAYS_DESCRIPTOR,
     GRRT_KERR_STEP_DESCRIPTOR,
     GRRT_KERR_ACCUMULATE_CHUNK_DESCRIPTOR,
+];
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_pol_step` (17 parameters).
+#[rustfmt::skip]
+pub const GRRT_KERR_POL_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr_pol",
+    name: "grrt_kerr_pol_step",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        MutF64, MutF64, MutF64, MutF64,
+        ConstF64, ConstF64, ConstF64, ConstF64,
+        ConstF64, ConstF64, ConstF64, ConstF64,
+        ConstF64, ConstF64, ConstF64,
+        F64,
+        U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_pol_transport` (15 parameters).
+#[rustfmt::skip]
+pub const GRRT_KERR_POL_TRANSPORT_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr_pol",
+    name: "grrt_kerr_pol_transport",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        MutF64, MutF64, MutF64, MutF64,
+        ConstF64, ConstF64, ConstF64, ConstF64,
+        ConstF64, ConstF64, ConstF64,
+        F64, F64, F64,
+        U32,
+    ],
+};
+
+/// All descriptors in `kernels/grrt_kerr_pol.cu` in declaration order.
+pub const KERR_POL_DESCRIPTORS: [KernelDescriptor; 2] = [
+    GRRT_KERR_POL_STEP_DESCRIPTOR,
+    GRRT_KERR_POL_TRANSPORT_DESCRIPTOR,
 ];
 
 /// Default inner-loop geodesic/Woodcock sub-steps per GPU compaction launch.
@@ -1193,6 +1237,148 @@ mod live {
         renderer.render_kerr_frame(cfg, medium, rt, &GpuExecOptions::default())
     }
 
+    /// Persistent live-GPU wrapper for `kernels/grrt_kerr_pol.cu` enforcing
+    /// descriptor validation via [`GpuLaunch`].
+    pub struct GpuKerrPolSolver {
+        stream: Arc<CudaStream>,
+        pol_step: CudaFunction,
+        pol_transport: CudaFunction,
+    }
+
+    impl GpuKerrPolSolver {
+        /// Compiles and loads both polarized Kerr CUDA entry points on `rt`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] if `NVRTC` compilation or lookup fails.
+        pub fn new(rt: &CudaRuntime, cache: &PtxDiskCache) -> Result<Self, McError> {
+            let pol_mod = rt.compile_and_load_module(
+                cache,
+                "grrt_kerr_pol",
+                super::GRRT_KERR_POL_SRC,
+                &[],
+            )?;
+            Ok(Self {
+                stream: rt.default_stream(),
+                pol_step: CudaRuntime::load_function(&pol_mod, "grrt_kerr_pol_step")?,
+                pol_transport: CudaRuntime::load_function(
+                    &pol_mod,
+                    "grrt_kerr_pol_transport",
+                )?,
+            })
+        }
+
+        /// Validates and launches `grrt_kerr_pol_step` on device Stokes buffers.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] on descriptor mismatch or launch failure.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "mirrors flat SoA CUDA entry point grrt_kerr_pol_step"
+        )]
+        pub fn launch_pol_step(
+            &self,
+            stokes_i: &mut CudaSlice<f64>,
+            stokes_q: &mut CudaSlice<f64>,
+            stokes_u: &mut CudaSlice<f64>,
+            stokes_v: &mut CudaSlice<f64>,
+            em: (
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+            ),
+            ab: (
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+            ),
+            fa: (&CudaSlice<f64>, &CudaSlice<f64>, &CudaSlice<f64>),
+            ds: f64,
+            n_rays: u32,
+        ) -> Result<(), McError> {
+            let nr = usize::try_from(n_rays).unwrap_or(0);
+            let grid = n_rays.div_ceil(DEFAULT_BLOCK_DIM).max(1);
+            GpuLaunch::new(
+                &self.stream,
+                &self.pol_step,
+                &super::GRRT_KERR_POL_STEP_DESCRIPTOR,
+            )
+            .mut_f64(stokes_i, nr)
+            .mut_f64(stokes_q, nr)
+            .mut_f64(stokes_u, nr)
+            .mut_f64(stokes_v, nr)
+            .const_f64(em.0, nr)
+            .const_f64(em.1, nr)
+            .const_f64(em.2, nr)
+            .const_f64(em.3, nr)
+            .const_f64(ab.0, nr)
+            .const_f64(ab.1, nr)
+            .const_f64(ab.2, nr)
+            .const_f64(ab.3, nr)
+            .const_f64(fa.0, nr)
+            .const_f64(fa.1, nr)
+            .const_f64(fa.2, nr)
+            .f64(&ds)
+            .u32(&n_rays)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
+        }
+
+        /// Validates and launches `grrt_kerr_pol_transport` on device buffers.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] on descriptor mismatch or launch failure.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "mirrors flat SoA CUDA entry point grrt_kerr_pol_transport"
+        )]
+        pub fn launch_pol_transport(
+            &self,
+            f_t: &mut CudaSlice<f64>,
+            f_x: &mut CudaSlice<f64>,
+            f_y: &mut CudaSlice<f64>,
+            f_z: &mut CudaSlice<f64>,
+            k: (
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+                &CudaSlice<f64>,
+            ),
+            pos: (&CudaSlice<f64>, &CudaSlice<f64>, &CudaSlice<f64>),
+            mass: f64,
+            spin: f64,
+            dlambda: f64,
+            n_rays: u32,
+        ) -> Result<(), McError> {
+            let nr = usize::try_from(n_rays).unwrap_or(0);
+            let grid = n_rays.div_ceil(DEFAULT_BLOCK_DIM).max(1);
+            GpuLaunch::new(
+                &self.stream,
+                &self.pol_transport,
+                &super::GRRT_KERR_POL_TRANSPORT_DESCRIPTOR,
+            )
+            .mut_f64(f_t, nr)
+            .mut_f64(f_x, nr)
+            .mut_f64(f_y, nr)
+            .mut_f64(f_z, nr)
+            .const_f64(k.0, nr)
+            .const_f64(k.1, nr)
+            .const_f64(k.2, nr)
+            .const_f64(k.3, nr)
+            .const_f64(pos.0, nr)
+            .const_f64(pos.1, nr)
+            .const_f64(pos.2, nr)
+            .f64(&mass)
+            .f64(&spin)
+            .f64(&dlambda)
+            .u32(&n_rays)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
+        }
+    }
+
     /// Convenience wrapper rendering one frame with default [`GpuExecOptions`].
     ///
     /// # Errors
@@ -1211,7 +1397,9 @@ mod live {
 }
 
 #[cfg(feature = "cuda")]
-pub use live::{GpuRenderer, render_frame_cuda_gpu, render_kerr_frame_cuda_gpu};
+pub use live::{
+    GpuKerrPolSolver, GpuRenderer, render_frame_cuda_gpu, render_kerr_frame_cuda_gpu,
+};
 
 // - tests section                                                                    - //
 
@@ -1269,6 +1457,33 @@ mod tests {
         let parsed = parse_cu_entry_points(GRRT_KERR_SRC)?;
         assert_eq!(parsed.len(), KERR_DESCRIPTORS.len());
         for ((name, params), desc) in parsed.iter().zip(&KERR_DESCRIPTORS) {
+            assert_eq!(name, desc.name);
+            assert_eq!(params.as_slice(), desc.params);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grrt_kerr_pol_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+        assert!(
+            !GRRT_KERR_POL_SRC
+                .lines()
+                .any(|l| l.trim_start().starts_with("#include")),
+            "grrt_kerr_pol.cu must be header-free"
+        );
+        let stripped = strip_cu_comments(GRRT_KERR_POL_SRC);
+        assert!(
+            !stripped.contains("atomicAdd"),
+            "grrt_kerr_pol.cu must not use atomicAdd"
+        );
+        let faial_open = GRRT_KERR_POL_SRC.matches("/*@").count();
+        let faial_close = GRRT_KERR_POL_SRC.matches("@*/").count();
+        assert_eq!(faial_open, faial_close);
+        assert!(faial_open >= 2);
+
+        let parsed = parse_cu_entry_points(GRRT_KERR_POL_SRC)?;
+        assert_eq!(parsed.len(), KERR_POL_DESCRIPTORS.len());
+        for ((name, params), desc) in parsed.iter().zip(&KERR_POL_DESCRIPTORS) {
             assert_eq!(name, desc.name);
             assert_eq!(params.as_slice(), desc.params);
         }
@@ -1583,6 +1798,257 @@ mod tests {
         let tile_cmp = compare_frames_ulp(&g_full, &tiled)?;
         assert_eq!(tile_cmp.max_ulp_diff, 0);
         assert_eq!(tile_cmp.mismatched_channels, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test logs graceful skips and polarized CPU vs GPU parity"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cognitive_complexity,
+        reason = "verifies both grrt_kerr_pol_step and grrt_kerr_pol_transport on GPU"
+    )]
+    #[test]
+    fn gpu_grrt_kerr_pol_matches_cpu_parity() -> Result<(), McError> {
+        use crate::pol::{
+            FaradayCoefficients, PolarizedAbsorption, PolarizedEmission, StokesVector,
+            parallel_transport_step, polarized_transfer_step,
+        };
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_grrt_kerr_pol_matches_cpu_parity: GPU required but absent"
+            );
+            eprintln!("[gpu-test] gpu_grrt_kerr_pol_matches_cpu_parity: skipped");
+            return Ok(());
+        }
+        let rt = match CudaRuntime::try_init(0) {
+            Ok(rt) => rt,
+            Err(e) => {
+                assert!(
+                    !require,
+                    "gpu_grrt_kerr_pol_matches_cpu_parity: init failed: {e}"
+                );
+                eprintln!("[gpu-test] gpu_grrt_kerr_pol_matches_cpu_parity: skipped");
+                return Ok(());
+            }
+        };
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_pol_gpu_tests");
+        let solver = GpuKerrPolSolver::new(&rt, &cache)?;
+        let n = 64_usize;
+        let n_u32 = u32::try_from(n).unwrap_or(0);
+        let stream = rt.default_stream();
+
+        let (mut si, mut sq, mut su, mut sv) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut ji, mut jq, mut ju, mut jv) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut ai, mut aq, mut au, mut av) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut rq, mut ru, mut rv) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut ft, mut fx, mut fy, mut fz) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut kt, mut kx, mut ky, mut kz) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut px, mut py, mut pz) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let mut cpu_stokes = Vec::with_capacity(n);
+        let mut cpu_f = Vec::with_capacity(n);
+
+        for idx in 0..n {
+            let t = f64::from(u32::try_from(idx).unwrap_or(0)) * 0.031_25;
+            let s0 = StokesVector::new(1.0 + 0.1 * t, 0.4 - 0.05 * t, 0.2 * t, -0.05);
+            let em = PolarizedEmission {
+                j_i: 0.35 + 0.02 * t,
+                j_q: 0.12,
+                j_u: -0.04,
+                j_v: 0.01,
+            };
+            let ab = PolarizedAbsorption {
+                alpha_i: 0.08 + 0.01 * t,
+                alpha_q: 0.02,
+                alpha_u: -0.01,
+                alpha_v: 0.005,
+            };
+            let fa = FaradayCoefficients {
+                rho_q: 0.15 + 0.01 * t,
+                rho_u: -0.03,
+                rho_v: 0.42 + 0.02 * t,
+            };
+            cpu_stokes.push(polarized_transfer_step(&s0, &em, &ab, &fa, 0.125));
+            let pos = [5.5 + 0.1 * t, 1.2 - 0.05 * t, 4.0 + 0.08 * t];
+            let k = [1.0, -0.2, 0.05, -0.85];
+            let f = [0.05, 0.7, 0.2, -0.15];
+            cpu_f.push(parallel_transport_step(f, k, pos, 1.0, 0.9, 0.025));
+
+            if let Some(d) = si.get_mut(idx) {
+                *d = s0.i;
+            }
+            if let Some(d) = sq.get_mut(idx) {
+                *d = s0.q;
+            }
+            if let Some(d) = su.get_mut(idx) {
+                *d = s0.u;
+            }
+            if let Some(d) = sv.get_mut(idx) {
+                *d = s0.v;
+            }
+            if let Some(d) = ji.get_mut(idx) {
+                *d = em.j_i;
+            }
+            if let Some(d) = jq.get_mut(idx) {
+                *d = em.j_q;
+            }
+            if let Some(d) = ju.get_mut(idx) {
+                *d = em.j_u;
+            }
+            if let Some(d) = jv.get_mut(idx) {
+                *d = em.j_v;
+            }
+            if let Some(d) = ai.get_mut(idx) {
+                *d = ab.alpha_i;
+            }
+            if let Some(d) = aq.get_mut(idx) {
+                *d = ab.alpha_q;
+            }
+            if let Some(d) = au.get_mut(idx) {
+                *d = ab.alpha_u;
+            }
+            if let Some(d) = av.get_mut(idx) {
+                *d = ab.alpha_v;
+            }
+            if let Some(d) = rq.get_mut(idx) {
+                *d = fa.rho_q;
+            }
+            if let Some(d) = ru.get_mut(idx) {
+                *d = fa.rho_u;
+            }
+            if let Some(d) = rv.get_mut(idx) {
+                *d = fa.rho_v;
+            }
+            if let Some(d) = ft.get_mut(idx) {
+                *d = f[0];
+            }
+            if let Some(d) = fx.get_mut(idx) {
+                *d = f[1];
+            }
+            if let Some(d) = fy.get_mut(idx) {
+                *d = f[2];
+            }
+            if let Some(d) = fz.get_mut(idx) {
+                *d = f[3];
+            }
+            if let Some(d) = kt.get_mut(idx) {
+                *d = k[0];
+            }
+            if let Some(d) = kx.get_mut(idx) {
+                *d = k[1];
+            }
+            if let Some(d) = ky.get_mut(idx) {
+                *d = k[2];
+            }
+            if let Some(d) = kz.get_mut(idx) {
+                *d = k[3];
+            }
+            if let Some(d) = px.get_mut(idx) {
+                *d = pos[0];
+            }
+            if let Some(d) = py.get_mut(idx) {
+                *d = pos[1];
+            }
+            if let Some(d) = pz.get_mut(idx) {
+                *d = pos[2];
+            }
+        }
+
+        let mut d_si = rt.htod(&stream, &si)?;
+        let mut d_sq = rt.htod(&stream, &sq)?;
+        let mut d_su = rt.htod(&stream, &su)?;
+        let mut d_sv = rt.htod(&stream, &sv)?;
+        let d_ji = rt.htod(&stream, &ji)?;
+        let d_jq = rt.htod(&stream, &jq)?;
+        let d_ju = rt.htod(&stream, &ju)?;
+        let d_jv = rt.htod(&stream, &jv)?;
+        let d_ai = rt.htod(&stream, &ai)?;
+        let d_aq = rt.htod(&stream, &aq)?;
+        let d_au = rt.htod(&stream, &au)?;
+        let d_av = rt.htod(&stream, &av)?;
+        let d_rq = rt.htod(&stream, &rq)?;
+        let d_ru = rt.htod(&stream, &ru)?;
+        let d_rv = rt.htod(&stream, &rv)?;
+        solver.launch_pol_step(
+            &mut d_si,
+            &mut d_sq,
+            &mut d_su,
+            &mut d_sv,
+            (&d_ji, &d_jq, &d_ju, &d_jv),
+            (&d_ai, &d_aq, &d_au, &d_av),
+            (&d_rq, &d_ru, &d_rv),
+            0.125,
+            n_u32,
+        )?;
+        rt.dtoh_into(&stream, &d_si, &mut si)?;
+        rt.dtoh_into(&stream, &d_sq, &mut sq)?;
+        rt.dtoh_into(&stream, &d_su, &mut su)?;
+        rt.dtoh_into(&stream, &d_sv, &mut sv)?;
+
+        let mut d_ft = rt.htod(&stream, &ft)?;
+        let mut d_fx = rt.htod(&stream, &fx)?;
+        let mut d_fy = rt.htod(&stream, &fy)?;
+        let mut d_fz = rt.htod(&stream, &fz)?;
+        let d_kt = rt.htod(&stream, &kt)?;
+        let d_kx = rt.htod(&stream, &kx)?;
+        let d_ky = rt.htod(&stream, &ky)?;
+        let d_kz = rt.htod(&stream, &kz)?;
+        let d_px = rt.htod(&stream, &px)?;
+        let d_py = rt.htod(&stream, &py)?;
+        let d_pz = rt.htod(&stream, &pz)?;
+        solver.launch_pol_transport(
+            &mut d_ft,
+            &mut d_fx,
+            &mut d_fy,
+            &mut d_fz,
+            (&d_kt, &d_kx, &d_ky, &d_kz),
+            (&d_px, &d_py, &d_pz),
+            1.0,
+            0.9,
+            0.025,
+            n_u32,
+        )?;
+        rt.dtoh_into(&stream, &d_ft, &mut ft)?;
+        rt.dtoh_into(&stream, &d_fx, &mut fx)?;
+        rt.dtoh_into(&stream, &d_fy, &mut fy)?;
+        rt.dtoh_into(&stream, &d_fz, &mut fz)?;
+
+        let mut max_s_diff = 0.0_f64;
+        let mut max_f_diff = 0.0_f64;
+        for idx in 0..n {
+            if let Some(cs) = cpu_stokes.get(idx) {
+                max_s_diff = max_s_diff
+                    .max((si.get(idx).copied().unwrap_or(0.0) - cs.i).abs())
+                    .max((sq.get(idx).copied().unwrap_or(0.0) - cs.q).abs())
+                    .max((su.get(idx).copied().unwrap_or(0.0) - cs.u).abs())
+                    .max((sv.get(idx).copied().unwrap_or(0.0) - cs.v).abs());
+            }
+            if let Some(cf) = cpu_f.get(idx) {
+                max_f_diff = max_f_diff
+                    .max((ft.get(idx).copied().unwrap_or(0.0) - cf[0]).abs())
+                    .max((fx.get(idx).copied().unwrap_or(0.0) - cf[1]).abs())
+                    .max((fy.get(idx).copied().unwrap_or(0.0) - cf[2]).abs())
+                    .max((fz.get(idx).copied().unwrap_or(0.0) - cf[3]).abs());
+            }
+        }
+        eprintln!(
+            "KERR_POL_GPU_PARITY max_stokes_diff={max_s_diff:.3e} \
+             max_f_diff={max_f_diff:.3e}"
+        );
+        assert!(max_s_diff <= 1.0e-12);
+        assert!(max_f_diff <= 1.0e-12);
         Ok(())
     }
 }
