@@ -45,7 +45,7 @@ use atome_astro_rt::render::{
 use std::env;
 use std::f64::consts::TAU;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -127,6 +127,7 @@ struct CliOptions {
     disk_time: f64,
     t_peak_k: Option<f64>,
     tonemap: Option<ToneMapMode>,
+    tonemap_list: Vec<ToneMapMode>,
     out_dir: Option<PathBuf>,
     slow_light: bool,
     flare: bool,
@@ -169,6 +170,7 @@ impl Default for CliOptions {
             disk_time: 0.0,
             t_peak_k: None,
             tonemap: None,
+            tonemap_list: Vec::new(),
             out_dir: None,
             slow_light: false,
             flare: false,
@@ -329,18 +331,9 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
             opts.t_peak_k = Some(t);
         }
         "--tonemap" => {
-            opts.tonemap = Some(match val {
-                "asinh" => ToneMapMode::LuptonAsinh,
-                "aces" => ToneMapMode::AcesFilmic,
-                "orange" => ToneMapMode::GargantuaOrange,
-                "jwst" => ToneMapMode::JwstInfrared,
-                "bw" => ToneMapMode::MonochromeBw,
-                _ => {
-                    return Err(format!(
-                        "unknown --tonemap '{val}' (expected asinh|aces|orange|jwst|bw)"
-                    ));
-                }
-            });
+            let list = parse_tonemap_list(val)?;
+            opts.tonemap = list.first().copied();
+            opts.tonemap_list = list;
         }
         "--seed" => opts.seed = parse_u64(val)?,
         "--out-dir" => opts.out_dir = Some(PathBuf::from(val)),
@@ -448,6 +441,52 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
 
 // - cli execution section                                                            - //
 
+/// Parses a single `--tonemap` token into [`ToneMapMode`].
+fn parse_single_tonemap(val: &str) -> Result<ToneMapMode, String> {
+    match val {
+        "asinh" => Ok(ToneMapMode::LuptonAsinh),
+        "aces" => Ok(ToneMapMode::AcesFilmic),
+        "orange" => Ok(ToneMapMode::GargantuaOrange),
+        "jwst" => Ok(ToneMapMode::JwstInfrared),
+        "bw" => Ok(ToneMapMode::MonochromeBw),
+        _ => Err(format!(
+            "unknown --tonemap '{val}' (expected asinh|aces|orange|jwst|bw)"
+        )),
+    }
+}
+
+/// Parses a single or comma-separated `--tonemap` list, deduplicating in order.
+fn parse_tonemap_list(raw: &str) -> Result<Vec<ToneMapMode>, String> {
+    let mut out = Vec::new();
+    for tok in raw.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let tm = parse_single_tonemap(t)?;
+        if !out.contains(&tm) {
+            out.push(tm);
+        }
+    }
+    if out.is_empty() {
+        return Err(
+            "--tonemap must specify at least one mode (asinh|aces|orange|jwst|bw)".into(),
+        );
+    }
+    Ok(out)
+}
+
+/// Maps a [`ToneMapMode`] to its short CLI/subdirectory tag.
+fn tonemap_tag(tm: ToneMapMode) -> &'static str {
+    match tm {
+        ToneMapMode::LuptonAsinh => "asinh",
+        ToneMapMode::AcesFilmic => "aces",
+        ToneMapMode::GargantuaOrange => "orange",
+        ToneMapMode::JwstInfrared => "jwst",
+        ToneMapMode::MonochromeBw => "bw",
+    }
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "CLI binary prints help summary to stdout"
@@ -469,7 +508,7 @@ fn print_usage() {
     );
     println!(
         "                   [--spin F] [--duration T] [--disk-time T] \
-         [--t-peak K] [--tonemap asinh|aces|orange|jwst|bw] [--out-dir DIR]"
+         [--t-peak K] [--tonemap asinh|aces|orange|jwst|bw[,...]] [--out-dir DIR]"
     );
     println!(
         "                   [--slow-light] [--flare] [--flare-radius F] \
@@ -1543,7 +1582,9 @@ fn run_kerr_orbit(
 
 #[allow(
     clippy::print_stdout,
-    reason = "CLI binary reports rendered Kerr live frames and ETA to stdout"
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "single-pass multi-tonemap Kerr live loop with unbuffered frame telemetry"
 )]
 fn run_kerr_live(
     opts: &CliOptions,
@@ -1552,6 +1593,27 @@ fn run_kerr_live(
     if opts.frames == 0 {
         return Err("--frames must be at least 1".into());
     }
+    let tonemaps: Vec<ToneMapMode> = if opts.tonemap_list.len() > 1 {
+        opts.tonemap_list.clone()
+    } else {
+        vec![active_tonemap(opts)]
+    };
+    let multi = tonemaps.len() > 1;
+    let frame_path = |dir: &Path, tm: ToneMapMode, name: &str| -> PathBuf {
+        if multi {
+            dir.join(tonemap_tag(tm)).join(name)
+        } else {
+            dir.join(name)
+        }
+    };
+    if let Some(dir) = &opts.out_dir
+        && multi
+    {
+        for &tm in &tonemaps {
+            fs::create_dir_all(dir.join(tonemap_tag(tm))).map_err(|e| e.to_string())?;
+        }
+    }
+
     let mut medium = make_kerr_medium(opts)?;
     let max_steps = opts.max_steps.max(1536);
     let has_gpu = gpu_ctx.is_some();
@@ -1559,7 +1621,11 @@ fn run_kerr_live(
     let rays_per_frame = f64::from(u32::try_from(opts.width).unwrap_or(1))
         * f64::from(u32::try_from(opts.height).unwrap_or(1))
         * f64::from(opts.spp);
-    let mut entries = Vec::with_capacity(usize::try_from(opts.frames).unwrap_or(1));
+    let mut entries =
+        Vec::with_capacity(usize::try_from(opts.frames).unwrap_or(1) * tonemaps.len());
+    let mut per_tm_entries: Vec<Vec<ManifestEntry>> = (0..tonemaps.len())
+        .map(|_| Vec::with_capacity(usize::try_from(opts.frames).unwrap_or(1)))
+        .collect();
     let mut rendered_count = 0_u32;
     let mut rendered_secs = 0.0_f64;
 
@@ -1570,30 +1636,59 @@ fn run_kerr_live(
 
         if opts.resume
             && let Some(dir) = &opts.out_dir
-            && let Some(sha) =
-                valid_existing_ppm(&dir.join(&filename), opts.width, opts.height)
         {
-            println!(
-                "KERR_LIVE frame={f:04}/{} t={disk_t:.3} SKIP(resume) sha256={sha}",
-                opts.frames
-            );
-            entries.push(ManifestEntry {
-                filename,
-                mode: if has_gpu {
-                    "kerr-live-gpu-resumed".into()
+            let mut resumed_shas = Vec::with_capacity(tonemaps.len());
+            for &tm in &tonemaps {
+                if let Some(sha) = valid_existing_ppm(
+                    &frame_path(dir, tm, &filename),
+                    opts.width,
+                    opts.height,
+                ) {
+                    resumed_shas.push(sha);
                 } else {
-                    "kerr-live-resumed".into()
-                },
-                dims: (opts.width, opts.height),
-                spp: opts.spp,
-                seed: opts.seed,
-                ppm_sha256: sha,
-                red_bits: 0,
-            });
-            continue;
+                    break;
+                }
+            }
+            if resumed_shas.len() == tonemaps.len() {
+                let first_sha = resumed_shas.first().map_or("", String::as_str);
+                println!(
+                    "KERR_LIVE frame={f:04}/{} t={disk_t:.3} SKIP(resume) \
+                     sha256={first_sha}",
+                    opts.frames
+                );
+                let _ = io::stdout().flush();
+                for (ti, (&tm, sha)) in tonemaps.iter().zip(resumed_shas).enumerate() {
+                    let entry = ManifestEntry {
+                        filename: if multi {
+                            format!("{}/{filename}", tonemap_tag(tm))
+                        } else {
+                            filename.clone()
+                        },
+                        mode: if has_gpu {
+                            format!("kerr-live-gpu-resumed-{}", tonemap_tag(tm))
+                        } else {
+                            format!("kerr-live-resumed-{}", tonemap_tag(tm))
+                        },
+                        dims: (opts.width, opts.height),
+                        spp: opts.spp,
+                        seed: opts.seed,
+                        ppm_sha256: sha,
+                        red_bits: 0,
+                    };
+                    if multi && let Some(bucket) = per_tm_entries.get_mut(ti) {
+                        bucket.push(ManifestEntry {
+                            filename: filename.clone(),
+                            ..entry.clone()
+                        });
+                    }
+                    entries.push(entry);
+                }
+                continue;
+            }
         }
 
         // Fixed camera and frame_index=0 lock background stars and shadow RNG.
+        // Trace ONCE on GPU/CPU, then encode all requested tonemaps in memory.
         let mut cfg = make_kerr_cfg(opts, max_steps);
         cfg.frame_index = 0;
         let t0 = Instant::now();
@@ -1617,41 +1712,80 @@ fn run_kerr_live(
         let rem = opts.frames.saturating_sub(f + 1);
         let eta_s = avg_dt * f64::from(rem);
 
-        let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
-        let sha = sha256_hex(&ppm);
         let red_bits = frame.red_channel_sum.to_bits();
+        let mut primary_sha = String::new();
+        for (ti, &tm) in tonemaps.iter().enumerate() {
+            let ppm = encode_display_ppm(&frame, opts.bloom, tm);
+            let sha = sha256_hex(&ppm);
+            if ti == 0 {
+                primary_sha.clone_from(&sha);
+            }
+            if let Some(dir) = &opts.out_dir {
+                write_ppm_file(&frame_path(dir, tm, &filename), &ppm)
+                    .map_err(|e| e.to_string())?;
+            }
+            let entry = ManifestEntry {
+                filename: if multi {
+                    format!("{}/{filename}", tonemap_tag(tm))
+                } else {
+                    filename.clone()
+                },
+                mode: if has_gpu {
+                    format!("kerr-live-gpu-{}", tonemap_tag(tm))
+                } else {
+                    format!("kerr-live-{}", tonemap_tag(tm))
+                },
+                dims: (cfg.width, cfg.height),
+                spp: cfg.spp,
+                seed: cfg.seed,
+                ppm_sha256: sha,
+                red_bits,
+            };
+            if multi && let Some(bucket) = per_tm_entries.get_mut(ti) {
+                bucket.push(ManifestEntry {
+                    filename: filename.clone(),
+                    ..entry.clone()
+                });
+            }
+            entries.push(entry);
+        }
         println!(
             "KERR_LIVE frame={f:04}/{} t={disk_t:.3} dt={dt:.2}s \
-             mrays_s={mrays_s:.2} eta={eta_s:.0}s red_bits=0x{red_bits:016x} \
-             sha256={sha}",
-            opts.frames
+             mrays_s={mrays_s:.2} eta={eta_s:.0}s tonemaps={} \
+             red_bits=0x{red_bits:016x} sha256={primary_sha}",
+            opts.frames,
+            tonemaps.len()
         );
-        if let Some(dir) = &opts.out_dir {
-            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
-        }
-        entries.push(ManifestEntry {
-            filename,
-            mode: if has_gpu {
-                "kerr-live-gpu".into()
-            } else {
-                "kerr-live".into()
-            },
-            dims: (cfg.width, cfg.height),
-            spp: cfg.spp,
-            seed: cfg.seed,
-            ppm_sha256: sha,
-            red_bits,
-        });
+        let _ = io::stdout().flush();
+
         if let Some(dir) = &opts.out_dir
             && (f + 1) % 10 == 0
         {
             write_results_manifest(&dir.join("manifest.txt"), &entries)
                 .map_err(|e| e.to_string())?;
+            if multi {
+                for (&tm, bucket) in tonemaps.iter().zip(&per_tm_entries) {
+                    write_results_manifest(
+                        &dir.join(tonemap_tag(tm)).join("manifest.txt"),
+                        bucket,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
         }
     }
     if let Some(dir) = &opts.out_dir {
         write_results_manifest(&dir.join("manifest.txt"), &entries)
             .map_err(|e| e.to_string())?;
+        if multi {
+            for (&tm, bucket) in tonemaps.iter().zip(&per_tm_entries) {
+                write_results_manifest(
+                    &dir.join(tonemap_tag(tm)).join("manifest.txt"),
+                    bucket,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
     }
     Ok(())
 }
@@ -2681,6 +2815,23 @@ mod tests {
         assert!((k_live.duration - 60.0).abs() < 1.0e-12);
         assert!((k_live.disk_time - 12.5).abs() < 1.0e-12);
         assert_eq!(active_tonemap(&k_live), ToneMapMode::GargantuaOrange);
+
+        let multi = parse_cli(&[
+            "--mode".into(),
+            "kerr-live".into(),
+            "--tonemap".into(),
+            "orange,asinh,aces".into(),
+        ])?
+        .ok_or_else(|| "expected multi-tonemap kerr-live".to_string())?;
+        assert_eq!(multi.tonemap, Some(ToneMapMode::GargantuaOrange));
+        assert_eq!(
+            multi.tonemap_list,
+            vec![
+                ToneMapMode::GargantuaOrange,
+                ToneMapMode::LuptonAsinh,
+                ToneMapMode::AcesFilmic,
+            ]
+        );
         Ok(())
     }
 
