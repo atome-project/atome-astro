@@ -94,6 +94,7 @@ enum Mode {
     Plummer,
     Snapshot,
     Bench,
+    Regrade,
 }
 
 impl Mode {
@@ -115,6 +116,7 @@ impl Mode {
             Self::Plummer => "plummer",
             Self::Snapshot => "snapshot",
             Self::Bench => "bench",
+            Self::Regrade => "regrade",
         }
     }
 
@@ -134,7 +136,8 @@ impl Mode {
             | Self::Hero
             | Self::Imax
             | Self::Snapshot
-            | Self::Bench => GalaxyPreset::IsolatedSpiral,
+            | Self::Bench
+            | Self::Regrade => GalaxyPreset::IsolatedSpiral,
         }
     }
 
@@ -144,7 +147,8 @@ impl Mode {
             | Self::LbvhSphParity
             | Self::LbvhBuildParity
             | Self::VolrtParity
-            | Self::Bench => PARITY_DEFAULT_STEPS,
+            | Self::Bench
+            | Self::Regrade => PARITY_DEFAULT_STEPS,
             Self::Snapshot => 0,
             Self::Spiral
             | Self::GrandDesign
@@ -170,6 +174,8 @@ struct LayerFlags {
     volrt: bool,
     imax: bool,
     dual_tonemap: bool,
+    save_hdr: bool,
+    regrade_all: bool,
 }
 
 /// Backend execution and checkpointing toggles.
@@ -213,6 +219,7 @@ struct CliOptions {
     layers: LayerFlags,
     exec: ExecFlags,
     seed: Option<u64>,
+    in_hdr: Option<PathBuf>,
     out_dir: Option<PathBuf>,
 }
 
@@ -252,9 +259,12 @@ impl Default for CliOptions {
                 volrt: false,
                 imax: false,
                 dual_tonemap: false,
+                save_hdr: false,
+                regrade_all: false,
             },
             exec: ExecFlags::default(),
             seed: None,
+            in_hdr: None,
             out_dir: None,
         }
     }
@@ -320,10 +330,12 @@ fn parse_mode(val: &str) -> Result<Mode, String> {
         "plummer" => Ok(Mode::Plummer),
         "snapshot" => Ok(Mode::Snapshot),
         "bench" => Ok(Mode::Bench),
+        "regrade" => Ok(Mode::Regrade),
         _ => Err(format!(
             "unknown --mode '{val}' (expected \
              parity|lbvh-sph-parity|volrt-parity|spiral|merger|grand-design|\
-             antennae|sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|bench)"
+             antennae|sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|\
+             bench|regrade)"
         )),
     }
 }
@@ -401,15 +413,20 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--tonemap" => {
                 let raw = next_arg(args, &mut i, flag)?;
-                opts.tonemap = match raw.as_str() {
-                    "asinh" => ToneMapMode::LuptonAsinh,
-                    "aces" => ToneMapMode::AcesFilmic,
+                match raw.as_str() {
+                    "asinh" => opts.tonemap = ToneMapMode::LuptonAsinh,
+                    "aces" => opts.tonemap = ToneMapMode::AcesFilmic,
+                    "jwst" => opts.tonemap = ToneMapMode::JwstInfrared,
+                    "bw" => opts.tonemap = ToneMapMode::MonochromeBw,
+                    "orange" => opts.tonemap = ToneMapMode::GargantuaOrange,
+                    "all" => opts.layers.regrade_all = true,
                     _ => {
                         return Err(format!(
-                            "unknown --tonemap '{raw}' (expected asinh|aces)"
+                            "unknown --tonemap '{raw}' \
+                             (expected asinh|aces|jwst|bw|orange|all)"
                         ));
                     }
-                };
+                }
             }
             "--show-dm" => opts.layers.show_dm = true,
             "--no-bg" => opts.layers.no_bg = true,
@@ -417,6 +434,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--volrt" => opts.layers.volrt = true,
             "--imax" => opts.layers.imax = true,
             "--dual-tonemap" => opts.layers.dual_tonemap = true,
+            "--save-hdr" => opts.layers.save_hdr = true,
+            "--in-hdr" => {
+                opts.in_hdr = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
             "--volrt-preset" => {
                 let raw = next_arg(args, &mut i, flag)?;
                 opts.volrt_preset = Some(match raw.as_str() {
@@ -555,7 +576,8 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         | Mode::Merger
         | Mode::Plummer
         | Mode::Snapshot
-        | Mode::Bench => {}
+        | Mode::Bench
+        | Mode::Regrade => {}
     }
     if opts.layers.imax {
         apply_imax_overrides(opts);
@@ -621,16 +643,23 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
     if opts.exposure < 0.0 {
         return Err("--exposure must be non-negative".into());
     }
+    if opts.layers.regrade_all && opts.mode != Mode::Regrade {
+        return Err("--tonemap all is only valid with --mode regrade".into());
+    }
+    if opts.mode == Mode::Regrade && opts.in_hdr.is_none() {
+        return Err("--mode regrade requires --in-hdr <FILE|TILES_DIR>".into());
+    }
     Ok(())
 }
 
 /// Returns concise CLI usage documentation.
 fn usage_text() -> &'static str {
     "Usage: atome-galaxy [--mode parity|spiral|merger|grand-design|antennae|\
-     sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|bench]\n\
+     sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|bench|regrade]\n\
      \x20 [--particles N] [--steps N] [--dt F] [--softening F] [--theta F]\n\
      \x20 [--solver direct|tree|lbvh|sph] [--frames N] [--width N] [--height N]\n\
-     \x20 [--tile-height N] [--tonemap asinh|aces] [--dual-tonemap] [--imax]\n\
+     \x20 [--tile-height N] [--tonemap asinh|aces|jwst|bw|orange|all] [--dual-tonemap]\n\
+     \x20 [--save-hdr] [--in-hdr PATH] [--imax]\n\
      \x20 [--volrt] [--volrt-preset tiny|medium|standard|high]\n\
      \x20 [--cam-dist F] [--cam-el F] [--cam-az F] [--fov F] [--exposure F]\n\
      \x20 [--show-dm] [--no-bg] [--bloom] [--gpu] [--resume]\n\
@@ -998,9 +1027,21 @@ fn prepare_volrt_inputs(
 fn companion_tonemap(tm: ToneMapMode) -> (ToneMapMode, &'static str) {
     match tm {
         ToneMapMode::LuptonAsinh => (ToneMapMode::AcesFilmic, "aces"),
-        ToneMapMode::AcesFilmic | ToneMapMode::GargantuaOrange => {
-            (ToneMapMode::LuptonAsinh, "asinh")
-        }
+        ToneMapMode::AcesFilmic
+        | ToneMapMode::GargantuaOrange
+        | ToneMapMode::JwstInfrared
+        | ToneMapMode::MonochromeBw => (ToneMapMode::LuptonAsinh, "asinh"),
+    }
+}
+
+/// Maps a [`ToneMapMode`] to its short CLI/filename suffix.
+fn tonemap_tag(tm: ToneMapMode) -> &'static str {
+    match tm {
+        ToneMapMode::LuptonAsinh => "asinh",
+        ToneMapMode::AcesFilmic => "aces",
+        ToneMapMode::GargantuaOrange => "orange",
+        ToneMapMode::JwstInfrared => "jwst",
+        ToneMapMode::MonochromeBw => "bw",
     }
 }
 
@@ -1075,6 +1116,20 @@ fn render_and_record_frame(
             render_galaxy_hubble_hdr(state, &cam, ctx.seed)
                 .map_err(|e| format!("render failed: {e}"))?
         };
+        if opts.layers.save_hdr {
+            let hdr_stem = filename.strip_suffix(".ppm").unwrap_or(&filename);
+            let hdr_path = ctx.out_dir.join(format!("{hdr_stem}.hdrf32"));
+            let hdr_bytes = encode_tile_header(
+                hdr.width,
+                hdr.height,
+                0,
+                hdr.height,
+                state.len(),
+                ctx.seed,
+            );
+            save_tile_checkpoint(&hdr_path, &hdr_bytes, &hdr.rgb_f32)?;
+            out_line(&format!("SAVE_HDR file={}", hdr_path.display()));
+        }
         let red = hdr_red_sum(&hdr)?;
         let digest = write_hdr_ppm_p6_streaming_mode(
             &path,
@@ -2474,6 +2529,243 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads a 36-byte `.hdrf32` header supporting galaxy (`ATOMGF33`/`ATOMGF32`)
+/// and black-hole (`ATOMEF32`) checkpoint formats.
+fn parse_hdrf32_header(
+    hdr: &[u8; TILE_HEADER_BYTES],
+) -> Option<(usize, usize, usize, usize, u64)> {
+    let magic = hdr.get(0..8)?;
+    if magic != b"ATOMGF33" && magic != b"ATOMGF32" && magic != b"ATOMEF32" {
+        return None;
+    }
+    let read_u32 = |off: usize| -> Option<usize> {
+        let arr: [u8; 4] = hdr.get(off..off + 4)?.try_into().ok()?;
+        usize::try_from(u32::from_le_bytes(arr)).ok()
+    };
+    let w = read_u32(8)?;
+    let h = read_u32(12)?;
+    let y0 = read_u32(16)?;
+    let th = read_u32(20)?;
+    let sb: [u8; 8] = hdr.get(28..36)?.try_into().ok()?;
+    let seed = u64::from_le_bytes(sb);
+    if w == 0 || h == 0 || th == 0 || y0.saturating_add(th) > h {
+        return None;
+    }
+    Some((w, h, y0, th, seed))
+}
+
+/// Loads one `.hdrf32` file or assembles a directory of `tile_*.hdrf32` strips
+/// into a linear [`HdrImage`] for fast local Mac regrading.
+#[allow(
+    clippy::too_many_lines,
+    reason = "loads single .hdrf32 or assembles tile directory strips"
+)]
+fn load_hdr_any(path: &Path) -> Result<(HdrImage, String, u64), String> {
+    if path.is_dir() {
+        let mut tiles = Vec::new();
+        let rd = fs::read_dir(path)
+            .map_err(|e| format!("read_dir '{}' failed: {e}", path.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("hdrf32") {
+                tiles.push(p);
+            }
+        }
+        tiles.sort();
+        if tiles.is_empty() {
+            return Err(format!("no .hdrf32 tiles found in '{}'", path.display()));
+        }
+        let mut img_opt: Option<HdrImage> = None;
+        let mut seed_out = 0_u64;
+        for tp in &tiles {
+            let file = File::open(tp)
+                .map_err(|e| format!("open '{}' failed: {e}", tp.display()))?;
+            let meta_len = file.metadata().map_err(|e| e.to_string())?.len();
+            let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
+            let mut hdr = [0_u8; TILE_HEADER_BYTES];
+            reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            let (w, h, y0, th, seed) = parse_hdrf32_header(&hdr)
+                .ok_or_else(|| format!("invalid hdrf32 header in '{}'", tp.display()))?;
+            let expected = u64::try_from(
+                TILE_HEADER_BYTES + w.saturating_mul(th).saturating_mul(12),
+            )
+            .unwrap_or(0);
+            if meta_len != expected {
+                return Err(format!(
+                    "size mismatch in '{}': got {meta_len}, expected {expected}",
+                    tp.display()
+                ));
+            }
+            let img = img_opt.get_or_insert_with(|| {
+                seed_out = seed;
+                HdrImage::zeros(w, h)
+            });
+            if img.width != w || img.height != h {
+                return Err(format!("dimension mismatch in '{}'", tp.display()));
+            }
+            let px0 = y0.saturating_mul(w);
+            let px1 = y0.saturating_add(th).saturating_mul(w);
+            let dst = img
+                .rgb_f32
+                .get_mut(px0..px1)
+                .ok_or_else(|| "tile row range out of bounds".to_owned())?;
+            let mut buf = [0_u8; 12];
+            for px in dst.iter_mut() {
+                reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                *px = [
+                    f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+                    f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+                    f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+                ];
+            }
+        }
+        let stem = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| *s != "tiles")
+            .or_else(|| {
+                path.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+            })
+            .unwrap_or("regrade")
+            .to_owned();
+        let img = img_opt.ok_or_else(|| "no valid tiles loaded".to_owned())?;
+        return Ok((img, stem, seed_out));
+    }
+
+    let file =
+        File::open(path).map_err(|e| format!("open '{}' failed: {e}", path.display()))?;
+    let meta_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
+    let mut hdr = [0_u8; TILE_HEADER_BYTES];
+    reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    let (w, _h, _y0, th, seed) = parse_hdrf32_header(&hdr)
+        .ok_or_else(|| format!("invalid hdrf32 header in '{}'", path.display()))?;
+    let expected =
+        u64::try_from(TILE_HEADER_BYTES + w.saturating_mul(th).saturating_mul(12))
+            .unwrap_or(0);
+    if meta_len != expected {
+        return Err(format!(
+            "size mismatch in '{}': got {meta_len}, expected {expected}",
+            path.display()
+        ));
+    }
+    let mut img = HdrImage::zeros(w, th);
+    let mut buf = [0_u8; 12];
+    for px in &mut img.rgb_f32 {
+        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        *px = [
+            f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        ];
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("regrade")
+        .to_owned();
+    Ok((img, stem, seed))
+}
+
+/// Regrades a saved `.hdrf32` file or 18K `tiles/` folder into one or all
+/// tone-mapping looks (`asinh`, `aces`, `jwst`, `bw`, `orange`) in seconds.
+fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
+    let in_path = opts
+        .in_hdr
+        .as_deref()
+        .ok_or_else(|| "--mode regrade requires --in-hdr".to_owned())?;
+    let t0 = Instant::now();
+    let (mut img, stem, seed) = load_hdr_any(in_path)?;
+    if (opts.exposure - 1.0).abs() > 1.0e-12 {
+        let e = atome_astro_rt::ppm::f64_to_f32(opts.exposure);
+        for px in &mut img.rgb_f32 {
+            px[0] *= e;
+            px[1] *= e;
+            px[2] *= e;
+        }
+    }
+    let out_dir = opts.out_dir.clone().unwrap_or_else(|| {
+        in_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create out_dir '{}' failed: {e}", out_dir.display()))?;
+    let bloom = if opts.layers.bloom {
+        DEFAULT_BLOOM_STRENGTH
+    } else {
+        0.0
+    };
+    let modes: Vec<ToneMapMode> = if opts.layers.regrade_all {
+        vec![
+            ToneMapMode::LuptonAsinh,
+            ToneMapMode::AcesFilmic,
+            ToneMapMode::JwstInfrared,
+            ToneMapMode::MonochromeBw,
+        ]
+    } else {
+        vec![opts.tonemap]
+    };
+    let red_bits = hdr_red_sum(&img)?.to_bits();
+    let mut entries = Vec::with_capacity(modes.len() * 2);
+    for tm in modes {
+        let tag = tonemap_tag(tm);
+        let name = format!("{stem}_{tag}.ppm");
+        let sha = write_hdr_ppm_p6_streaming_mode(&out_dir.join(&name), &img, bloom, tm)
+            .map_err(|e| format!("write '{name}' failed: {e}"))?;
+        out_line(&format!(
+            "REGRADE mode={tag} file={name} dims={}x{} sha256={sha}",
+            img.width, img.height
+        ));
+        entries.push(ManifestEntry {
+            filename: name,
+            mode: format!("regrade-{tag}"),
+            dims: (img.width, img.height),
+            spp: 1,
+            seed,
+            ppm_sha256: sha,
+            red_bits,
+        });
+        if img.width > 4_096 {
+            let prev = format!("{stem}_{tag}_preview_4k.ppm");
+            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+                &out_dir.join(&prev),
+                &img,
+                bloom,
+                4_096,
+                tm,
+            )
+            .map_err(|e| format!("write preview '{prev}' failed: {e}"))?;
+            out_line(&format!(
+                "REGRADE_PREVIEW mode={tag} file={prev} dims={pw}x{ph} sha256={psha}"
+            ));
+            entries.push(ManifestEntry {
+                filename: prev,
+                mode: format!("regrade-{tag}-preview"),
+                dims: (pw, ph),
+                spp: 1,
+                seed,
+                ppm_sha256: psha,
+                red_bits,
+            });
+        }
+    }
+    write_results_manifest(&out_dir.join("manifest_regrade.txt"), &entries)
+        .map_err(|e| format!("write manifest failed: {e}"))?;
+    out_line(&format!(
+        "done mode=regrade dims={}x{} elapsed_s={:.2} out={}",
+        img.width,
+        img.height,
+        t0.elapsed().as_secs_f64(),
+        out_dir.display()
+    ));
+    Ok(())
+}
+
 /// Binary entry point returning structured exit codes.
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -2490,6 +2782,7 @@ fn main() -> ExitCode {
         Mode::LbvhBuildParity => run_lbvh_build_parity(),
         Mode::VolrtParity => run_volrt_parity(),
         Mode::Bench => run_galaxy_bench_mode(&opts),
+        Mode::Regrade => run_regrade_mode(&opts),
         Mode::Imax | Mode::MergerImax => run_imax_mode(&opts),
         Mode::Spiral
         | Mode::Merger
@@ -2615,6 +2908,37 @@ mod tests {
         assert_eq!(mimax.tile_height, Some(256));
         assert_eq!(mimax.tonemap, ToneMapMode::AcesFilmic);
         assert!(mimax.layers.dual_tonemap);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_jwst_bw_and_regrade_flags() -> Result<(), String> {
+        let jwst = parse_args(&args(&[
+            "--mode",
+            "grand-design",
+            "--tonemap",
+            "jwst",
+            "--save-hdr",
+        ]))?;
+        assert_eq!(jwst.tonemap, ToneMapMode::JwstInfrared);
+        assert!(jwst.layers.save_hdr);
+
+        let bw = parse_args(&args(&["--mode", "sombrero", "--tonemap", "bw"]))?;
+        assert_eq!(bw.tonemap, ToneMapMode::MonochromeBw);
+
+        let reg = parse_args(&args(&[
+            "--mode",
+            "regrade",
+            "--in-hdr",
+            "/tmp/fake.hdrf32",
+            "--tonemap",
+            "all",
+            "--bloom",
+        ]))?;
+        assert_eq!(reg.mode, Mode::Regrade);
+        assert!(reg.layers.regrade_all);
+        assert!(reg.layers.bloom);
+        assert_eq!(reg.in_hdr, Some(PathBuf::from("/tmp/fake.hdrf32")));
         Ok(())
     }
 

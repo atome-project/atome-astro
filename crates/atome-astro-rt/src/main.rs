@@ -333,9 +333,11 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "asinh" => ToneMapMode::LuptonAsinh,
                 "aces" => ToneMapMode::AcesFilmic,
                 "orange" => ToneMapMode::GargantuaOrange,
+                "jwst" => ToneMapMode::JwstInfrared,
+                "bw" => ToneMapMode::MonochromeBw,
                 _ => {
                     return Err(format!(
-                        "unknown --tonemap '{val}' (expected asinh|aces|orange)"
+                        "unknown --tonemap '{val}' (expected asinh|aces|orange|jwst|bw)"
                     ));
                 }
             });
@@ -467,7 +469,7 @@ fn print_usage() {
     );
     println!(
         "                   [--spin F] [--duration T] [--disk-time T] \
-         [--t-peak K] [--tonemap asinh|aces|orange] [--out-dir DIR]"
+         [--t-peak K] [--tonemap asinh|aces|orange|jwst|bw] [--out-dir DIR]"
     );
     println!(
         "                   [--slow-light] [--flare] [--flare-radius F] \

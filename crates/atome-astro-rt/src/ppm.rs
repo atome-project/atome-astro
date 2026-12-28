@@ -28,6 +28,11 @@ pub enum ToneMapMode {
     /// Warm clamped Gargantua orange-gold regrade (Planck temperature inversion
     /// into the pre-blue-tail ramp, soft highlight compression, and ACES).
     GargantuaOrange,
+    /// JWST `NIRCam` + MIRI false-color infrared palette (fiery copper-amber PAH
+    /// dust & H-alpha filaments, electric ice-cyan OB clusters, velvet black).
+    JwstInfrared,
+    /// High-contrast astronomical silver-gelatin monochrome plate (`R == G == B`).
+    MonochromeBw,
 }
 
 /// Narrow isolated `f64 -> f32` cast for compact linear HDR storage.
@@ -529,6 +534,10 @@ pub fn tonemap_rgb_u8_mode(rgb: [f64; 3], mode: ToneMapMode) -> [u8; 3] {
         ToneMapMode::AcesFilmic => tonemap_rgb_u8(rgb),
         ToneMapMode::LuptonAsinh => tonemap_lupton_asinh_u8(rgb),
         ToneMapMode::GargantuaOrange => tonemap_rgb_u8(regrade_gargantua_orange_rgb(rgb)),
+        ToneMapMode::JwstInfrared => {
+            tonemap_lupton_asinh_u8(regrade_jwst_infrared_rgb(rgb))
+        }
+        ToneMapMode::MonochromeBw => tonemap_monochrome_bw_u8(rgb),
     }
 }
 
@@ -714,10 +723,12 @@ pub fn regrade_gargantua_orange_rgb(rgb: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Regrades a full [`HdrImage`] into the warm clamped Gargantua orange-gold
-/// linear HDR space so downstream pyramid bloom glows molten gold-orange.
+/// Applies a linear-HDR pixel regrade across `img` in parallel (`std::thread::scope`).
 #[must_use]
-fn regrade_hdr_gargantua_orange(img: &HdrImage) -> HdrImage {
+fn regrade_hdr_parallel<F>(img: &HdrImage, f: F) -> HdrImage
+where
+    F: Fn([f64; 3]) -> [f64; 3] + Sync,
+{
     let mut rgb_f32 = vec![[0.0_f32; 3]; img.rgb_f32.len()];
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -731,13 +742,11 @@ fn regrade_hdr_gargantua_orange(img: &HdrImage) -> HdrImage {
                     .rgb_f32
                     .get(start..start + dst_slice.len())
                     .unwrap_or(&[]);
+                let f_ref = &f;
                 s.spawn(move || {
                     for (dst, &px) in dst_slice.iter_mut().zip(src_slice) {
-                        let rg = regrade_gargantua_orange_rgb([
-                            f64::from(px[0]),
-                            f64::from(px[1]),
-                            f64::from(px[2]),
-                        ]);
+                        let rg =
+                            f_ref([f64::from(px[0]), f64::from(px[1]), f64::from(px[2])]);
                         *dst = [f64_to_f32(rg[0]), f64_to_f32(rg[1]), f64_to_f32(rg[2])];
                     }
                 });
@@ -745,11 +754,7 @@ fn regrade_hdr_gargantua_orange(img: &HdrImage) -> HdrImage {
         });
     } else {
         for (dst, &px) in rgb_f32.iter_mut().zip(&img.rgb_f32) {
-            let rg = regrade_gargantua_orange_rgb([
-                f64::from(px[0]),
-                f64::from(px[1]),
-                f64::from(px[2]),
-            ]);
+            let rg = f([f64::from(px[0]), f64::from(px[1]), f64::from(px[2])]);
             *dst = [f64_to_f32(rg[0]), f64_to_f32(rg[1]), f64_to_f32(rg[2])];
         }
     }
@@ -758,6 +763,118 @@ fn regrade_hdr_gargantua_orange(img: &HdrImage) -> HdrImage {
         height: img.height,
         rgb_f32,
     }
+}
+
+/// Regrades a linear HDR RGB pixel into the JWST `NIRCam` + MIRI false-color
+/// infrared palette: fiery copper-amber/crimson-gold dust & H-alpha filaments,
+/// piercing ice-cyan OB clusters, champagne core, and deep velvet-black sky.
+#[inline]
+#[must_use]
+pub fn regrade_jwst_infrared_rgb(rgb: [f64; 3]) -> [f64; 3] {
+    let r = if rgb[0] > 0.0 && rgb[0].is_finite() {
+        rgb[0]
+    } else {
+        0.0
+    };
+    let g = if rgb[1] > 0.0 && rgb[1].is_finite() {
+        rgb[1]
+    } else {
+        0.0
+    };
+    let b = if rgb[2] > 0.0 && rgb[2].is_finite() {
+        rgb[2]
+    } else {
+        0.0
+    };
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum <= 1.0e-12 {
+        return [0.0, 0.0, 0.0];
+    }
+    let w_sig = smoothstep_f64(0.0018, 0.022, lum);
+    let inv_w = 1.0 - w_sig;
+    let warmth = ((r - 0.85 * b) / (r + b + 1.0e-9)).clamp(-1.0, 1.0);
+    let t_warm = smoothstep_f64(-0.06, 0.42, warmth);
+    let t_cool = smoothstep_f64(0.06, -0.38, warmth);
+    let t_mid = (1.0 - t_warm - t_cool).max(0.0);
+    let (wr, wg, wb) = if r > 1.35 * g {
+        (1.92, 0.54, 0.12)
+    } else {
+        (1.82, 0.64, 0.10)
+    };
+    let pr = t_warm * wr + t_mid * 1.10 + t_cool * 0.36;
+    let pg = t_warm * wg + t_mid * 1.02 + t_cool * 0.90;
+    let pb = t_warm * wb + t_mid * 0.94 + t_cool * 1.56;
+    let y_pal = 0.2126 * pr + 0.7152 * pg + 0.0722 * pb;
+    let scale = (lum * (1.18 + 0.24 * t_warm)) / (y_pal + 1.0e-12);
+    [
+        pr * scale * w_sig + r * 0.38 * inv_w,
+        pg * scale * w_sig + g * 0.48 * inv_w,
+        pb * scale * w_sig + b * 0.72 * inv_w,
+    ]
+}
+
+/// Converts a linear HDR RGB pixel into neutral astronomical monochrome
+/// luminance with a darkroom shadow toe (pre-bloom pass for `MonochromeBw`).
+#[inline]
+#[must_use]
+pub fn regrade_monochrome_bw_rgb(rgb: [f64; 3]) -> [f64; 3] {
+    let r = if rgb[0] > 0.0 && rgb[0].is_finite() {
+        rgb[0]
+    } else {
+        0.0
+    };
+    let g = if rgb[1] > 0.0 && rgb[1].is_finite() {
+        rgb[1]
+    } else {
+        0.0
+    };
+    let b = if rgb[2] > 0.0 && rgb[2].is_finite() {
+        rgb[2]
+    } else {
+        0.0
+    };
+    let y = 0.28 * r + 0.50 * g + 0.22 * b;
+    let y_clean = y * (0.20 + 0.80 * smoothstep_f64(0.0012, 0.015, y));
+    [y_clean, y_clean, y_clean]
+}
+
+/// Tone-maps a linear HDR pixel into high-contrast astronomical silver-gelatin
+/// monochrome `[u, u, u]` with an `asinh` + subtle S-curve stretch.
+#[inline]
+#[must_use]
+pub fn tonemap_monochrome_bw_u8(rgb: [f64; 3]) -> [u8; 3] {
+    let r = if rgb[0] > 0.0 && rgb[0].is_finite() {
+        rgb[0]
+    } else {
+        0.0
+    };
+    let g = if rgb[1] > 0.0 && rgb[1].is_finite() {
+        rgb[1]
+    } else {
+        0.0
+    };
+    let b = if rgb[2] > 0.0 && rgb[2].is_finite() {
+        rgb[2]
+    } else {
+        0.0
+    };
+    let y = (0.28 * r + 0.50 * g + 0.22 * b).max(0.0);
+    if y <= 1.0e-12 {
+        return [0, 0, 0];
+    }
+    let z = 5.4 * y;
+    let m = (0.168 * (z + (z * z + 1.0).sqrt()).ln()).clamp(0.0, 1.0);
+    let sc = m * m * (3.0 - 2.0 * m);
+    let v = (0.72 * m + 0.28 * sc).sqrt();
+    let u = unit_f64_to_u8(v);
+    [u, u, u]
+}
+
+/// Regrades a full [`HdrImage`] into the warm clamped Gargantua orange-gold
+/// linear HDR space so downstream pyramid bloom glows molten gold-orange.
+#[must_use]
+fn regrade_hdr_gargantua_orange(img: &HdrImage) -> HdrImage {
+    regrade_hdr_parallel(img, regrade_gargantua_orange_rgb)
 }
 
 /// Lupton et al. (2004) astronomical HDR `asinh` stretch preserving true
@@ -824,14 +941,29 @@ pub fn encode_ppm_p6_with_mode(
     bloom_strength: f64,
     mode: ToneMapMode,
 ) -> Vec<u8> {
-    let (hdr_opt, out_mode) = if mode == ToneMapMode::GargantuaOrange {
-        let raw = HdrImage::from_frame_buffer(frame);
-        (
-            Some(regrade_hdr_gargantua_orange(&raw)),
-            ToneMapMode::AcesFilmic,
-        )
-    } else {
-        (None, mode)
+    let (hdr_opt, out_mode) = match mode {
+        ToneMapMode::GargantuaOrange => {
+            let raw = HdrImage::from_frame_buffer(frame);
+            (
+                Some(regrade_hdr_gargantua_orange(&raw)),
+                ToneMapMode::AcesFilmic,
+            )
+        }
+        ToneMapMode::JwstInfrared => {
+            let raw = HdrImage::from_frame_buffer(frame);
+            (
+                Some(regrade_hdr_parallel(&raw, regrade_jwst_infrared_rgb)),
+                ToneMapMode::LuptonAsinh,
+            )
+        }
+        ToneMapMode::MonochromeBw => {
+            let raw = HdrImage::from_frame_buffer(frame);
+            (
+                Some(regrade_hdr_parallel(&raw, regrade_monochrome_bw_rgb)),
+                ToneMapMode::MonochromeBw,
+            )
+        }
+        ToneMapMode::AcesFilmic | ToneMapMode::LuptonAsinh => (None, mode),
     };
     let use_bloom = bloom_strength.is_finite()
         && bloom_strength > 0.0
@@ -919,15 +1051,47 @@ pub fn write_hdr_ppm_p6_streaming_mode(
     bloom_strength: f64,
     mode: ToneMapMode,
 ) -> io::Result<String> {
-    if mode == ToneMapMode::GargantuaOrange {
-        let warm = regrade_hdr_gargantua_orange(img);
-        return write_hdr_ppm_p6_streaming_mode(
-            path,
-            &warm,
-            bloom_strength,
-            ToneMapMode::AcesFilmic,
-        );
+    match mode {
+        ToneMapMode::GargantuaOrange => {
+            let warm = regrade_hdr_gargantua_orange(img);
+            write_hdr_ppm_p6_streaming_inner(
+                path,
+                &warm,
+                bloom_strength,
+                ToneMapMode::AcesFilmic,
+            )
+        }
+        ToneMapMode::JwstInfrared => {
+            let jwst = regrade_hdr_parallel(img, regrade_jwst_infrared_rgb);
+            write_hdr_ppm_p6_streaming_inner(
+                path,
+                &jwst,
+                bloom_strength,
+                ToneMapMode::LuptonAsinh,
+            )
+        }
+        ToneMapMode::MonochromeBw => {
+            let mono = regrade_hdr_parallel(img, regrade_monochrome_bw_rgb);
+            write_hdr_ppm_p6_streaming_inner(
+                path,
+                &mono,
+                bloom_strength,
+                ToneMapMode::MonochromeBw,
+            )
+        }
+        ToneMapMode::AcesFilmic | ToneMapMode::LuptonAsinh => {
+            write_hdr_ppm_p6_streaming_inner(path, img, bloom_strength, mode)
+        }
     }
+}
+
+/// Non-recursive streaming PPM writer after any pre-bloom linear regrade.
+fn write_hdr_ppm_p6_streaming_inner(
+    path: &Path,
+    img: &HdrImage,
+    bloom_strength: f64,
+    mode: ToneMapMode,
+) -> io::Result<String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1335,5 +1499,40 @@ mod tests {
             max_err_k = max_err_k.max((fast - ref_t).abs());
         }
         assert!(max_err_k < 2.0, "max_err_k={max_err_k}");
+    }
+
+    #[test]
+    fn jwst_infrared_separates_warm_copper_and_cool_ice_cyan() {
+        let warm = regrade_jwst_infrared_rgb([1.4, 0.35, 0.20]);
+        assert!(
+            warm[0] > warm[1] && warm[1] > warm[2],
+            "expected fiery copper-amber for warm/H-alpha input, got {warm:?}"
+        );
+        let cool = regrade_jwst_infrared_rgb([0.22, 0.45, 1.35]);
+        assert!(
+            cool[2] > cool[1] && cool[1] > cool[0],
+            "expected ice-cyan for OB-blue input, got {cool:?}"
+        );
+        let bad = regrade_jwst_infrared_rgb([f64::NAN, -1.0, 0.0]);
+        assert!(bad.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    #[test]
+    fn monochrome_bw_is_strictly_neutral_and_monotonic() {
+        let mut prev = 0_u8;
+        for &l in &[0.0_f64, 0.01, 0.1, 0.5, 2.0, 10.0] {
+            let px =
+                tonemap_rgb_u8_mode([l * 1.2, l, l * 0.7], ToneMapMode::MonochromeBw);
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert!(
+                px[0] >= prev,
+                "non-monotonic B&W at l={l}: {prev} -> {}",
+                px[0]
+            );
+            prev = px[0];
+        }
+        let bad = tonemap_monochrome_bw_u8([f64::NAN, f64::INFINITY, -0.5]);
+        assert_eq!(bad, [0, 0, 0]);
     }
 }
