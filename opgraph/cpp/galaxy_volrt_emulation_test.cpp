@@ -113,7 +113,7 @@ uint32_t floor_clamped_u32(const f64 val)
 struct FlatTree {
     uint32_t              n{0U}, n_nodes{0U};
     std::vector<uint64_t> sorted_codes;
-    std::vector<uint32_t> sorted_indices, left, right, skip, ls, lc;
+    std::vector<uint32_t> sorted_indices, left, right, skip, ls, lc, has_gas;
     std::vector<f64>      minx, miny, minz, maxx, maxy, maxz, maxh;
 };
 
@@ -186,6 +186,7 @@ FlatTree build_tree(const std::vector<f64>& x, const std::vector<f64>& y,
     t.skip.assign(t.n_nodes, kEmpty);
     t.ls.assign(t.n_nodes, 0U);
     t.lc.assign(t.n_nodes, 0U);
+    t.has_gas.assign(t.n_nodes, 1U);
     t.minx.assign(t.n_nodes, 0.0); t.miny.assign(t.n_nodes, 0.0);
     t.minz.assign(t.n_nodes, 0.0); t.maxx.assign(t.n_nodes, 0.0);
     t.maxy.assign(t.n_nodes, 0.0); t.maxz.assign(t.n_nodes, 0.0);
@@ -280,14 +281,28 @@ VolrtBits run_parity(const bool reversed_cta)
     std::vector<f64> prs(n_gas, 0.0), cs(n_gas, 0.0);
     std::vector<f64> dust(n_gas, 0.2), sfr(n_gas, 0.0);
 
+    std::vector<uint32_t> gas_order(n_gas, 0U);
+    for (uint32_t i = 0U; i < n_gas; ++i) {
+        gas_order[i] = i;
+    }
+    for (int u = static_cast<int>(tree.n_nodes) - 1; u >= 0; --u) {
+        const auto ui = static_cast<uint32_t>(u);
+        if (tree.lc[ui] > 0U) {
+            const uint32_t j = tree.sorted_indices[tree.ls[ui]];
+            tree.has_gas[ui] = (kind[j] == 3U) ? 1U : 0U;
+        } else {
+            tree.has_gas[ui] =
+                tree.has_gas[tree.left[ui]] | tree.has_gas[tree.right[ui]];
+        }
+    }
     std::vector<unsigned> sched1{0U};
     atome_astro_shim::launch_permuted_1d(sched1, 1U, 256U, [&] {
         galaxy_sph_density_h(
-            gas_idx.data(), x.data(), y.data(), z.data(),
+            gas_idx.data(), gas_order.data(), x.data(), y.data(), z.data(),
             vx.data(), vy.data(), vz.data(), mass.data(), kind.data(),
             rho.data(), h_s.data(), u_int.data(), div_v.data(),
             curl_v.data(), bal.data(), prs.data(), cs.data(),
-            tree.left.data(), tree.skip.data(),
+            tree.left.data(), tree.skip.data(), tree.has_gas.data(),
             tree.minx.data(), tree.miny.data(), tree.minz.data(),
             tree.maxx.data(), tree.maxy.data(), tree.maxz.data(),
             tree.ls.data(), tree.lc.data(), tree.sorted_indices.data(),
@@ -329,9 +344,14 @@ VolrtBits run_parity(const bool reversed_cta)
     });
 
     std::vector<f64> block_sig(1U, 0.0);
+    std::vector<uint32_t> occ_mask(1U, 0U);
     atome_astro_shim::launch_permuted_1d(sched1, 1U, 256U, [&] {
         galaxy_volrt_majorant(kappa.data(), block_sig.data(),
                               gx, gy, gz, 1U, 1U, 1U);
+    });
+    atome_astro_shim::launch_permuted_1d(sched1, 1U, 256U, [&] {
+        galaxy_volrt_occ_mask(kappa.data(), jr.data(), jg.data(), jb.data(),
+                              occ_mask.data(), gx, gy, gz, 1U, 1U, 1U);
     });
 
     f64 ox = 0.0, oy = 0.0, oz = -8.0, dx = 0.0, dy = 0.0, dz = 1.0;
@@ -377,13 +397,43 @@ VolrtBits run_parity(const bool reversed_cta)
     std::vector<f64> otr(rpx, 0.0), otg(rpx, 0.0), otb(rpx, 0.0);
     atome_astro_shim::launch_permuted_1d(sched1, 1U, 256U, [&] {
         galaxy_volrt_render_nested(
-            kappa.data(), jr.data(), jg.data(), jb.data(),
-            kappa.data(), jr.data(), jg.data(), jb.data(),
+            kappa.data(), jr.data(), jg.data(), jb.data(), occ_mask.data(),
+            kappa.data(), jr.data(), jg.data(), jb.data(), occ_mask.data(),
             cam_f64, grid_f64, grid_u32,
             or_.data(), og.data(), ob.data(),
             otr.data(), otg.data(), otb.data(),
             rw, rh, 0U, rh, seed);
     });
+    // Smoke-verify GPU deep-field sky + perimeter spikes + packed f32 output.
+    std::vector<uint32_t> rgb_u32(rpx * 3U, 0U);
+    atome_astro_shim::launch_permuted_1d(sched1, 1U, 256U, [&] {
+        galaxy_volrt_composite_sky_f32(
+            or_.data(), og.data(), ob.data(),
+            otr.data(), otg.data(), otb.data(),
+            cam_f64, rgb_u32.data(), rw, rh, 0U, rh, 1U, 0.75, seed);
+    });
+    f64 sky_sum = 0.0;
+    for (uint32_t u : rgb_u32) {
+        sky_sum += static_cast<f64>(bits_to_f32_local(u));
+    }
+    if (!(sky_sum > 0.0) || !std::isfinite(sky_sum)) {
+        std::fprintf(stderr, "FAIL: composite_sky_f32 invalid output\n");
+        std::exit(1);
+    }
+    // Smoke-verify GPU per-particle dust optical depth.
+    std::vector<f64> star_tau(n, 0.0);
+    atome_astro_shim::launch_permuted_1d(sched1, 1U, 256U, [&] {
+        galaxy_volrt_star_attenuate(
+            x.data(), y.data(), z.data(), kind.data(),
+            kappa.data(), kappa.data(), grid_f64, grid_u32,
+            ex, ey, ez, star_tau.data(), n);
+    });
+    for (f64 tv : star_tau) {
+        if (!std::isfinite(tv) || tv < 0.0 || tv > 16.0) {
+            std::fprintf(stderr, "FAIL: star_attenuate out of range\n");
+            std::exit(1);
+        }
+    }
     f64 nested_sum = 0.0;
     for (uint32_t i = 0U; i < rpx; ++i) {
         nested_sum += or_[i] + og[i] + ob[i];

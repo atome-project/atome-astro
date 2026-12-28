@@ -1207,10 +1207,11 @@ fn render_volrt_full_frame(
             .volrt_renderer
             .as_ref()
             .ok_or_else(|| "missing VolRT renderer".to_string())?;
-        let (scene, dep_t) = atome_astro_galaxy::gpu::GpuVolrtScene::upload_and_deposit(
-            &gpu.rt, renderer, state, gas, tree, preset,
-        )
-        .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
+        let (mut scene, dep_t) =
+            atome_astro_galaxy::gpu::GpuVolrtScene::upload_and_deposit(
+                &gpu.rt, renderer, state, gas, tree, preset,
+            )
+            .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
         let (img, ren_ms) = scene
             .render_tile(&gpu.rt, renderer, state, gas, cam, 0, cam.height, seed)
             .map_err(|e| format!("GPU VolRT render failed: {e}"))?;
@@ -1561,7 +1562,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         None
     };
     #[cfg(feature = "cuda")]
-    let gpu_volrt_scene = if opts.layers.volrt && opts.exec.gpu {
+    let mut gpu_volrt_scene = if opts.layers.volrt && opts.exec.gpu {
         let preset = resolve_volrt_preset(opts);
         let tree = prepare_volrt_inputs(&state, &mut gas)?;
         if let Some(gpu) = gpu_session.as_mut() {
@@ -1617,7 +1618,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         } else {
             #[cfg(feature = "cuda")]
             if let (Some(sc), Some(gpu)) =
-                (gpu_volrt_scene.as_ref(), gpu_session.as_ref())
+                (gpu_volrt_scene.as_mut(), gpu_session.as_ref())
                 && let Some(renderer) = gpu.volrt_renderer.as_ref()
             {
                 let (im, _ms) = sc
@@ -2384,7 +2385,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             let steps = 5_u32;
             let mut s = make_spiral(n)?;
             let tim = runner
-                .step_lbvh_n(&rt, &mut s, &params, steps)
+                .step_lbvh_n_timed(&rt, &mut s, &params, steps, true)
                 .map_err(|e| e.to_string())?;
             let st = f64::from(steps);
             record(
@@ -2411,7 +2412,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             let mut s = make_spiral(n)?;
             let mut g = init_gas_state(&s);
             let tim = runner
-                .step_sph_n(&rt, &mut s, &mut g, &params, &sph_p, steps)
+                .step_sph_n_timed(&rt, &mut s, &mut g, &params, &sph_p, steps, true)
                 .map_err(|e| e.to_string())?;
             let st = f64::from(steps);
             record(
@@ -2455,9 +2456,33 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             ("volrt_standard_1080p", VolRtGridPreset::Standard),
             ("volrt_high_1080p", VolRtGridPreset::High),
         ] {
-            let (sc, dep) =
+            let (mut sc, dep) =
                 GpuVolrtScene::upload_and_deposit(&rt, &vren, &s, &g, &tree, preset)
                     .map_err(|e| e.to_string())?;
+            if preset == VolRtGridPreset::Standard {
+                let (_ri, _rt, raw_ms) = sc
+                    .render_tile_raw(&rt, &vren, &cam_v, 0, cam_v.height, seed)
+                    .map_err(|e| e.to_string())?;
+                record(
+                    &mut rows,
+                    GalBenchRow {
+                        name: "volrt_standard_raw_1080p",
+                        backend: "gpu",
+                        n_particles: n_v,
+                        steps: 1,
+                        wall_ms: dep.total_ms + raw_ms,
+                        ms_per_step: raw_ms,
+                        lbvh_ms: 0.0,
+                        grav_ms: 0.0,
+                        dens_ms: dep.deposit_ms,
+                        force_ms: dep.majorant_ms,
+                        cool_ms: 0.0,
+                        throughput: (1_920.0 * 1_080.0 / 1.0e6)
+                            / (raw_ms / 1_000.0).max(1.0e-6),
+                        unit: "mrays/s",
+                    },
+                );
+            }
             let (_im, ren_ms) = sc
                 .render_tile(&rt, &vren, &s, &g, &cam_v, 0, cam_v.height, seed)
                 .map_err(|e| e.to_string())?;

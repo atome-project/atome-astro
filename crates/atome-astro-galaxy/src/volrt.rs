@@ -155,6 +155,8 @@ pub struct VoxelGrid {
     pub j_emit_b: Vec<f32>,
     /// Per-`8x8x8`-block chromatic majorant `>= CCM_MAX * max(kappa_dust)`.
     pub block_sigma_max: Vec<f64>,
+    /// 1-voxel-padded `8x8x8` block occupancy mask (`1` if any channel `> 0`).
+    pub block_occ: Vec<u32>,
     /// Global chromatic majorant across the entire grid.
     pub global_sigma_max: f64,
 }
@@ -204,6 +206,7 @@ impl VoxelGrid {
             j_emit_g: vec![0.0; n],
             j_emit_b: vec![0.0; n],
             block_sigma_max: vec![MAJORANT_FLOOR; nb],
+            block_occ: vec![0; nb],
             global_sigma_max: MAJORANT_FLOOR,
         })
     }
@@ -216,6 +219,7 @@ impl VoxelGrid {
         self.j_emit_g.fill(0.0);
         self.j_emit_b.fill(0.0);
         self.block_sigma_max.fill(MAJORANT_FLOOR);
+        self.block_occ.fill(0);
         self.global_sigma_max = MAJORANT_FLOOR;
     }
 
@@ -828,9 +832,7 @@ pub fn deposit_to_single_grid(
                     let q = r2.sqrt() / r_eff;
                     let omq = 1.0 - q;
                     let inv_norm = match kind {
-                        Some(ParticleKind::GasNebula) => {
-                            k_norm / (r_eff * r_eff * r_eff)
-                        }
+                        Some(ParticleKind::GasNebula) => k_norm / (r_eff * r_eff * r_eff),
                         Some(ParticleKind::Bulge) => inv_norm_bulge,
                         _ => inv_norm_star,
                     };
@@ -863,8 +865,8 @@ pub fn deposit_to_single_grid(
                                 let q_ha = q / 0.55;
                                 let omq_ha = 1.0 - q_ha;
                                 let r_ha = 0.55 * r_eff;
-                                let w_ha = (omq_ha * omq_ha)
-                                    * (k_norm / (r_ha * r_ha * r_ha));
+                                let w_ha =
+                                    (omq_ha * omq_ha) * (k_norm / (r_ha * r_ha * r_ha));
                                 let e_ha = 22.0 * m * h_act * w_ha;
                                 jr += e_ha * 1.00;
                                 jg += e_ha * 0.16;
@@ -962,6 +964,7 @@ pub fn compute_voxel_majorants(grid: &mut VoxelGrid) {
     let [bx_n, by_n, bz_n] = grid.block_dims;
     let mut g_max = MAJORANT_FLOOR;
     grid.block_sigma_max.fill(MAJORANT_FLOOR);
+    grid.block_occ.fill(0);
 
     for vz in 0..nz {
         let bz = vz / MAJORANT_BLOCK;
@@ -982,6 +985,30 @@ pub fn compute_voxel_majorants(grid: &mut VoxelGrid) {
                 }
                 if maj > g_max {
                     g_max = maj;
+                }
+                let jr = grid.j_emit_r.get(flat).copied().unwrap_or(0.0);
+                let jg = grid.j_emit_g.get(flat).copied().unwrap_or(0.0);
+                let jb = grid.j_emit_b.get(flat).copied().unwrap_or(0.0);
+                if k > 0.0 || jr > 0.0 || jg > 0.0 || jb > 0.0 {
+                    // Mark this block and any neighbor block whose 1-voxel pad covers us.
+                    let bz_lo = vz.saturating_sub(1) / MAJORANT_BLOCK;
+                    let bz_hi = ((vz + 1).min(nz - 1)) / MAJORANT_BLOCK;
+                    let by_lo = vy.saturating_sub(1) / MAJORANT_BLOCK;
+                    let by_hi = ((vy + 1).min(ny - 1)) / MAJORANT_BLOCK;
+                    let bx_lo = vx.saturating_sub(1) / MAJORANT_BLOCK;
+                    let bx_hi = ((vx + 1).min(nx - 1)) / MAJORANT_BLOCK;
+                    for nbz in bz_lo..=bz_hi {
+                        for nby in by_lo..=by_hi {
+                            for nbx in bx_lo..=bx_hi {
+                                if let Some(bi) =
+                                    voxel_to_flat(nbx, nby, nbz, bx_n, by_n, bz_n)
+                                    && let Some(occ) = grid.block_occ.get_mut(bi)
+                                {
+                                    *occ = 1;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1234,10 +1261,90 @@ pub fn beer_lambert(tau: f64) -> f64 {
     (-tau).exp()
 }
 
+/// Computes `(block_coords, occ_flag)` for world position `pos` on `grid`.
+#[inline]
+#[must_use]
+fn pos_block_occ(grid: &VoxelGrid, pos: [f64; 3]) -> ([usize; 3], u32) {
+    let axis = |p: f64, c: f64, h: f64, d: usize| -> usize {
+        let rel = (p - c) / h;
+        #[allow(
+            clippy::manual_midpoint,
+            reason = "matches galaxy_volrt.cu 0.5 * (rel + 1.0) bit-for-bit"
+        )]
+        let frac = 0.5 * (rel + 1.0) * usize_to_f64(d);
+        floor_idx(frac, d.saturating_sub(1)) / MAJORANT_BLOCK
+    };
+    let bc = [
+        axis(pos[0], grid.center[0], grid.half_extents[0], grid.dims[0]),
+        axis(pos[1], grid.center[1], grid.half_extents[1], grid.dims[1]),
+        axis(pos[2], grid.center[2], grid.half_extents[2], grid.dims[2]),
+    ];
+    let occ = voxel_to_flat(
+        bc[0],
+        bc[1],
+        bc[2],
+        grid.block_dims[0],
+        grid.block_dims[1],
+        grid.block_dims[2],
+    )
+    .and_then(|bi| grid.block_occ.get(bi).copied())
+    .unwrap_or(1);
+    (bc, occ)
+}
+
+/// Computes positive ray distance to exit `8x8x8` block `bc` of `grid`.
+#[inline]
+#[must_use]
+fn block_exit_dt(grid: &VoxelGrid, bc: [usize; 3], pos: [f64; 3], dir: [f64; 3]) -> f64 {
+    let axis = |p: f64, d: f64, c: f64, h: f64, n: usize, b: usize| -> f64 {
+        if d.abs() < 1.0e-15 {
+            return 1.0e300_f64;
+        }
+        let vs = (2.0 * h) / usize_to_f64(n);
+        let idx = if d > 0.0 {
+            ((b + 1) * MAJORANT_BLOCK).min(n)
+        } else {
+            b * MAJORANT_BLOCK
+        };
+        let plane = (c - h) + usize_to_f64(idx) * vs;
+        let dt = (plane - p) / d;
+        if dt > 0.0 { dt } else { 1.0e300_f64 }
+    };
+    let dx = axis(
+        pos[0],
+        dir[0],
+        grid.center[0],
+        grid.half_extents[0],
+        grid.dims[0],
+        bc[0],
+    );
+    let dy = axis(
+        pos[1],
+        dir[1],
+        grid.center[1],
+        grid.half_extents[1],
+        grid.dims[1],
+        bc[1],
+    );
+    let dz = axis(
+        pos[2],
+        dir[2],
+        grid.center[2],
+        grid.half_extents[2],
+        grid.dims[2],
+        bc[2],
+    );
+    dx.min(dy).min(dz)
+}
+
 /// Traces one ray through both levels of [`NestedVoxelGrid`] using exact
-/// emission-absorption marching with chromatic Cardelli extinction and
-/// Henyey-Greenstein scattering reflection glow (angle-independent, zero
-/// slab-clipping artifacts across all 360° inclinations).
+/// emission-absorption marching with chromatic Cardelli extinction, 1-padded
+/// `8x8x8` empty-block skipping, and bounded reflection sheen (angle-independent,
+/// zero slab-clipping artifacts across all 360° inclinations).
+#[allow(
+    clippy::too_many_lines,
+    reason = "mirrors galaxy_volrt_render_nested with 2-case occ-mask skip"
+)]
 #[must_use]
 pub fn trace_nested_ray(
     grid: &NestedVoxelGrid,
@@ -1250,6 +1357,11 @@ pub fn trace_nested_ray(
         return ([0.0; 3], [0.0; 3]);
     };
     let t_end = t1.min(max_dist);
+    let t_in_enter = grid
+        .inner
+        .intersect_aabb(origin, dir)
+        .and_then(|(it0, it1)| (it1 > 0.0 && it0 > t0).then_some(it0))
+        .unwrap_or(-1.0);
     let mut t = (t0 + 1.0e-6).min(t_end);
     let mut rad = [0.0_f64; 3];
     let mut tau = [0.0_f64; 3];
@@ -1263,6 +1375,29 @@ pub fn trace_nested_ray(
             origin[1] + t * dir[1],
             origin[2] + t * dir[2],
         ];
+        let mx = ((pos[0] - grid.inner.center[0]) / grid.inner.half_extents[0]).abs();
+        let my = ((pos[1] - grid.inner.center[1]) / grid.inner.half_extents[1]).abs();
+        let mz = ((pos[2] - grid.inner.center[2]) / grid.inner.half_extents[2]).abs();
+        let m_norm = mx.max(my).max(mz);
+        let (obc, out_occ) = pos_block_occ(&grid.outer, pos);
+        if m_norm > 1.0 {
+            if out_occ == 0 {
+                let mut t_exit = t + block_exit_dt(&grid.outer, obc, pos, dir);
+                if t_in_enter > t && t_in_enter < t_exit {
+                    t_exit = t_in_enter;
+                }
+                t = (t_exit + 1.0e-5).max(t + 1.0e-4).min(t_end);
+                continue;
+            }
+        } else {
+            let (ibc, in_occ) = pos_block_occ(&grid.inner, pos);
+            if in_occ == 0 && out_occ == 0 {
+                let di = block_exit_dt(&grid.inner, ibc, pos, dir);
+                let do_t = block_exit_dt(&grid.outer, obc, pos, dir);
+                t = (t + di.min(do_t) + 1.0e-5).max(t + 1.0e-4).min(t_end);
+                continue;
+            }
+        }
         let Some((kappa_raw, mut j_rgb, h_vox)) = sample_nested_trilinear(grid, pos)
         else {
             break;
@@ -1309,28 +1444,10 @@ pub fn trace_nested_ray(
         if kappa > 1.0e-5
             && let Ok(u) = rng.next_f64()
         {
-            let scat_w = DUST_ALBEDO * 0.10 * (0.85 + 0.15 * u) * (-0.55 * tau[1]).exp();
-            rad[0] += tr0
-                * j_rgb[0]
-                * step
-                * att0
-                * (1.0 - (-dtau0).exp())
-                * scat_w
-                * 0.55;
-            rad[1] += tr1
-                * j_rgb[1]
-                * step
-                * att1
-                * (1.0 - (-dtau1).exp())
-                * scat_w
-                * 0.80;
-            rad[2] += tr2
-                * j_rgb[2]
-                * step
-                * att2
-                * (1.0 - (-dtau2).exp())
-                * scat_w
-                * 1.25;
+            let sw = DUST_ALBEDO * 0.10 * (0.85 + 0.15 * u) * (-0.55 * tau[1]).exp();
+            rad[0] += tr0 * j_rgb[0] * step * att0 * (1.0 - (-dtau0).exp()) * sw * 0.55;
+            rad[1] += tr1 * j_rgb[1] * step * att1 * (1.0 - (-dtau1).exp()) * sw * 0.80;
+            rad[2] += tr2 * j_rgb[2] * step * att2 * (1.0 - (-dtau2).exp()) * sw * 1.25;
         }
 
         tau[0] += dtau0;
@@ -2208,10 +2325,6 @@ fn project_world_pt(
 /// Composites dense dust-attenuated sparkling star sub-clusters, discrete
 /// multi-lobe ruby H-II rosettes with embedded O-stars, and incandescent SMBH
 /// cores onto strip `[y0, y0 + img.height)`.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single-pass cluster projection with shared dust lookup and H-II rosettes"
-)]
 pub fn composite_volrt_resolved_particles(
     img: &mut HdrImage,
     state: &GalaxyState,
@@ -2219,6 +2332,39 @@ pub fn composite_volrt_resolved_particles(
     dust: &DustVolume,
     cam: &GalaxyCamera,
     y0: usize,
+) {
+    let basis = volrt_camera_basis(cam);
+    composite_volrt_resolved_particles_impl(img, state, gas, cam, y0, |_, pos| {
+        dust.trace_dust_tau_to_eye(pos, basis.eye)
+    });
+}
+
+/// Composites resolved stars, H-II rosettes, and SMBH cores using precomputed
+/// GPU per-particle dust optical depths `star_tau` (zero host `DustVolume`).
+pub fn composite_volrt_resolved_particles_with_tau(
+    img: &mut HdrImage,
+    state: &GalaxyState,
+    gas: &GasState,
+    star_tau: &[f64],
+    cam: &GalaxyCamera,
+    y0: usize,
+) {
+    composite_volrt_resolved_particles_impl(img, state, gas, cam, y0, |i, _| {
+        star_tau.get(i).copied().unwrap_or(0.0)
+    });
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass cluster projection with shared dust lookup and H-II rosettes"
+)]
+fn composite_volrt_resolved_particles_impl(
+    img: &mut HdrImage,
+    state: &GalaxyState,
+    gas: &GasState,
+    cam: &GalaxyCamera,
+    y0: usize,
+    tau_fn: impl Fn(usize, [f64; 3]) -> f64,
 ) {
     let w = img.width;
     let th = img.height;
@@ -2291,7 +2437,7 @@ pub fn composite_volrt_resolved_particles(
 
         match kind {
             ParticleKind::Smbh => {
-                let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
+                let tau_v = tau_fn(i, [px, py, pz]);
                 let c = [
                     3.6 * cam.exposure * (-CCM_EXTINCTION_RGB[0] * tau_v).exp(),
                     3.35 * cam.exposure * (-CCM_EXTINCTION_RGB[1] * tau_v).exp(),
@@ -2306,13 +2452,13 @@ pub fn composite_volrt_resolved_particles(
                     sy0,
                     1.35 * star_px_scale,
                     c,
-                    0.20,
+                    0.2,
                 );
             }
             ParticleKind::Bulge | ParticleKind::DiskStar => {
                 let is_disk = kind == ParticleKind::DiskStar;
                 let k_sub = if is_disk { k_disk } else { k_bulge };
-                let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
+                let tau_v = tau_fn(i, [px, py, pz]);
                 let tr = [
                     (-CCM_EXTINCTION_RGB[0] * tau_v).exp(),
                     (-CCM_EXTINCTION_RGB[1] * tau_v).exp(),
@@ -2320,10 +2466,7 @@ pub fn composite_volrt_resolved_particles(
                 ];
                 let r_xy_max = if is_disk { 0.30 } else { 0.24 };
                 let z_max = if is_disk { 0.035 } else { 0.16 };
-                let flux_unit = if is_disk { 920.0 } else { 640.0 }
-                    * m
-                    * lum
-                    * base_flux
+                let flux_unit = if is_disk { 920.0 } else { 640.0 } * m * lum * base_flux
                     / usize_to_f64(k_sub).sqrt();
                 for sub_k in 0..k_sub {
                     let sk = u64::try_from(sub_k).unwrap_or(0);
@@ -2337,8 +2480,7 @@ pub fn composite_volrt_resolved_particles(
                     let r_off = r_xy_max * u_r;
                     let z_off = z_max * (2.0 * sky_u01(hk3) - 1.0);
                     let p_sub = [px + r_off * ca, py + r_off * sa, pz + z_off];
-                    let Some((sx_s, sy_s, _)) =
-                        project_world_pt(p_sub, &basis, w_f, h_f)
+                    let Some((sx_s, sy_s, _)) = project_world_pt(p_sub, &basis, w_f, h_f)
                     else {
                         continue;
                     };
@@ -2396,7 +2538,7 @@ pub fn composite_volrt_resolved_particles(
                 if !is_peak || u_var >= hii_prob {
                     continue;
                 }
-                let tau_v = dust.trace_dust_tau_to_eye([px, py, pz], basis.eye);
+                let tau_v = tau_fn(i, [px, py, pz]);
                 // Realistically attenuate knots buried deep inside dark dust lanes.
                 let t_eff = tau_v * 0.85;
                 let tr = [

@@ -174,6 +174,10 @@ fn gather_density_at_h(
         else {
             break;
         };
+        if tree.has_gas.get(ni).copied().unwrap_or(1) == 0 {
+            cur = skip;
+            continue;
+        }
         if tree.aabb_dist2(ni, xi, yi, zi) > search_r2 {
             cur = skip;
             continue;
@@ -514,6 +518,10 @@ pub fn compute_sph_hydro_forces(
             else {
                 break;
             };
+            if tree.has_gas.get(ni).copied().unwrap_or(1) == 0 {
+                cur = skip;
+                continue;
+            }
             let node_max_h = tree.max_h_smooth.get(ni).copied().unwrap_or(0.0);
             let search_r = 2.0 * h_i.max(node_max_h);
             if tree.aabb_dist2(ni, xi, yi, zi) > search_r * search_r {

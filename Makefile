@@ -25,7 +25,7 @@ help:
 	@printf '  make fmt-check           - check rustfmt formatting\n'
 	@printf '  make rust-style          - audit 90-col Rust/TOML style and banners\n'
 	@printf '  make cuda-style          - audit 79-col CUDA style and SPDX headers\n'
-	@printf '  make faial-drf           - run Faial DRF / NVRTC header-free audit (8/8 .cu)\n'
+	@printf '  make faial-drf           - run Faial DRF / NVRTC header-free audit (9/9 .cu)\n'
 	@printf '  make opgraph             - C++20 0-ULP emulation + ExprDag 100%% mutation-kill\n'
 	@printf '  make rocq                - compile L1 Rocq theories (switch $(ROCQ_SWITCH))\n'
 	@printf '  make check-axioms-strict - fail closed on Admitted/Axiom + require Qed.\n'
@@ -274,6 +274,12 @@ opgraph:
 			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
 		done; \
 		echo "PASS: 0-ULP Kerr polarized parity (2/2 keys bit-identical)"
+	@echo "==> Compiling C++20 GPU bloom/tonemap host-emulation parity binary"
+	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-rt/kernels \
+		opgraph/cpp/postproc_emulation_test.cpp \
+		-o opgraph/build/postproc_emulation_test
+	@echo "==> Running C++20 GPU postproc emulation (5/5 tonemaps + bloom)"
+	opgraph/build/postproc_emulation_test
 	@echo "==> Running symbolic ExprDag + 100% mutation-kill crate"
 	cargo test --manifest-path opgraph/Cargo.toml
 

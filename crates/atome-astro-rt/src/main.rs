@@ -1317,13 +1317,24 @@ fn render_kerr_tile_with_backend(
     #[cfg(feature = "cuda")]
     let mut gpu_ctx = gpu_ctx;
     #[cfg(feature = "cuda")]
-    if !(cfg.slow_light || cfg.flare)
-        && let Some(ctx) = gpu_ctx.as_deref_mut()
-    {
+    if let Some(ctx) = gpu_ctx.as_deref_mut() {
         let exec = atome_astro_rt::gpu::GpuExecOptions {
             steps_per_launch: opts.steps_per_launch,
             chunk_spp_override: opts.chunk_spp,
         };
+        if cfg.slow_light || cfg.flare {
+            return ctx
+                .renderer
+                .render_kerr_slowlight_tile(
+                    cfg,
+                    medium,
+                    &ctx.rt,
+                    &exec,
+                    row_start,
+                    tile_height,
+                )
+                .map_err(|e| e.to_string());
+        }
         return ctx
             .renderer
             .render_kerr_tile(cfg, medium, &ctx.rt, &exec, row_start, tile_height)
@@ -2063,9 +2074,10 @@ fn run_kerr_still(
 
 #[allow(
     clippy::print_stdout,
+    clippy::needless_pass_by_value,
     reason = "CLI binary reports GRMHD render metrics to stdout"
 )]
-fn run_kerr_grmhd(opts: &CliOptions) -> Result<(), String> {
+fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), String> {
     let grid = if let Some(path) = &opts.grmhd_grid {
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
         GrmhdGrid::from_bytes(&bytes).map_err(|e| e.to_string())?
@@ -2081,7 +2093,19 @@ fn run_kerr_grmhd(opts: &CliOptions) -> Result<(), String> {
     let max_steps = opts.max_steps.max(512);
     let cfg = make_kerr_cfg(opts, max_steps);
     let t0 = Instant::now();
-    let frame = render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?;
+    #[cfg(feature = "cuda")]
+    let frame = if let Some(ctx) = gpu_ctx {
+        ctx.renderer
+            .render_kerr_grmhd_frame(&cfg, &grid, &ctx.rt)
+            .map_err(|e| e.to_string())?
+    } else {
+        render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?
+    };
+    #[cfg(not(feature = "cuda"))]
+    let frame = {
+        let _ = gpu_ctx;
+        render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?
+    };
     let dt = t0.elapsed().as_secs_f64();
     let tm = active_tonemap(opts);
     let ppm = encode_display_ppm(&frame, opts.bloom, tm);
@@ -2137,14 +2161,31 @@ fn run_kerr_grmhd(opts: &CliOptions) -> Result<(), String> {
 
 #[allow(
     clippy::print_stdout,
+    clippy::needless_pass_by_value,
     reason = "CLI binary reports polarized GRRT metrics to stdout"
 )]
-fn run_kerr_pol(opts: &CliOptions) -> Result<(), String> {
+fn run_kerr_pol(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), String> {
     let max_steps = opts.max_steps.max(512);
     let cfg = make_kerr_cfg(opts, max_steps);
     let t0 = Instant::now();
-    let map = render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz)
-        .map_err(|e| e.to_string())?;
+    #[cfg(feature = "cuda")]
+    let map = if let Some(ctx) = gpu_ctx {
+        let cache =
+            atome_mc_cuda::driver::PtxDiskCache::from_env_or_temp("atome_astro_cli");
+        let pol = atome_astro_rt::gpu::GpuKerrPolSolver::new(&ctx.rt, &cache)
+            .map_err(|e| e.to_string())?;
+        pol.render_kerr_pol_frame(&ctx.rt, &cfg, opts.spin, opts.freq_ghz)
+            .map_err(|e| e.to_string())?
+    } else {
+        render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz)
+            .map_err(|e| e.to_string())?
+    };
+    #[cfg(not(feature = "cuda"))]
+    let map = {
+        let _ = gpu_ctx;
+        render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz)
+            .map_err(|e| e.to_string())?
+    };
     let dt = t0.elapsed().as_secs_f64();
     let flux = map.total_flux();
     let m_lin = map.unresolved_linear_fraction();
@@ -2603,6 +2644,123 @@ fn run_bh_bench(
                 unit: "msteps/s",
             },
         );
+        // End-to-end GPU benchmarks for slowlight, GRMHD, polarized, and postproc.
+        let fl_gpu = KerrRenderConfig {
+            width: 256,
+            height: 144,
+            spp: 4,
+            max_steps: 512,
+            slow_light: true,
+            flare: true,
+            flare_radius: 2.2,
+            ..KerrRenderConfig::default()
+        };
+        let t_sl = Instant::now();
+        let _ = ctx
+            .renderer
+            .render_kerr_slowlight_tile(&fl_gpu, &kerr_med, &ctx.rt, &exec, 0, 144)
+            .map_err(|e| e.to_string())?;
+        let ms_sl = t_sl.elapsed().as_secs_f64() * 1_000.0;
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_slowlight_flare",
+                backend: "gpu",
+                width: 256,
+                height: 144,
+                spp: 4,
+                max_steps: 512,
+                wall_ms: ms_sl,
+                throughput: (256.0 * 144.0 * 4.0 / 1.0e6) / (ms_sl / 1_000.0).max(1.0e-6),
+                unit: "mrays/s",
+            },
+        );
+        let grid_b = generate_synthetic_mad(&SyntheticMadConfig {
+            dims: (32, 24, 32),
+            spin: opts.spin,
+            ..SyntheticMadConfig::default()
+        })
+        .map_err(|e| e.to_string())?;
+        let g_gpu = KerrRenderConfig {
+            width: 256,
+            height: 144,
+            spp: 2,
+            max_steps: 512,
+            ..KerrRenderConfig::default()
+        };
+        let t_gr = Instant::now();
+        let _ = ctx
+            .renderer
+            .render_kerr_grmhd_frame(&g_gpu, &grid_b, &ctx.rt)
+            .map_err(|e| e.to_string())?;
+        let ms_gr = t_gr.elapsed().as_secs_f64() * 1_000.0;
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_grmhd_mad",
+                backend: "gpu",
+                width: 256,
+                height: 144,
+                spp: 2,
+                max_steps: 512,
+                wall_ms: ms_gr,
+                throughput: (256.0 * 144.0 * 2.0 / 1.0e6) / (ms_gr / 1_000.0).max(1.0e-6),
+                unit: "mrays/s",
+            },
+        );
+        let p_gpu = KerrRenderConfig {
+            width: 128,
+            height: 128,
+            spp: 1,
+            max_steps: 512,
+            ..KerrRenderConfig::default()
+        };
+        let t_pl = Instant::now();
+        let _ = pol
+            .render_kerr_pol_frame(&ctx.rt, &p_gpu, opts.spin, FREQ_230_GHZ)
+            .map_err(|e| e.to_string())?;
+        let ms_pl = t_pl.elapsed().as_secs_f64() * 1_000.0;
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "kerr_pol_230ghz",
+                backend: "gpu",
+                width: 128,
+                height: 128,
+                spp: 1,
+                max_steps: 512,
+                wall_ms: ms_pl,
+                throughput: (128.0 * 128.0 / 1.0e6) / (ms_pl / 1_000.0).max(1.0e-6),
+                unit: "mrays/s",
+            },
+        );
+        let pp = atome_astro_rt::gpu::GpuPostProc::new(&ctx.rt, &cache)
+            .map_err(|e| e.to_string())?;
+        let img_pp = HdrImage::zeros(1_280, 720);
+        let t_pp = Instant::now();
+        let _ = pp
+            .encode_hdr_rgb_u8(
+                &ctx.rt,
+                &img_pp,
+                DEFAULT_BLOOM_STRENGTH,
+                ToneMapMode::GargantuaOrange,
+            )
+            .map_err(|e| e.to_string())?;
+        let ms_pp = t_pp.elapsed().as_secs_f64() * 1_000.0;
+        emit(
+            &mut rows,
+            BhBenchRow {
+                name: "postproc_bloom_ppm",
+                backend: "gpu",
+                width: 1_280,
+                height: 720,
+                spp: 1,
+                max_steps: 0,
+                wall_ms: ms_pp,
+                throughput: (1_280.0 * 720.0 / 1.0e6) / (ms_pp / 1_000.0).max(1.0e-6),
+                unit: "mpx/s",
+            },
+        );
     }
     let _ = &mut gpu_ctx;
 
@@ -2692,8 +2850,8 @@ fn main() -> ExitCode {
         Mode::KerrLive => run_kerr_live(&opts, gpu_ctx.as_mut()),
         Mode::KerrConvergence => run_kerr_convergence(&opts, gpu_ctx.as_mut()),
         Mode::KerrParity => run_kerr_parity(&opts, gpu_ctx.as_mut()),
-        Mode::KerrGrmhd => run_kerr_grmhd(&opts),
-        Mode::KerrPol => run_kerr_pol(&opts),
+        Mode::KerrGrmhd => run_kerr_grmhd(&opts, gpu_ctx.as_mut()),
+        Mode::KerrPol => run_kerr_pol(&opts, gpu_ctx.as_mut()),
         Mode::KerrPolParity => {
             run_kerr_pol_parity();
             Ok(())

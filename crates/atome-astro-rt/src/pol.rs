@@ -201,10 +201,31 @@ pub fn synchrotron_coefficients(
         );
     }
 
+    let (sin_tb, cos_tb) = theta_b.sin_cos();
+    synchrotron_coefficients_trig(freq_ghz, n_e, temp_e, b_field, sin_tb, cos_tb)
+}
+
+/// Pure-algebraic thermal synchrotron coefficients taking `(sin_tb, cos_tb)`
+/// directly (zero `acos`/`atan2` for exact `0`-ULP CPU <-> CUDA parity).
+#[must_use]
+pub fn synchrotron_coefficients_trig(
+    freq_ghz: f64,
+    n_e: f64,
+    temp_e: f64,
+    b_field: f64,
+    sin_tb: f64,
+    cos_tb: f64,
+) -> (PolarizedEmission, PolarizedAbsorption, FaradayCoefficients) {
+    if freq_ghz <= 0.0 || n_e <= 0.0 || temp_e <= 0.0 || b_field <= 0.0 {
+        return (
+            PolarizedEmission::default(),
+            PolarizedAbsorption::default(),
+            FaradayCoefficients::default(),
+        );
+    }
     let freq_hz = freq_ghz * 1.0e9;
     // Exact dimensionless electron temperature Theta_e = k_B T_e / (m_e c^2).
     let theta_e = (temp_e * THETA_E_PER_K).max(1.0e-4);
-    let (sin_tb, cos_tb) = theta_b.sin_cos();
     let sin_abs = sin_tb.abs().max(1.0e-8);
 
     // Relativistic cyclotron frequency & thermal critical frequency.
@@ -1033,20 +1054,29 @@ pub fn render_kerr_pol_frame_cpu(
                 let temp_e = 4.0e10 * (rho_in / rho).sqrt();
                 let b_mag = 20.0 * (rho_in / rho);
                 // Swirling toroidal+radial magnetic field angle relative to photon k.
-                let phi = pos[0].atan2(pos[2]);
-                let bx = phi.cos() - 0.35 * phi.sin();
-                let bz = -phi.sin() - 0.35 * phi.cos();
+                let rho_inv = 1.0 / rho.max(1.0e-12);
+                let sin_phi = pos[0] * rho_inv;
+                let cos_phi = pos[2] * rho_inv;
+                let bx = cos_phi - 0.35 * sin_phi;
+                let bz = -sin_phi - 0.35 * cos_phi;
                 let klen = (k[1] * k[1] + k[2] * k[2] + k[3] * k[3])
                     .sqrt()
                     .max(1.0e-12);
                 let blen = bx.hypot(bz).max(1.0e-12);
                 let cos_tb = ((bx * k[1] + bz * k[3]) / (blen * klen)).clamp(-1.0, 1.0);
-                let theta_b = cos_tb.acos();
-                let (em, ab, fa) =
-                    synchrotron_coefficients(freq_ghz, n_e, temp_e, b_mag, theta_b);
+                let sin_tb = (1.0 - cos_tb * cos_tb).max(0.0).sqrt();
+                let (em, ab, fa) = synchrotron_coefficients_trig(
+                    freq_ghz, n_e, temp_e, b_mag, sin_tb, cos_tb,
+                );
                 // Rotate plasma frame Stokes (Q, U) into screen frame using f^mu.
-                let evpa_rot = 2.0 * (f[1] * bz - f[3] * bx).atan2(f[1] * bx + f[3] * bz);
-                let (sr, cr) = evpa_rot.sin_cos();
+                let cs_r = f[1] * bx + f[3] * bz;
+                let sn_r = f[1] * bz - f[3] * bx;
+                let rn2 = cs_r * cs_r + sn_r * sn_r;
+                let (sr, cr) = if rn2 > 1.0e-30 {
+                    (2.0 * sn_r * cs_r / rn2, (cs_r * cs_r - sn_r * sn_r) / rn2)
+                } else {
+                    (0.0, 1.0)
+                };
                 let em_rot = PolarizedEmission {
                     j_i: em.j_i * 1.0e16,
                     j_q: (em.j_q * cr) * 1.0e16,

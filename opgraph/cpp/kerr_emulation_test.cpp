@@ -268,6 +268,7 @@ EmulatedResult render_kerr_tile(const bool     reversed_cta,
     std::vector<uint32_t> ray_err(total_rays, 99U), status(total_rays);
     std::vector<uint32_t> local_offsets(total_rays);
     std::vector<uint8_t>  keep_flags(total_rays);
+    std::vector<uint8_t>  escaped_flags(total_rays, 0U);
 
     const uint32_t init_blocks = (total_rays + 255U) / 256U;
     const auto     init_sched  = make_schedule(init_blocks, reversed_cta);
@@ -296,7 +297,8 @@ EmulatedResult render_kerr_tile(const bool     reversed_cta,
                            mom_z.data(), th_r.data(), th_g.data(), th_b.data(),
                            rad_r.data(), rad_g.data(), rad_b.data(),
                            rng_origin.data(), rng_counter.data(), stride,
-                           keep_flags.data(), ray_err.data(), sc.mass, sc.spin,
+                           keep_flags.data(), escaped_flags.data(),
+                           ray_err.data(), sc.mass, sc.spin,
                            sc.r_outer, sc.rho_in, sc.rho_out, sc.disk_sigma0,
                            sc.corona_sigma0, sc.albedo, sc.hg_asymmetry,
                            sc.t_peak_k, sc.r_cam, sc.disk_time, sub,
@@ -326,6 +328,15 @@ EmulatedResult render_kerr_tile(const bool     reversed_cta,
         n_active = kept;
         done += sub;
     }
+
+    atome_astro_shim::launch_permuted_1d(init_sched, init_blocks, 256U, [&] {
+        grrt_kerr_shade_escaped(
+            escaped_flags.data(), pos_x.data(), pos_y.data(), pos_z.data(),
+            mom_x.data(), mom_y.data(), mom_z.data(),
+            th_r.data(), th_g.data(), th_b.data(),
+            rad_r.data(), rad_g.data(), rad_b.data(),
+            sc.mass, sc.spin, total_rays);
+    });
 
     for (uint32_t i = 0U; i < total_rays; ++i) {
         if (ray_err[i] != atome_astro::k_ok) {

@@ -283,6 +283,45 @@ impl GrmhdGrid {
         Ok(())
     }
 
+    /// Pure-algebraic `atan` on `[0, 1]` via exact half-angle + 9-term Horner
+    /// series (accurate to `< 1e-13`, zero `atan2`/`acos` for CUDA parity).
+    #[inline]
+    fn poly_atan_unit(z: f64) -> f64 {
+        let mut x = z;
+        let mut scale = 1.0_f64;
+        // Reduce x to [0, ~0.0625] with 4 half-angle steps: atan(x)=2*atan(t).
+        for _ in 0..4_u32 {
+            x /= 1.0 + (1.0 + x * x).sqrt();
+            scale *= 2.0;
+        }
+        let x2 = x * x;
+        let p = 1.0
+            + x2 * (-1.0 / 3.0
+                + x2 * (1.0 / 5.0
+                    + x2 * (-1.0 / 7.0
+                        + x2 * (1.0 / 9.0 + x2 * (-1.0 / 11.0 + x2 * (1.0 / 13.0))))));
+        scale * x * p
+    }
+
+    /// Pure-algebraic `atan2(y, x)` matching `grrt_kerr_grmhd_trace` at `0`-ULP.
+    #[inline]
+    fn poly_atan2(y: f64, x: f64) -> f64 {
+        let ax = x.abs();
+        let ay = y.abs();
+        if ax == 0.0 && ay == 0.0 {
+            return 0.0;
+        }
+        let frac_pi_2 = std::f64::consts::FRAC_PI_2;
+        let pi = std::f64::consts::PI;
+        let a = if ay <= ax {
+            Self::poly_atan_unit(ay / ax)
+        } else {
+            frac_pi_2 - Self::poly_atan_unit(ax / ay)
+        };
+        let s = if x >= 0.0 { a } else { pi - a };
+        if y >= 0.0 { s } else { -s }
+    }
+
     /// Samples `(rho, u_int, sigma_tot, sigma_maj)` at Cartesian position `pos`
     /// (with `y` as the spin axis matching `kerr.rs`).
     #[must_use]
@@ -292,8 +331,9 @@ impl GrmhdGrid {
             return None;
         }
         let cos_t = (pos[1] / r.max(1.0e-12)).clamp(-1.0, 1.0);
-        let theta = cos_t.acos();
-        let mut phi = pos[0].atan2(pos[2]);
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let theta = Self::poly_atan2(sin_t, cos_t);
+        let mut phi = Self::poly_atan2(pos[0], pos[2]);
         if phi < 0.0 {
             phi += std::f64::consts::TAU;
         }

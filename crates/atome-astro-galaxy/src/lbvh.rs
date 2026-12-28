@@ -255,6 +255,8 @@ pub struct FlatLbvH {
     pub com_z: Vec<f64>,
     /// Maximum SPH smoothing length in subtree (populated bottom-up).
     pub max_h_smooth: Vec<f64>,
+    /// `1` if subtree contains at least one `GasNebula` particle, else `0`.
+    pub has_gas: Vec<u32>,
     /// Leaf start index into `sorted_indices` (`EMPTY` for internal).
     pub leaf_start: Vec<u32>,
     /// Leaf particle count (`0` for internal nodes).
@@ -342,6 +344,8 @@ impl FlatLbvH {
         self.com_z.resize(n_nodes, 0.0);
         self.max_h_smooth.clear();
         self.max_h_smooth.resize(n_nodes, 0.0);
+        self.has_gas.clear();
+        self.has_gas.resize(n_nodes, 0);
         self.leaf_start.clear();
         self.leaf_start.resize(n_nodes, EMPTY);
         self.leaf_count.clear();
@@ -367,6 +371,7 @@ impl FlatLbvH {
         ));
 
         self.accumulate_bottom_up(state);
+        self.propagate_has_gas(&state.kind);
         Ok(())
     }
 
@@ -570,6 +575,58 @@ impl FlatLbvH {
             let rh = self.max_h_smooth.get(ri).copied().unwrap_or(0.0);
             if let Some(dst) = self.max_h_smooth.get_mut(u) {
                 *dst = lh.max(rh);
+            }
+        }
+    }
+
+    /// Propagates bottom-up `has_gas` bit (`1` if subtree contains any
+    /// `GasNebula` particle, else `0`) matching `galaxy_lbvh_merge_depth`.
+    pub fn propagate_has_gas(&mut self, kinds: &[crate::types::ParticleKind]) {
+        let Ok(n_nodes) = usize::try_from(self.n_nodes) else {
+            return;
+        };
+        if self.has_gas.len() != n_nodes {
+            self.has_gas.resize(n_nodes, 0);
+        }
+        for u in (0..n_nodes).rev() {
+            let lc = self.leaf_count.get(u).copied().unwrap_or(0);
+            if lc > 0 {
+                let start = self
+                    .leaf_start
+                    .get(u)
+                    .copied()
+                    .and_then(|s| usize::try_from(s).ok())
+                    .unwrap_or(0);
+                let mut flag = 0_u32;
+                let count = usize::try_from(lc).unwrap_or(0);
+                for k in 0..count {
+                    if let Some(p_idx) = self
+                        .sorted_indices
+                        .get(start.saturating_add(k))
+                        .copied()
+                        .and_then(|v| usize::try_from(v).ok())
+                        && kinds.get(p_idx).copied()
+                            == Some(crate::types::ParticleKind::GasNebula)
+                    {
+                        flag = 1;
+                        break;
+                    }
+                }
+                if let Some(dst) = self.has_gas.get_mut(u) {
+                    *dst = flag;
+                }
+                continue;
+            }
+            let (Some(&l), Some(&r)) = (self.left.get(u), self.right.get(u)) else {
+                continue;
+            };
+            let (Ok(li), Ok(ri)) = (usize::try_from(l), usize::try_from(r)) else {
+                continue;
+            };
+            let lf = self.has_gas.get(li).copied().unwrap_or(0);
+            let rf = self.has_gas.get(ri).copied().unwrap_or(0);
+            if let Some(dst) = self.has_gas.get_mut(u) {
+                *dst = lf | rf;
             }
         }
     }

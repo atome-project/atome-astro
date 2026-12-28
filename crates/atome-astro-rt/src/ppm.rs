@@ -936,6 +936,10 @@ pub fn encode_ppm_p6(frame: &FrameBuffer) -> Vec<u8> {
 /// Encodes a [`FrameBuffer`] with optional 5-octave pyramid bloom and an
 /// explicit [`ToneMapMode`].
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "multi-threaded strip tone-mapping across all 5 display modes"
+)]
 pub fn encode_ppm_p6_with_mode(
     frame: &FrameBuffer,
     bloom_strength: f64,
@@ -984,17 +988,23 @@ pub fn encode_ppm_p6_with_mode(
     let w = frame.width;
     let h = frame.height;
     let header = format!("P6\n{w} {h}\n255\n");
-    let mut out = Vec::with_capacity(header.len() + w * h * 3);
-    out.extend_from_slice(header.as_bytes());
+    let mut out = vec![0_u8; header.len() + w * h * 3];
+    if let Some(hdr_dst) = out.get_mut(..header.len()) {
+        hdr_dst.copy_from_slice(header.as_bytes());
+    }
     let wf = f64::from(u32::try_from(w).unwrap_or(1));
     let hf = f64::from(u32::try_from(h).unwrap_or(1));
-    for y in 0..h {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let encode_row = |y: usize, dst_row: &mut [u8]| {
         let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / hf;
+        let row_off = y * w;
         for x in 0..w {
             let base = hdr_opt.as_ref().map_or_else(
-                || frame.rgb.get(y * w + x).copied().unwrap_or([0.0; 3]),
+                || frame.rgb.get(row_off + x).copied().unwrap_or([0.0; 3]),
                 |warm| {
-                    let p = warm.rgb_f32.get(y * w + x).copied().unwrap_or([0.0; 3]);
+                    let p = warm.rgb_f32.get(row_off + x).copied().unwrap_or([0.0; 3]);
                     [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
                 },
             );
@@ -1009,7 +1019,33 @@ pub fn encode_ppm_p6_with_mode(
             } else {
                 base
             };
-            out.extend_from_slice(&tonemap_rgb_u8_mode(combined, out_mode));
+            let o = x * 3;
+            if let Some(px_dst) = dst_row.get_mut(o..o + 3) {
+                px_dst.copy_from_slice(&tonemap_rgb_u8_mode(combined, out_mode));
+            }
+        }
+    };
+    let row_bytes = w.saturating_mul(3);
+    if let Some(body) = out.get_mut(header.len()..) {
+        if h >= 64 && threads > 1 && row_bytes > 0 {
+            let rows_per = h.div_ceil(threads).max(1);
+            std::thread::scope(|s| {
+                for (ci, chunk) in body.chunks_mut(rows_per * row_bytes).enumerate() {
+                    let y_start = ci * rows_per;
+                    s.spawn(move || {
+                        for (ry, dst_row) in chunk.chunks_mut(row_bytes).enumerate() {
+                            let y = y_start + ry;
+                            if y < h {
+                                encode_row(y, dst_row);
+                            }
+                        }
+                    });
+                }
+            });
+        } else if row_bytes > 0 {
+            for (y, dst_row) in body.chunks_mut(row_bytes).enumerate() {
+                encode_row(y, dst_row);
+            }
         }
     }
     out
@@ -1110,8 +1146,13 @@ fn write_hdr_ppm_p6_streaming_inner(
     let h = img.height;
     let wf = f64::from(u32::try_from(w).unwrap_or(1));
     let hf = f64::from(u32::try_from(h).unwrap_or(1));
-    let mut row_buf = vec![0_u8; w.saturating_mul(3)];
-    for y in 0..h {
+    let row_bytes = w.saturating_mul(3);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let strip_rows = 128_usize.min(h.max(1));
+    let mut strip_buf = vec![0_u8; strip_rows.saturating_mul(row_bytes)];
+    let encode_row = |y: usize, dst_row: &mut [u8]| {
         let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / hf;
         let row_off = y * w;
         for x in 0..w {
@@ -1129,12 +1170,41 @@ fn write_hdr_ppm_p6_streaming_inner(
             };
             let rgb = tonemap_rgb_u8_mode(combined, mode);
             let o = x * 3;
-            if let Some(dst) = row_buf.get_mut(o..o + 3) {
+            if let Some(dst) = dst_row.get_mut(o..o + 3) {
                 dst.copy_from_slice(&rgb);
             }
         }
-        writer.write_all(&row_buf)?;
-        hasher.update(&row_buf);
+    };
+    let mut y0 = 0_usize;
+    while y0 < h && row_bytes > 0 {
+        let rows = strip_rows.min(h - y0);
+        let used = rows.saturating_mul(row_bytes);
+        if let Some(active) = strip_buf.get_mut(..used) {
+            if rows >= 16 && threads > 1 {
+                let rows_per = rows.div_ceil(threads).max(1);
+                std::thread::scope(|s| {
+                    for (ci, chunk) in active.chunks_mut(rows_per * row_bytes).enumerate()
+                    {
+                        let ys = y0 + ci * rows_per;
+                        s.spawn(move || {
+                            for (ry, dst_row) in chunk.chunks_mut(row_bytes).enumerate() {
+                                let y = ys + ry;
+                                if y < y0 + rows {
+                                    encode_row(y, dst_row);
+                                }
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (ry, dst_row) in active.chunks_mut(row_bytes).enumerate() {
+                    encode_row(y0 + ry, dst_row);
+                }
+            }
+            writer.write_all(active)?;
+            hasher.update(active);
+        }
+        y0 += rows;
     }
     writer.flush()?;
 
@@ -1188,10 +1258,13 @@ pub fn write_hdr_downsampled_preview_ppm_mode(
     let pw = img.width.div_ceil(factor);
     let ph = img.height.div_ceil(factor);
     let mut small = HdrImage::zeros(pw, ph);
-    for py in 0..ph {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let downsample_row = |py: usize, dst_row: &mut [[f32; 3]]| {
         let y0 = py * factor;
         let y1 = (y0 + factor).min(img.height);
-        for px in 0..pw {
+        for (px, dst) in dst_row.iter_mut().enumerate() {
             let x0 = px * factor;
             let x1 = (x0 + factor).min(img.width);
             let mut acc = [0.0_f64; 3];
@@ -1207,13 +1280,31 @@ pub fn write_hdr_downsampled_preview_ppm_mode(
                 }
             }
             let inv = if cnt > 0 { 1.0 / f64::from(cnt) } else { 1.0 };
-            if let Some(dst) = small.rgb_f32.get_mut(py * pw + px) {
-                *dst = [
-                    f64_to_f32(acc[0] * inv),
-                    f64_to_f32(acc[1] * inv),
-                    f64_to_f32(acc[2] * inv),
-                ];
+            *dst = [
+                f64_to_f32(acc[0] * inv),
+                f64_to_f32(acc[1] * inv),
+                f64_to_f32(acc[2] * inv),
+            ];
+        }
+    };
+    if ph >= 32 && threads > 1 && pw > 0 {
+        let rows_per = ph.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (ci, chunk) in small.rgb_f32.chunks_mut(rows_per * pw).enumerate() {
+                let py_start = ci * rows_per;
+                s.spawn(move || {
+                    for (ry, dst_row) in chunk.chunks_mut(pw).enumerate() {
+                        let py = py_start + ry;
+                        if py < ph {
+                            downsample_row(py, dst_row);
+                        }
+                    }
+                });
             }
+        });
+    } else if pw > 0 {
+        for (py, dst_row) in small.rgb_f32.chunks_mut(pw).enumerate() {
+            downsample_row(py, dst_row);
         }
     }
     let sha = write_hdr_ppm_p6_streaming_mode(path, &small, bloom_strength, mode)?;

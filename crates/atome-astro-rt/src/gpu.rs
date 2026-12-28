@@ -117,7 +117,7 @@ pub const GRRT_KERR_INIT_RAYS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     ],
 };
 
-/// Static [`KernelDescriptor`] matching `grrt_kerr_step` (32 parameters).
+/// Static [`KernelDescriptor`] matching `grrt_kerr_step` (33 parameters).
 #[rustfmt::skip]
 pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     module: "grrt_kerr",
@@ -132,9 +132,63 @@ pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
         MutF64, MutF64, MutF64,
         MutF64, MutF64, MutF64,
         ConstU64, MutU64, U64,
-        MutU8, MutU32,
+        MutU8, MutU8, MutU32,
         F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64,
         U32, U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_shade_escaped` (16 params).
+#[rustfmt::skip]
+pub const GRRT_KERR_SHADE_ESCAPED_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr",
+    name: "grrt_kerr_shade_escaped",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ParamKind::ConstU8,
+        ConstF64, ConstF64, ConstF64,
+        ConstF64, ConstF64, ConstF64,
+        ConstF64, ConstF64, ConstF64,
+        MutF64, MutF64, MutF64,
+        F64, F64,
+        U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_slowlight_trace` (18 params).
+#[rustfmt::skip]
+pub const GRRT_KERR_SLOWLIGHT_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr",
+    name: "grrt_kerr_slowlight_trace",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        U32, U32, U32, U32, U32, U32, U32,
+        U64, U64, U64,
+        U32,
+        ConstF64,
+        U32, U32,
+        MutF64, MutF64, MutF64, MutU32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_grmhd_trace` (16 params).
+#[rustfmt::skip]
+pub const GRRT_KERR_GRMHD_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr",
+    name: "grrt_kerr_grmhd_trace",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstF64, ConstF64, ConstF64, ConstF64,
+        U32, U32, U32,
+        U32, U32, U32, U32,
+        U64,
+        MutF64, MutF64, MutF64, MutU64,
     ],
 };
 
@@ -154,10 +208,13 @@ pub const GRRT_KERR_ACCUMULATE_CHUNK_DESCRIPTOR: KernelDescriptor = KernelDescri
 };
 
 /// All descriptors in `kernels/grrt_kerr.cu` in declaration order.
-pub const KERR_DESCRIPTORS: [KernelDescriptor; 3] = [
+pub const KERR_DESCRIPTORS: [KernelDescriptor; 6] = [
     GRRT_KERR_INIT_RAYS_DESCRIPTOR,
     GRRT_KERR_STEP_DESCRIPTOR,
+    GRRT_KERR_SHADE_ESCAPED_DESCRIPTOR,
     GRRT_KERR_ACCUMULATE_CHUNK_DESCRIPTOR,
+    GRRT_KERR_SLOWLIGHT_TRACE_DESCRIPTOR,
+    GRRT_KERR_GRMHD_TRACE_DESCRIPTOR,
 ];
 
 /// Static [`KernelDescriptor`] matching `grrt_kerr_pol_step` (17 parameters).
@@ -195,14 +252,109 @@ pub const GRRT_KERR_POL_TRANSPORT_DESCRIPTOR: KernelDescriptor = KernelDescripto
     ],
 };
 
+/// Embedded header-free CUDA C++20 source for GPU bloom & tonemap kernels.
+pub const POSTPROC_BLOOM_SRC: &str = include_str!("../kernels/postproc_bloom.cu");
+
+/// Static [`KernelDescriptor`] matching `grrt_kerr_pol_trace` (10 parameters).
+#[rustfmt::skip]
+pub const GRRT_KERR_POL_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "grrt_kerr_pol",
+    name: "grrt_kerr_pol_trace",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstF64, U32, U32, U32, F64, F64,
+        MutF64, MutF64, MutF64, MutF64,
+    ],
+};
+
 /// All descriptors in `kernels/grrt_kerr_pol.cu` in declaration order.
-pub const KERR_POL_DESCRIPTORS: [KernelDescriptor; 2] = [
+pub const KERR_POL_DESCRIPTORS: [KernelDescriptor; 3] = [
     GRRT_KERR_POL_STEP_DESCRIPTOR,
     GRRT_KERR_POL_TRANSPORT_DESCRIPTOR,
+    GRRT_KERR_POL_TRACE_DESCRIPTOR,
 ];
 
+/// Static [`KernelDescriptor`] matching `postproc_regrade_hdr` (4 params).
+#[rustfmt::skip]
+pub const POSTPROC_REGRADE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "postproc_bloom",
+    name: "postproc_regrade_hdr",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[ConstU32, MutU32, U32, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `postproc_bright_down2` (6 params).
+#[rustfmt::skip]
+pub const POSTPROC_BRIGHT_DOWN2_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "postproc_bloom",
+    name: "postproc_bright_down2",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[ConstU32, MutU32, U32, U32, U32, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `postproc_down2` (6 params).
+#[rustfmt::skip]
+pub const POSTPROC_DOWN2_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "postproc_bloom",
+    name: "postproc_down2",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[ConstU32, MutU32, U32, U32, U32, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `postproc_blur_h` (4 params).
+#[rustfmt::skip]
+pub const POSTPROC_BLUR_H_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "postproc_bloom",
+    name: "postproc_blur_h",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[ConstU32, MutU32, U32, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `postproc_blur_v` (4 params).
+#[rustfmt::skip]
+pub const POSTPROC_BLUR_V_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "postproc_bloom",
+    name: "postproc_blur_v",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[ConstU32, MutU32, U32, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `postproc_accum_up` (8 params).
+#[rustfmt::skip]
+pub const POSTPROC_ACCUM_UP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "postproc_bloom",
+    name: "postproc_accum_up",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[ConstU32, MutU32, U32, U32, U32, U32, F64, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `postproc_tonemap_u8` (9 params).
+#[rustfmt::skip]
+pub const POSTPROC_TONEMAP_U8_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "postproc_bloom",
+    name: "postproc_tonemap_u8",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[ConstU32, ConstU32, MutU8, U32, U32, U32, U32, F64, U32],
+};
+
 /// Default inner-loop geodesic/Woodcock sub-steps per GPU compaction launch.
-pub const DEFAULT_STEPS_PER_LAUNCH: u32 = 16;
+pub const DEFAULT_STEPS_PER_LAUNCH: u32 = 64;
 
 /// Upper bound on concurrent rays per VRAM chunk (`<= ~3.3 GiB` `SoA` working set).
 pub const MAX_CHUNK_RAYS: usize = 24_000_000;
@@ -285,6 +437,7 @@ mod live {
         active_in: CudaSlice<u32>,
         active_out: CudaSlice<u32>,
         keep_flags: CudaSlice<u8>,
+        escaped_flags: CudaSlice<u8>,
         ray_err: CudaSlice<u32>,
         compact_status: CudaSlice<u32>,
         local_offsets: CudaSlice<u32>,
@@ -307,6 +460,9 @@ mod live {
         accum: CudaFunction,
         kerr_init: CudaFunction,
         kerr_step: CudaFunction,
+        kerr_shade_escaped: CudaFunction,
+        kerr_slowlight: CudaFunction,
+        kerr_grmhd: CudaFunction,
         kerr_accum: CudaFunction,
         block_scan: CudaFunction,
         scan_blocks: CudaFunction,
@@ -335,6 +491,15 @@ mod live {
             accum: CudaRuntime::load_function(&step_mod, "grrt_accumulate_chunk")?,
             kerr_init: CudaRuntime::load_function(&kerr_mod, "grrt_kerr_init_rays")?,
             kerr_step: CudaRuntime::load_function(&kerr_mod, "grrt_kerr_step")?,
+            kerr_shade_escaped: CudaRuntime::load_function(
+                &kerr_mod,
+                "grrt_kerr_shade_escaped",
+            )?,
+            kerr_slowlight: CudaRuntime::load_function(
+                &kerr_mod,
+                "grrt_kerr_slowlight_trace",
+            )?,
+            kerr_grmhd: CudaRuntime::load_function(&kerr_mod, "grrt_kerr_grmhd_trace")?,
             kerr_accum: CudaRuntime::load_function(
                 &kerr_mod,
                 "grrt_kerr_accumulate_chunk",
@@ -476,6 +641,7 @@ mod live {
                 active_in: rt.alloc_zeros::<u32>(s, chunk_rays)?,
                 active_out: rt.alloc_zeros::<u32>(s, chunk_rays)?,
                 keep_flags: rt.alloc_zeros::<u8>(s, chunk_rays)?,
+                escaped_flags: rt.alloc_zeros::<u8>(s, chunk_rays)?,
                 ray_err: rt.alloc_zeros::<u32>(s, chunk_rays)?,
                 compact_status: rt.alloc_zeros::<u32>(s, chunk_rays)?,
                 local_offsets: rt.alloc_zeros::<u32>(s, chunk_rays)?,
@@ -1020,6 +1186,7 @@ mod live {
             .mut_u64(&mut ws.rays.rng_counter, p.chunk_rays)
             .u64(&p.stride)
             .mut_u8(&mut ws.sc.keep_flags, n_act_usize)
+            .mut_u8(&mut ws.sc.escaped_flags, p.chunk_rays)
             .mut_u32(&mut ws.sc.ray_err, p.chunk_rays)
             .f64(&m.mass)
             .f64(&m.spin)
@@ -1194,6 +1361,7 @@ mod live {
                 self.launch_kerr_init_chunk(&init_args, n_pixels, chunk_rays)?;
                 if let Some(ws) = self.ws.as_mut() {
                     rt.memset_zeros(&self.stream, &mut ws.sc.compact_status)?;
+                    rt.memset_zeros(&self.stream, &mut ws.sc.escaped_flags)?;
                 }
 
                 let mut n_active = u32::try_from(chunk_rays)
@@ -1213,11 +1381,274 @@ mod live {
                     done_steps = done_steps.saturating_add(sub_steps);
                 }
 
+                {
+                    let ws = self
+                        .ws
+                        .as_mut()
+                        .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+                    let cr_u32 = u32::try_from(chunk_rays)
+                        .map_err(|_| McError::Launch("chunk_rays overflow".into()))?;
+                    let sgrid = cr_u32.div_ceil(DEFAULT_BLOCK_DIM);
+                    GpuLaunch::new(
+                        &self.stream,
+                        &self.kernels.kerr_shade_escaped,
+                        &super::GRRT_KERR_SHADE_ESCAPED_DESCRIPTOR,
+                    )
+                    .const_u8(&ws.sc.escaped_flags, chunk_rays)
+                    .const_f64(&ws.rays.pos_x, chunk_rays)
+                    .const_f64(&ws.rays.pos_y, chunk_rays)
+                    .const_f64(&ws.rays.pos_z, chunk_rays)
+                    .const_f64(&ws.rays.dir_u, chunk_rays)
+                    .const_f64(&ws.rays.dir_v, chunk_rays)
+                    .const_f64(&ws.rays.dir_w, chunk_rays)
+                    .const_f64(&ws.rays.th_r, chunk_rays)
+                    .const_f64(&ws.rays.th_g, chunk_rays)
+                    .const_f64(&ws.rays.th_b, chunk_rays)
+                    .mut_f64(&mut ws.rays.rad_r, chunk_rays)
+                    .mut_f64(&mut ws.rays.rad_g, chunk_rays)
+                    .mut_f64(&mut ws.rays.rad_b, chunk_rays)
+                    .f64(&medium.mass)
+                    .f64(&medium.spin)
+                    .u32(&cr_u32)
+                    .launch_1d(sgrid, DEFAULT_BLOCK_DIM)?;
+                }
+
                 self.accumulate_kerr_and_check(rt, n_pixels, chunk_rays, chunk_spp)?;
                 sample_offset = sample_offset.saturating_add(chunk_spp);
             }
 
             self.finalize_gpu_frame(rt, cfg.width, tile_height, cfg.spp, n_pixels)
+        }
+
+        /// Renders a slow-light/flare Kerr tile strip directly on GPU.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid inputs or CUDA launch failure.
+        #[allow(
+            clippy::too_many_lines,
+            reason = "manages GPU ray init, slow-light trace launch, and copyback"
+        )]
+        pub fn render_kerr_slowlight_tile(
+            &mut self,
+            cfg: &KerrRenderConfig,
+            medium: &KerrDiskCorona,
+            rt: &CudaRuntime,
+            exec: &GpuExecOptions,
+            row_start: usize,
+            tile_height: usize,
+        ) -> Result<FrameBuffer, McError> {
+            let _ = validate_kerr_config(cfg)?;
+            if tile_height == 0 || row_start.saturating_add(tile_height) > cfg.height {
+                return Err(McError::Launch(
+                    "Kerr slowlight tile strip out of bounds".into(),
+                ));
+            }
+            let n_pixels = cfg
+                .width
+                .checked_mul(tile_height)
+                .ok_or_else(|| McError::Launch("tile pixel count overflow".into()))?;
+            let stride = u64::from(cfg.max_steps) * 4 + 16;
+            let max_chunk_spp = exec.chunk_spp_override.map_or_else(
+                || auto_chunk_spp(n_pixels, cfg.spp, rt.info.total_vram_bytes),
+                |s| s.max(1).min(cfg.spp),
+            );
+            let max_chunk_rays =
+                n_pixels.saturating_mul(usize::try_from(max_chunk_spp).unwrap_or(1));
+            self.ensure_workspace(rt, n_pixels, max_chunk_rays)?;
+
+            let cam = build_kerr_camera(cfg)?;
+            let params_arr = [
+                medium.mass,
+                medium.spin,
+                cam.eye.x,
+                cam.eye.y,
+                cam.eye.z,
+                cam.fwd.u,
+                cam.fwd.v,
+                cam.fwd.w,
+                cam.right.u,
+                cam.right.v,
+                cam.right.w,
+                cam.up.u,
+                cam.up.v,
+                cam.up.w,
+                cam.half_w,
+                cam.half_h,
+                medium.r_outer,
+                medium.rho_in,
+                medium.rho_out,
+                medium.disk_sigma0,
+                medium.corona_sigma0,
+                medium.albedo,
+                medium.hg_asymmetry,
+                medium.t_peak_k,
+                cfg.camera_radius,
+                medium.disk_time,
+                cfg.flare_radius,
+                cfg.flare_phase,
+                cfg.flare_width,
+                cfg.flare_temp_k,
+            ];
+            let d_params = rt.htod(&self.stream, &params_arr)?;
+            {
+                let ws = self
+                    .ws
+                    .as_mut()
+                    .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.r)?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.g)?;
+                rt.memset_zeros(&self.stream, &mut ws.accum.b)?;
+            }
+            let w_u32 = u32::try_from(cfg.width).unwrap_or(1);
+            let h_u32 = u32::try_from(cfg.height).unwrap_or(1);
+            let rs_u32 = u32::try_from(row_start).unwrap_or(0);
+            let th_u32 = u32::try_from(tile_height).unwrap_or(1);
+            let sl_u32 = u32::from(cfg.slow_light);
+            let fl_u32 = u32::from(cfg.flare);
+            let mut sample_offset = 0_u32;
+            while sample_offset < cfg.spp {
+                let chunk_spp = max_chunk_spp.min(cfg.spp - sample_offset);
+                let chunk_rays =
+                    n_pixels.saturating_mul(usize::try_from(chunk_spp).unwrap_or(1));
+                let grid = u32::try_from(chunk_rays)
+                    .unwrap_or(1)
+                    .div_ceil(DEFAULT_BLOCK_DIM);
+                {
+                    let ws = self
+                        .ws
+                        .as_mut()
+                        .ok_or_else(|| McError::Launch("missing GPU workspace".into()))?;
+                    GpuLaunch::new(
+                        &self.stream,
+                        &self.kernels.kerr_slowlight,
+                        &super::GRRT_KERR_SLOWLIGHT_TRACE_DESCRIPTOR,
+                    )
+                    .u32(&w_u32)
+                    .u32(&h_u32)
+                    .u32(&rs_u32)
+                    .u32(&th_u32)
+                    .u32(&cfg.spp)
+                    .u32(&sample_offset)
+                    .u32(&chunk_spp)
+                    .u64(&cfg.seed)
+                    .u64(&cfg.frame_index)
+                    .u64(&stride)
+                    .u32(&cfg.max_steps)
+                    .const_f64(&d_params, params_arr.len())
+                    .u32(&sl_u32)
+                    .u32(&fl_u32)
+                    .mut_f64(&mut ws.rays.rad_r, chunk_rays)
+                    .mut_f64(&mut ws.rays.rad_g, chunk_rays)
+                    .mut_f64(&mut ws.rays.rad_b, chunk_rays)
+                    .mut_u32(&mut ws.sc.ray_err, chunk_rays)
+                    .launch_1d(grid, DEFAULT_BLOCK_DIM)?;
+                }
+                self.accumulate_kerr_and_check(rt, n_pixels, chunk_rays, chunk_spp)?;
+                sample_offset = sample_offset.saturating_add(chunk_spp);
+            }
+            self.finalize_gpu_frame(rt, cfg.width, tile_height, cfg.spp, n_pixels)
+        }
+
+        /// Renders a 3D GRMHD snapshot frame directly on GPU.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid inputs or CUDA launch failure.
+        pub fn render_kerr_grmhd_frame(
+            &self,
+            cfg: &KerrRenderConfig,
+            grid: &crate::grmhd::GrmhdGrid,
+            rt: &CudaRuntime,
+        ) -> Result<FrameBuffer, McError> {
+            let _ = validate_kerr_config(cfg)?;
+            let cam = build_kerr_camera(cfg)?;
+            let n_px = cfg
+                .width
+                .checked_mul(cfg.height)
+                .ok_or_else(|| McError::Launch("GRMHD frame overflow".into()))?;
+            let n_cells = grid.len();
+            let s = &self.stream;
+            let d_rho = rt.htod(s, &grid.rho)?;
+            let d_u = rt.htod(s, &grid.u_int)?;
+            let d_sig = rt.htod(s, &grid.sigma_tot)?;
+            let cam_arr = [
+                cam.eye.x,
+                cam.eye.y,
+                cam.eye.z,
+                cam.fwd.u,
+                cam.fwd.v,
+                cam.fwd.w,
+                cam.right.u,
+                cam.right.v,
+                cam.right.w,
+                cam.up.u,
+                cam.up.v,
+                cam.up.w,
+                cam.half_w,
+                cam.half_h,
+                grid.r_in,
+                grid.r_out,
+                grid.spin,
+            ];
+            let d_cam = rt.htod(s, &cam_arr)?;
+            let mut d_r = rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_g = rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_b = rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_abs = rt.alloc_zeros::<u64>(s, n_px)?;
+            let nr_u = u32::try_from(grid.nr).unwrap_or(1);
+            let nt_u = u32::try_from(grid.ntheta).unwrap_or(1);
+            let np_u = u32::try_from(grid.nphi).unwrap_or(1);
+            let w_u = u32::try_from(cfg.width).unwrap_or(1);
+            let h_u = u32::try_from(cfg.height).unwrap_or(1);
+            let gdim = u32::try_from(n_px).unwrap_or(1).div_ceil(DEFAULT_BLOCK_DIM);
+            GpuLaunch::new(
+                s,
+                &self.kernels.kerr_grmhd,
+                &super::GRRT_KERR_GRMHD_TRACE_DESCRIPTOR,
+            )
+            .const_f64(&d_rho, n_cells)
+            .const_f64(&d_u, n_cells)
+            .const_f64(&d_sig, n_cells)
+            .const_f64(&d_cam, cam_arr.len())
+            .u32(&nr_u)
+            .u32(&nt_u)
+            .u32(&np_u)
+            .u32(&w_u)
+            .u32(&h_u)
+            .u32(&cfg.spp)
+            .u32(&cfg.max_steps)
+            .u64(&cfg.seed)
+            .mut_f64(&mut d_r, n_px)
+            .mut_f64(&mut d_g, n_px)
+            .mut_f64(&mut d_b, n_px)
+            .mut_u64(&mut d_abs, n_px)
+            .launch_1d(gdim, DEFAULT_BLOCK_DIM)?;
+            let hr = rt.dtoh(s, &d_r)?;
+            let hg = rt.dtoh(s, &d_g)?;
+            let hb = rt.dtoh(s, &d_b)?;
+            let ha = rt.dtoh(s, &d_abs)?;
+            let mut rgb = Vec::with_capacity(n_px);
+            let mut red_sum = 0.0_f64;
+            for i in 0..n_px {
+                let rv = hr.get(i).copied().unwrap_or(0.0);
+                let gv = hg.get(i).copied().unwrap_or(0.0);
+                let bv = hb.get(i).copied().unwrap_or(0.0);
+                red_sum += rv;
+                rgb.push([rv, gv, bv]);
+            }
+            let hor: u64 = ha.iter().sum();
+            Ok(FrameBuffer {
+                width: cfg.width,
+                height: cfg.height,
+                rgb,
+                real_collisions: 0,
+                virtual_collisions: 0,
+                boundary_events: 0,
+                horizon_absorptions: hor,
+                red_channel_sum: red_sum,
+                global_red_tally: red_sum,
+            })
         }
     }
 
@@ -1243,10 +1674,11 @@ mod live {
         stream: Arc<CudaStream>,
         pol_step: CudaFunction,
         pol_transport: CudaFunction,
+        pol_trace: CudaFunction,
     }
 
     impl GpuKerrPolSolver {
-        /// Compiles and loads both polarized Kerr CUDA entry points on `rt`.
+        /// Compiles and loads all three polarized Kerr CUDA entry points on `rt`.
         ///
         /// # Errors
         ///
@@ -1265,7 +1697,84 @@ mod live {
                     &pol_mod,
                     "grrt_kerr_pol_transport",
                 )?,
+                pol_trace: CudaRuntime::load_function(&pol_mod, "grrt_kerr_pol_trace")?,
             })
+        }
+
+        /// Renders a full 4-Stokes polarized Kerr frame directly on GPU.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid inputs or CUDA launch failure.
+        pub fn render_kerr_pol_frame(
+            &self,
+            rt: &CudaRuntime,
+            cfg: &KerrRenderConfig,
+            spin: f64,
+            freq_ghz: f64,
+        ) -> Result<crate::pol::StokesMap, McError> {
+            let metric = crate::kerr::KerrMetric::new(1.0, spin)?;
+            let cam = build_kerr_camera(cfg)?;
+            let mut map = crate::pol::StokesMap::zeros(cfg.width, cfg.height, freq_ghz)?;
+            let n_px = cfg
+                .width
+                .checked_mul(cfg.height)
+                .ok_or_else(|| McError::Launch("pol frame overflow".into()))?;
+            if n_px == 0 {
+                return Ok(map);
+            }
+            let cam_arr = [
+                cam.eye.x,
+                cam.eye.y,
+                cam.eye.z,
+                cam.fwd.u,
+                cam.fwd.v,
+                cam.fwd.w,
+                cam.right.u,
+                cam.right.v,
+                cam.right.w,
+                cam.up.u,
+                cam.up.v,
+                cam.up.w,
+                cam.half_w,
+                cam.half_h,
+                metric.isco_prograde(),
+                metric.horizon_radius(),
+            ];
+            let s = &self.stream;
+            let d_cam = rt.htod(s, &cam_arr)?;
+            let mut d_i = rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_q = rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_u = rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_v = rt.alloc_zeros::<f64>(s, n_px)?;
+            let w_u = u32::try_from(cfg.width).unwrap_or(1);
+            let h_u = u32::try_from(cfg.height).unwrap_or(1);
+            let grid = u32::try_from(n_px).unwrap_or(1).div_ceil(DEFAULT_BLOCK_DIM);
+            GpuLaunch::new(s, &self.pol_trace, &super::GRRT_KERR_POL_TRACE_DESCRIPTOR)
+                .const_f64(&d_cam, cam_arr.len())
+                .u32(&w_u)
+                .u32(&h_u)
+                .u32(&cfg.max_steps)
+                .f64(&spin)
+                .f64(&freq_ghz)
+                .mut_f64(&mut d_i, n_px)
+                .mut_f64(&mut d_q, n_px)
+                .mut_f64(&mut d_u, n_px)
+                .mut_f64(&mut d_v, n_px)
+                .launch_1d(grid, DEFAULT_BLOCK_DIM)?;
+            let hi = rt.dtoh(s, &d_i)?;
+            let hq = rt.dtoh(s, &d_q)?;
+            let hu = rt.dtoh(s, &d_u)?;
+            let hv = rt.dtoh(s, &d_v)?;
+            for (idx, dst) in map.pixels.iter_mut().enumerate() {
+                *dst = crate::pol::StokesVector::new(
+                    hi.get(idx).copied().unwrap_or(0.0),
+                    hq.get(idx).copied().unwrap_or(0.0),
+                    hu.get(idx).copied().unwrap_or(0.0),
+                    hv.get(idx).copied().unwrap_or(0.0),
+                );
+            }
+            Ok(map)
         }
 
         /// Validates and launches `grrt_kerr_pol_step` on device Stokes buffers.
@@ -1379,6 +1888,228 @@ mod live {
         }
     }
 
+    /// GPU 5-octave pyramid bloom and exact display tonemapper (`postproc_bloom.cu`).
+    pub struct GpuPostProc {
+        stream: Arc<CudaStream>,
+        regrade: CudaFunction,
+        bright_down2: CudaFunction,
+        down2: CudaFunction,
+        blur_h: CudaFunction,
+        blur_v: CudaFunction,
+        accum_up: CudaFunction,
+        tonemap_u8: CudaFunction,
+    }
+
+    impl GpuPostProc {
+        /// Compiles and loads all 7 `postproc_bloom.cu` entry points on `rt`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] on `NVRTC` compilation or lookup failure.
+        pub fn new(rt: &CudaRuntime, cache: &PtxDiskCache) -> Result<Self, McError> {
+            let m = rt.compile_and_load_module(
+                cache,
+                "postproc_bloom",
+                super::POSTPROC_BLOOM_SRC,
+                &[],
+            )?;
+            Ok(Self {
+                stream: rt.default_stream(),
+                regrade: CudaRuntime::load_function(&m, "postproc_regrade_hdr")?,
+                bright_down2: CudaRuntime::load_function(&m, "postproc_bright_down2")?,
+                down2: CudaRuntime::load_function(&m, "postproc_down2")?,
+                blur_h: CudaRuntime::load_function(&m, "postproc_blur_h")?,
+                blur_v: CudaRuntime::load_function(&m, "postproc_blur_v")?,
+                accum_up: CudaRuntime::load_function(&m, "postproc_accum_up")?,
+                tonemap_u8: CudaRuntime::load_function(&m, "postproc_tonemap_u8")?,
+            })
+        }
+
+        /// Runs linear regrade, 5-octave pyramid bloom, and exact display
+        /// tonemapping on GPU, returning packed `RGB` `u8` pixels (`3*w*h`).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid dimensions or CUDA failure.
+        #[allow(
+            clippy::too_many_lines,
+            reason = "orchestrates 5-octave GPU pyramid bloom and tonemap pipeline"
+        )]
+        pub fn encode_hdr_rgb_u8(
+            &self,
+            rt: &CudaRuntime,
+            img: &crate::ppm::HdrImage,
+            bloom_strength: f64,
+            mode: crate::ppm::ToneMapMode,
+        ) -> Result<Vec<u8>, McError> {
+            let w = img.width;
+            let h = img.height;
+            let n_px = w
+                .checked_mul(h)
+                .ok_or_else(|| McError::Launch("postproc pixel overflow".into()))?;
+            if n_px == 0 {
+                return Ok(Vec::new());
+            }
+            let mut in_bits = Vec::with_capacity(n_px * 3);
+            for p in &img.rgb_f32 {
+                in_bits.push(p[0].to_bits());
+                in_bits.push(p[1].to_bits());
+                in_bits.push(p[2].to_bits());
+            }
+            let s = &self.stream;
+            let d_in = rt.htod(s, &in_bits)?;
+            let (mode_id, out_mode) = match mode {
+                crate::ppm::ToneMapMode::AcesFilmic => (0_u32, 0_u32),
+                crate::ppm::ToneMapMode::LuptonAsinh => (1_u32, 1_u32),
+                crate::ppm::ToneMapMode::GargantuaOrange => (2_u32, 0_u32),
+                crate::ppm::ToneMapMode::JwstInfrared => (3_u32, 1_u32),
+                crate::ppm::ToneMapMode::MonochromeBw => (4_u32, 4_u32),
+            };
+            let n_u32 = u32::try_from(n_px).unwrap_or(1);
+            let w_u32 = u32::try_from(w).unwrap_or(1);
+            let h_u32 = u32::try_from(h).unwrap_or(1);
+            let g_full = n_u32.div_ceil(DEFAULT_BLOCK_DIM);
+
+            let d_base = if mode_id >= 2 {
+                let mut d_rg = rt.alloc_zeros::<u32>(s, n_px * 3)?;
+                GpuLaunch::new(s, &self.regrade, &super::POSTPROC_REGRADE_DESCRIPTOR)
+                    .const_u32(&d_in, n_px * 3)
+                    .mut_u32(&mut d_rg, n_px * 3)
+                    .u32(&mode_id)
+                    .u32(&n_u32)
+                    .launch_1d(g_full, DEFAULT_BLOCK_DIM)?;
+                d_rg
+            } else {
+                d_in
+            };
+
+            let use_bloom = bloom_strength.is_finite() && bloom_strength > 0.0;
+            let (l0_w, l0_h, d_bloom) = if use_bloom {
+                let l0w = w.div_ceil(2).max(1);
+                let l0h = h.div_ceil(2).max(1);
+                let mut lvls: Vec<(usize, usize, CudaSlice<u32>)> = Vec::with_capacity(5);
+                let mut d0 = rt.alloc_zeros::<u32>(s, l0w * l0h * 3)?;
+                let l0w_u = u32::try_from(l0w).unwrap_or(1);
+                let l0h_u = u32::try_from(l0h).unwrap_or(1);
+                let g0 = u32::try_from(l0w * l0h)
+                    .unwrap_or(1)
+                    .div_ceil(DEFAULT_BLOCK_DIM);
+                GpuLaunch::new(
+                    s,
+                    &self.bright_down2,
+                    &super::POSTPROC_BRIGHT_DOWN2_DESCRIPTOR,
+                )
+                .const_u32(&d_base, n_px * 3)
+                .mut_u32(&mut d0, l0w * l0h * 3)
+                .u32(&w_u32)
+                .u32(&h_u32)
+                .u32(&l0w_u)
+                .u32(&l0h_u)
+                .launch_1d(g0, DEFAULT_BLOCK_DIM)?;
+                lvls.push((l0w, l0h, d0));
+                while lvls.len() < 5 {
+                    let Some((pw, ph, prev)) = lvls.last() else {
+                        break;
+                    };
+                    if *pw <= 1 && *ph <= 1 {
+                        break;
+                    }
+                    let nw = pw.div_ceil(2).max(1);
+                    let nh = ph.div_ceil(2).max(1);
+                    let mut next = rt.alloc_zeros::<u32>(s, nw * nh * 3)?;
+                    let pw_u = u32::try_from(*pw).unwrap_or(1);
+                    let ph_u = u32::try_from(*ph).unwrap_or(1);
+                    let nw_u = u32::try_from(nw).unwrap_or(1);
+                    let nh_u = u32::try_from(nh).unwrap_or(1);
+                    let gn = u32::try_from(nw * nh)
+                        .unwrap_or(1)
+                        .div_ceil(DEFAULT_BLOCK_DIM);
+                    GpuLaunch::new(s, &self.down2, &super::POSTPROC_DOWN2_DESCRIPTOR)
+                        .const_u32(prev, pw * ph * 3)
+                        .mut_u32(&mut next, nw * nh * 3)
+                        .u32(&pw_u)
+                        .u32(&ph_u)
+                        .u32(&nw_u)
+                        .u32(&nh_u)
+                        .launch_1d(gn, DEFAULT_BLOCK_DIM)?;
+                    lvls.push((nw, nh, next));
+                }
+                let mut d_tmp = rt.alloc_zeros::<u32>(s, l0w * l0h * 3)?;
+                for (lw, lh, buf) in &mut lvls {
+                    let lpx = *lw * *lh;
+                    let lw_u = u32::try_from(*lw).unwrap_or(1);
+                    let lh_u = u32::try_from(*lh).unwrap_or(1);
+                    let gl = u32::try_from(lpx).unwrap_or(1).div_ceil(DEFAULT_BLOCK_DIM);
+                    GpuLaunch::new(s, &self.blur_h, &super::POSTPROC_BLUR_H_DESCRIPTOR)
+                        .const_u32(buf, lpx * 3)
+                        .mut_u32(&mut d_tmp, lpx * 3)
+                        .u32(&lw_u)
+                        .u32(&lh_u)
+                        .launch_1d(gl, DEFAULT_BLOCK_DIM)?;
+                    GpuLaunch::new(s, &self.blur_v, &super::POSTPROC_BLUR_V_DESCRIPTOR)
+                        .const_u32(&d_tmp, lpx * 3)
+                        .mut_u32(buf, lpx * 3)
+                        .u32(&lw_u)
+                        .u32(&lh_u)
+                        .launch_1d(gl, DEFAULT_BLOCK_DIM)?;
+                }
+                let weights = [0.34_f64, 0.28_f64, 0.20_f64, 0.12_f64, 0.06_f64];
+                let mut wsum = 0.0_f64;
+                for i in 0..lvls.len() {
+                    wsum += weights.get(i).copied().unwrap_or(0.06);
+                }
+                let inv_w = if wsum > 0.0 { 1.0 / wsum } else { 1.0 };
+                let mut d_acc = rt.alloc_zeros::<u32>(s, l0w * l0h * 3)?;
+                for (i, (lw, lh, buf)) in lvls.iter().enumerate() {
+                    let wt = weights.get(i).copied().unwrap_or(0.06) * inv_w;
+                    let rep = u32::from(i == 0);
+                    let lw_u = u32::try_from(*lw).unwrap_or(1);
+                    let lh_u = u32::try_from(*lh).unwrap_or(1);
+                    GpuLaunch::new(
+                        s,
+                        &self.accum_up,
+                        &super::POSTPROC_ACCUM_UP_DESCRIPTOR,
+                    )
+                    .const_u32(buf, *lw * *lh * 3)
+                    .mut_u32(&mut d_acc, l0w * l0h * 3)
+                    .u32(&lw_u)
+                    .u32(&lh_u)
+                    .u32(&l0w_u)
+                    .u32(&l0h_u)
+                    .f64(&wt)
+                    .u32(&rep)
+                    .launch_1d(g0, DEFAULT_BLOCK_DIM)?;
+                }
+                (l0w_u, l0h_u, d_acc)
+            } else {
+                let d_empty = rt.alloc_zeros::<u32>(s, 3)?;
+                (0_u32, 0_u32, d_empty)
+            };
+
+            let b_len = if use_bloom {
+                usize::try_from(l0_w).unwrap_or(1)
+                    * usize::try_from(l0_h).unwrap_or(1)
+                    * 3
+            } else {
+                3
+            };
+            let mut d_out = rt.alloc_zeros::<u8>(s, n_px * 3)?;
+            let eff_bloom = if use_bloom { bloom_strength } else { 0.0 };
+            GpuLaunch::new(s, &self.tonemap_u8, &super::POSTPROC_TONEMAP_U8_DESCRIPTOR)
+                .const_u32(&d_base, n_px * 3)
+                .const_u32(&d_bloom, b_len)
+                .mut_u8(&mut d_out, n_px * 3)
+                .u32(&w_u32)
+                .u32(&h_u32)
+                .u32(&l0_w)
+                .u32(&l0_h)
+                .f64(&eff_bloom)
+                .u32(&out_mode)
+                .launch_1d(g_full, DEFAULT_BLOCK_DIM)?;
+            rt.dtoh(s, &d_out)
+        }
+    }
+
     /// Convenience wrapper rendering one frame with default [`GpuExecOptions`].
     ///
     /// # Errors
@@ -1398,7 +2129,8 @@ mod live {
 
 #[cfg(feature = "cuda")]
 pub use live::{
-    GpuKerrPolSolver, GpuRenderer, render_frame_cuda_gpu, render_kerr_frame_cuda_gpu,
+    GpuKerrPolSolver, GpuPostProc, GpuRenderer, render_frame_cuda_gpu,
+    render_kerr_frame_cuda_gpu,
 };
 
 // - tests section                                                                    - //

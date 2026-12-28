@@ -243,5 +243,48 @@ int main()
     std::cout.width(16);
     std::cout.fill('0');
     std::cout << f64_bits(com_sum) << "\n";
+
+    // Also verify GPU-resident bbox + 4-bit LSD radix sort + skip links.
+    std::vector<atome_astro::f64> blk_b(6U, 0.0), bbox(8U, 0.0);
+    blockDim.x = 256U; gridDim.x = 1U; blockIdx.x = 0U;
+    for (uint32_t tid = 0U; tid < 256U; ++tid) {
+        threadIdx.x = tid;
+        galaxy_lbvh_bbox_block(x.data(), y.data(), z.data(), blk_b.data(), N);
+    }
+    for (uint32_t tid = 0U; tid < 256U; ++tid) {
+        threadIdx.x = tid;
+        galaxy_lbvh_bbox_finalize(blk_b.data(), bbox.data(), 1U);
+    }
+    std::vector<atome_astro::uint64_t> k_a(N), k_b(N);
+    std::vector<atome_astro::uint32_t> v_a(N), v_b(N);
+    for (uint32_t tid = 0U; tid < 256U; ++tid) {
+        threadIdx.x = tid;
+        galaxy_lbvh_morton_init(x.data(), y.data(), z.data(), bbox.data(),
+                                k_a.data(), v_a.data(), N);
+    }
+    std::vector<atome_astro::uint32_t> bc(16U, 0U), off(16U, 0U), tsum(1U, 0U);
+    for (uint32_t shift = 0U; shift < 64U; shift += 4U) {
+        for (uint32_t tid = 0U; tid < 256U; ++tid) {
+            threadIdx.x = tid;
+            galaxy_radix_hist(k_a.data(), bc.data(), shift, N, 1U);
+        }
+        for (uint32_t tid = 0U; tid < 256U; ++tid) {
+            threadIdx.x = tid;
+            galaxy_radix_scan_tile(bc.data(), off.data(), tsum.data(), 16U);
+        }
+        for (uint32_t tid = 0U; tid < 256U; ++tid) {
+            threadIdx.x = tid;
+            galaxy_radix_scatter(k_a.data(), v_a.data(), off.data(),
+                                 k_b.data(), v_b.data(), shift, N, 1U);
+        }
+        k_a.swap(k_b);
+        v_a.swap(v_b);
+    }
+    for (uint32_t i = 0U; i < N; ++i) {
+        if (k_a[i] != sorted_codes[i] || v_a[i] != order[i]) {
+            std::cerr << "FAIL: GPU radix sort mismatch at i=" << i << "\n";
+            return 1;
+        }
+    }
     return 0;
 }

@@ -419,7 +419,10 @@ fn append_disk(
             // Secondary branching spurs / flocculent feathers off primary arms.
             let spur_off = 0.28 + 0.34 * rng.next_f64()?;
             let sign = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
-            (true, spiral_phi + sign * spur_off + 0.18 * sample_normal(&mut rng)?)
+            (
+                true,
+                spiral_phi + sign * spur_off + 0.18 * sample_normal(&mut rng)?,
+            )
         } else if u_arm < if grand_design_mode { 0.72 } else { 0.65 } {
             let spread = if grand_design_mode { 0.26 } else { 0.34 };
             (true, spiral_phi + spread * sample_normal(&mut rng)?)
@@ -962,12 +965,11 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                         if let Some(vz) = s.vz.get_mut(i) {
                             *vz *= 0.45;
                         }
-                        let r = s
-                            .x
-                            .get(i)
-                            .copied()
-                            .unwrap_or(0.0)
-                            .hypot(s.y.get(i).copied().unwrap_or(0.0));
+                        let r =
+                            s.x.get(i)
+                                .copied()
+                                .unwrap_or(0.0)
+                                .hypot(s.y.get(i).copied().unwrap_or(0.0));
                         if let Some(tk) = s.temp_k.get_mut(i) {
                             let rim = ((r - 5.0) / 5.0).clamp(0.0, 1.0);
                             *tk = 5_000.0 + 6_000.0 * rim;
@@ -1086,12 +1088,10 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
                 let (r, phi) = if k % 4 == 0 {
                     let spoke = f64::from(u32::try_from(k % 8).unwrap_or(0));
                     let rr = 2.0 + 4.8 * rng.next_f64()?;
-                    (
-                        rr,
-                        spoke * (TAU / 8.0)
-                            + 0.24 * rr
-                            + 0.065 * sample_normal(&mut rng)?,
-                    )
+                    let pp = spoke * (TAU / 8.0)
+                        + 0.24 * rr
+                        + 0.065 * sample_normal(&mut rng)?;
+                    (rr, pp)
                 } else {
                     let rr = (6.8 + 0.34 * sample_normal(&mut rng)?).max(2.5);
                     (rr, TAU * rng.next_f64()?)

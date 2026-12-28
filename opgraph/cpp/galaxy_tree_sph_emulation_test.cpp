@@ -350,14 +350,19 @@ ParityBits run_parity(const bool reversed_cta)
     std::vector<f64> rho(n, 0.0), h_s(n, h_def), u_int(n, 0.1);
     std::vector<f64> div_v(n, 0.0), curl_v(n, 0.0), bal(n, 1.0);
     std::vector<f64> prs(n, 0.0), cs(n, 0.0);
+    std::vector<uint32_t> gas_order(n);
+    std::vector<uint32_t> has_gas(tree.left.size(), 1U);
+    for (uint32_t i = 0U; i < n; ++i) {
+        gas_order[i] = i;
+    }
 
     atome_astro_shim::launch_permuted_1d(sched, n_blks, 256U, [&] {
         galaxy_sph_density_h(
-            gas_idx.data(), x.data(), y.data(), z.data(),
+            gas_idx.data(), gas_order.data(), x.data(), y.data(), z.data(),
             vx.data(), vy.data(), vz.data(), mass.data(), kind.data(),
             rho.data(), h_s.data(), u_int.data(), div_v.data(),
             curl_v.data(), bal.data(), prs.data(), cs.data(),
-            tree.left.data(), tree.skip_index.data(),
+            tree.left.data(), tree.skip_index.data(), has_gas.data(),
             tree.min_x.data(), tree.min_y.data(), tree.min_z.data(),
             tree.max_x.data(), tree.max_y.data(), tree.max_z.data(),
             tree.leaf_start.data(), tree.leaf_count.data(),
@@ -369,11 +374,12 @@ ParityBits run_parity(const bool reversed_cta)
     std::vector<f64> ax_h(n, 0.0), ay_h(n, 0.0), az_h(n, 0.0), du(n, 0.0);
     atome_astro_shim::launch_permuted_1d(sched, n_blks, 256U, [&] {
         galaxy_sph_forces(
-            gas_idx.data(), p2g.data(), x.data(), y.data(), z.data(),
-            vx.data(), vy.data(), vz.data(), mass.data(),
+            gas_idx.data(), gas_order.data(), p2g.data(), x.data(), y.data(),
+            z.data(), vx.data(), vy.data(), vz.data(), mass.data(),
             rho.data(), h_s.data(), prs.data(), cs.data(), bal.data(),
             ax_h.data(), ay_h.data(), az_h.data(), du.data(),
-            tree.left.data(), tree.skip_index.data(), tree.max_h.data(),
+            tree.left.data(), tree.skip_index.data(), has_gas.data(),
+            tree.max_h.data(),
             tree.min_x.data(), tree.min_y.data(), tree.min_z.data(),
             tree.max_x.data(), tree.max_y.data(), tree.max_z.data(),
             tree.leaf_start.data(), tree.leaf_count.data(),

@@ -251,11 +251,14 @@ sph_aabb_dist2(const f64 px, const f64 py, const f64 pz,
         && \pointer(node_aabb_max_z, 2*n-1, read)
         && \pointer(node_leaf_start, 2*n-1, read)
         && \pointer(node_leaf_count, 2*n-1, read)
+        && \pointer(node_has_gas, 2*n-1, read)
+        && \pointer(gas_order, n_gas, read)
         && \pointer(sorted_indices, n, read);
-  ensures each thread gi < n_gas writes disjoint gas slot gi with zero races;
+  ensures each thread tid < n_gas writes disjoint gas slot gas_order[tid];
 @*/
 extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
     const atome_astro::uint32_t* __restrict__ gas_idx,
+    const atome_astro::uint32_t* __restrict__ gas_order,
     const atome_astro::f64* __restrict__ x,
     const atome_astro::f64* __restrict__ y,
     const atome_astro::f64* __restrict__ z,
@@ -274,6 +277,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
     atome_astro::f64* __restrict__ cs_out,
     const atome_astro::uint32_t* __restrict__ node_left,
     const atome_astro::uint32_t* __restrict__ node_skip,
+    const atome_astro::uint32_t* __restrict__ node_has_gas,
     const atome_astro::f64* __restrict__ node_aabb_min_x,
     const atome_astro::f64* __restrict__ node_aabb_min_y,
     const atome_astro::f64* __restrict__ node_aabb_min_z,
@@ -291,7 +295,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
     const atome_astro::uint32_t n_gas,
     const atome_astro::uint32_t n)
 {
-    const atome_astro::uint32_t gi = blockIdx.x * 256U + threadIdx.x;
+    const atome_astro::uint32_t tid = blockIdx.x * 256U + threadIdx.x;
+    if (tid >= n_gas) {
+        return;
+    }
+    const atome_astro::uint32_t gi = atome_astro::ro_load(gas_order + tid);
     if (gi >= n_gas) {
         return;
     }
@@ -334,6 +342,10 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
                 atome_astro::ro_load(node_leaf_count + cur);
             const atome_astro::uint32_t skip =
                 atome_astro::ro_load(node_skip + cur);
+            if (atome_astro::ro_load(node_has_gas + cur) == 0U) {
+                cur = skip;
+                continue;
+            }
             const atome_astro::f64 d2 = atome_astro::sph_aabb_dist2(
                 xi, yi, zi,
                 atome_astro::ro_load(node_aabb_min_x + cur),
@@ -475,12 +487,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
         && \pointer(node_aabb_max_z, 2*n-1, read)
         && \pointer(node_leaf_start, 2*n-1, read)
         && \pointer(node_leaf_count, 2*n-1, read)
+        && \pointer(node_has_gas, 2*n-1, read)
+        && \pointer(gas_order, n_gas, read)
         && \pointer(sorted_indices, n, read);
-  ensures each thread gi < n_gas writes strictly disjoint gas slot gi with
-          zero indirect writes and zero races;
+  ensures each thread tid < n_gas writes disjoint gas slot gas_order[tid];
 @*/
 extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_forces(
     const atome_astro::uint32_t* __restrict__ gas_idx,
+    const atome_astro::uint32_t* __restrict__ gas_order,
     const atome_astro::uint32_t* __restrict__ particle_to_gas,
     const atome_astro::f64* __restrict__ x,
     const atome_astro::f64* __restrict__ y,
@@ -500,6 +514,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_forces(
     atome_astro::f64* __restrict__ du_dt,
     const atome_astro::uint32_t* __restrict__ node_left,
     const atome_astro::uint32_t* __restrict__ node_skip,
+    const atome_astro::uint32_t* __restrict__ node_has_gas,
     const atome_astro::f64* __restrict__ node_max_h,
     const atome_astro::f64* __restrict__ node_aabb_min_x,
     const atome_astro::f64* __restrict__ node_aabb_min_y,
@@ -515,7 +530,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_forces(
     const atome_astro::uint32_t n_gas,
     const atome_astro::uint32_t n)
 {
-    const atome_astro::uint32_t gi = blockIdx.x * 256U + threadIdx.x;
+    const atome_astro::uint32_t tid = blockIdx.x * 256U + threadIdx.x;
+    if (tid >= n_gas) {
+        return;
+    }
+    const atome_astro::uint32_t gi = atome_astro::ro_load(gas_order + tid);
     if (gi >= n_gas) {
         return;
     }
@@ -552,6 +571,10 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_forces(
             atome_astro::ro_load(node_leaf_count + cur);
         const atome_astro::uint32_t skip =
             atome_astro::ro_load(node_skip + cur);
+        if (atome_astro::ro_load(node_has_gas + cur) == 0U) {
+            cur = skip;
+            continue;
+        }
         const atome_astro::f64 nmh =
             atome_astro::ro_load(node_max_h + cur);
         const atome_astro::f64 mh = (h_i > nmh) ? h_i : nmh;
