@@ -470,6 +470,9 @@ bool run_slowlight_flare_regression()
         std::fprintf(stderr, "FAIL: slowlight flare sum_r=%g\n", sum_r);
         return false;
     }
+    std::printf("SLOWLIGHT_RED_BITS=0x%016llx\n",
+                static_cast<unsigned long long>(
+                    atome_astro::astro_f64_to_bits(sum_r)));
     std::printf("kerr_slowlight_flare_regression: PASS "
                 "(n_rays=%u, sum_r=%.6f)\n",
                 n_rays, sum_r);
@@ -548,6 +551,9 @@ bool run_grmhd_smoke()
                      static_cast<unsigned long long>(sum_abs));
         return false;
     }
+    std::printf("GRMHD_RED_BITS=0x%016llx\n",
+                static_cast<unsigned long long>(
+                    atome_astro::astro_f64_to_bits(sum_r)));
     std::printf("kerr_grmhd_smoke: PASS (sum_r=%.6f, sum_abs=%llu)\n", sum_r,
                 static_cast<unsigned long long>(sum_abs));
     return true;

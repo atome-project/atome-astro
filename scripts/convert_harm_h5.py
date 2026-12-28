@@ -60,19 +60,33 @@ def generate_synthetic(args: argparse.Namespace) -> None:
                 x = (r - r_in) / r_span
                 radial = x * math.exp(1.0 - x) if r > r_in else 0.0
                 vert = math.exp(-0.5 * (z / h_w) ** 2)
-                mri = 1.0 + 0.18 * math.sin(2.0 * phi + 0.6 * r)
+                z_rel = z / h_w
+                twist = 0.85 * math.log1p(r) + 0.35 * z_rel
+                mri_1 = 0.34 * math.sin(1.0 * phi + 1.8 * twist)
+                mri_2 = 0.42 * math.sin(2.0 * phi + 2.6 * math.sqrt(r) + 0.7 * z_rel)
+                mri_3 = 0.28 * math.cos(3.0 * phi - 0.9 * r + 1.2 * z_rel)
+                mri_5 = 0.20 * math.sin(5.0 * phi + 1.4 * r - 0.8 * z_rel)
+                mri = max(0.95 + mri_1 + mri_2 + mri_3 + mri_5, 0.06)
                 torus = radial * vert * mri
                 jet = 0.0
-                if abs(z) > 1.5:
-                    r_sh = jet_r0 * math.sqrt(abs(z) / jet_r0)
-                    w_s = max(0.28 * r_sh, 0.35)
-                    jet = 0.08 * math.exp(-0.5 * ((r_cyl - r_sh) / w_s) ** 2)
+                if abs(z) > 1.4:
+                    r_sh = jet_r0 * (abs(z) / jet_r0) ** 0.58
+                    w_s = max(0.22 * r_sh, 0.24)
+                    helix = max(
+                        1.0 + 0.38 * math.sin(2.0 * phi - 0.75 * abs(z) + 0.4 * r_cyl),
+                        0.15,
+                    )
+                    jet = (
+                        0.08 * 0.65 * math.exp(-0.5 * ((r_cyl - r_sh) / w_s) ** 2)
+                        * helix
+                    )
                 rho = max(torus + jet, 0.0)
-                u_int = rho * (0.08 + 0.40 * vert)
+                jet_norm = jet / 0.08
+                u_int = rho * (0.05 + 0.30 * vert + 0.95 * jet_norm)
                 omega_k = 1.0 / (r * math.sqrt(r) + spin)
                 b_tor = 10.0 * vert * torus
-                b_pol = 4.5 * (jet / 0.08)
-                sig_t = 0.85 * rho
+                b_pol = 4.5 * jet_norm
+                sig_t = 0.45 * rho
                 sig_m = max(sig_t * MAJORANT_SAFETY, MAJORANT_FLOOR)
                 cells.append((
                     rho, u_int,
@@ -145,11 +159,11 @@ def main() -> None:
     p.add_argument("--input", help="Input HDF5 snapshot path")
     p.add_argument("--output", required=True, help="Output .atgrmhd file path")
     p.add_argument("--synthetic", action="store_true", help="Generate synthetic MAD")
-    p.add_argument("--nr", type=int, default=32)
-    p.add_argument("--ntheta", type=int, default=16)
-    p.add_argument("--nphi", type=int, default=16)
-    p.add_argument("--r-in", type=float, default=2.2)
-    p.add_argument("--r-out", type=float, default=50.0)
+    p.add_argument("--nr", type=int, default=128)
+    p.add_argument("--ntheta", type=int, default=64)
+    p.add_argument("--nphi", type=int, default=64)
+    p.add_argument("--r-in", type=float, default=1.4)
+    p.add_argument("--r-out", type=float, default=36.0)
     p.add_argument("--spin", type=float, default=0.998)
     args = p.parse_args()
 

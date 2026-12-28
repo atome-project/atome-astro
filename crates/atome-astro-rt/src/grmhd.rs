@@ -22,7 +22,7 @@ use atome_mc_kernel::rng::{CounterRng, SplitMix64};
 
 use crate::kerr::{
     KerrMetric, KerrRenderConfig, build_kerr_camera, kerr_adaptive_substep, kerr_derivs,
-    kerr_fields, kerr_init_null_momentum, kerr_rk4_step,
+    kerr_fields, kerr_init_null_momentum, kerr_redshift_factor, kerr_rk4_step,
 };
 use crate::medium::planck_blackbody_rgb;
 use crate::metric::background_sky_rgb;
@@ -323,7 +323,8 @@ impl GrmhdGrid {
     }
 
     /// Samples `(rho, u_int, sigma_tot, sigma_maj)` at Cartesian position `pos`
-    /// (with `y` as the spin axis matching `kerr.rs`).
+    /// using cell-centered 8-corner trilinear interpolation in spherical
+    /// `(r, theta, phi)` coordinates (`y` = spin axis matching `kerr.rs`).
     #[must_use]
     pub fn sample_cartesian(&self, pos: [f64; 3]) -> Option<(f64, f64, f64, f64)> {
         let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
@@ -337,19 +338,59 @@ impl GrmhdGrid {
         if phi < 0.0 {
             phi += std::f64::consts::TAU;
         }
-        let fr = (r - self.r_in) / (self.r_out - self.r_in) * usize_to_f64(self.nr);
-        let ft = (theta / std::f64::consts::PI) * usize_to_f64(self.ntheta);
-        let fp = (phi / std::f64::consts::TAU) * usize_to_f64(self.nphi);
-        let ir = floor_idx(fr, self.nr.saturating_sub(1));
-        let it = floor_idx(ft, self.ntheta.saturating_sub(1));
-        let ip = floor_idx(fp, self.nphi.saturating_sub(1));
-        let flat = self.cell_to_flat(ir, it, ip)?;
-        Some((
-            self.rho.get(flat).copied().unwrap_or(0.0),
-            self.u_int.get(flat).copied().unwrap_or(0.0),
-            self.sigma_tot.get(flat).copied().unwrap_or(0.0),
-            self.sigma_maj.get(flat).copied().unwrap_or(MAJORANT_FLOOR),
-        ))
+        let nr_f = usize_to_f64(self.nr);
+        let nt_f = usize_to_f64(self.ntheta);
+        let np_f = usize_to_f64(self.nphi);
+        let nr_max = self.nr.saturating_sub(1);
+        let nt_max = self.ntheta.saturating_sub(1);
+        let np_max = self.nphi.saturating_sub(1);
+
+        let fr = ((r - self.r_in) / (self.r_out - self.r_in) * nr_f - 0.5)
+            .clamp(0.0, usize_to_f64(nr_max));
+        let ir0 = floor_idx(fr, nr_max);
+        let ir1 = (ir0 + 1).min(nr_max);
+        let wr = (fr - usize_to_f64(ir0)).clamp(0.0, 1.0);
+
+        let ft = ((theta / std::f64::consts::PI) * nt_f - 0.5)
+            .clamp(0.0, usize_to_f64(nt_max));
+        let it0 = floor_idx(ft, nt_max);
+        let it1 = (it0 + 1).min(nt_max);
+        let wt = (ft - usize_to_f64(it0)).clamp(0.0, 1.0);
+
+        let mut fp = (phi / std::f64::consts::TAU) * np_f - 0.5;
+        if fp < 0.0 {
+            fp += np_f;
+        }
+        if fp >= np_f {
+            fp -= np_f;
+        }
+        let ip0 = floor_idx(fp, np_max);
+        let ip1 = if ip0 + 1 < self.nphi { ip0 + 1 } else { 0 };
+        let wp = (fp - usize_to_f64(ip0)).clamp(0.0, 1.0);
+
+        let mut acc_rho = 0.0_f64;
+        let mut acc_u = 0.0_f64;
+        let mut acc_sig = 0.0_f64;
+        let mut acc_maj = 0.0_f64;
+        for kp in 0_u32..2_u32 {
+            let ip = if kp == 0 { ip0 } else { ip1 };
+            let w_p = if kp == 0 { 1.0 - wp } else { wp };
+            for kt in 0_u32..2_u32 {
+                let it = if kt == 0 { it0 } else { it1 };
+                let w_pt = w_p * if kt == 0 { 1.0 - wt } else { wt };
+                for kr in 0_u32..2_u32 {
+                    let ir = if kr == 0 { ir0 } else { ir1 };
+                    let w_c = w_pt * if kr == 0 { 1.0 - wr } else { wr };
+                    let flat = self.cell_to_flat(ir, it, ip)?;
+                    acc_rho += w_c * self.rho.get(flat).copied().unwrap_or(0.0);
+                    acc_u += w_c * self.u_int.get(flat).copied().unwrap_or(0.0);
+                    acc_sig += w_c * self.sigma_tot.get(flat).copied().unwrap_or(0.0);
+                    acc_maj +=
+                        w_c * self.sigma_maj.get(flat).copied().unwrap_or(MAJORANT_FLOOR);
+                }
+            }
+        }
+        Some((acc_rho, acc_u, acc_sig, acc_maj))
     }
 
     /// Serializes the grid to `.atgrmhd` little-endian binary format.
@@ -576,27 +617,34 @@ pub fn generate_synthetic_mad(cfg: &SyntheticMadConfig) -> Result<GrmhdGrid, McE
                 };
                 let z_rel = z / cfg.h_width.max(0.1);
                 let vertical = (-0.5 * z_rel * z_rel).exp();
-                let mri = 1.0 + 0.18 * (2.0 * phi + 0.6 * r).sin();
+                let twist = 0.85 * r.ln_1p() + 0.35 * z_rel;
+                let mri_1 = 0.34 * (1.0 * phi + 1.8 * twist).sin();
+                let mri_2 = 0.42 * (2.0 * phi + 2.6 * r.sqrt() + 0.7 * z_rel).sin();
+                let mri_3 = 0.28 * (3.0 * phi - 0.9 * r + 1.2 * z_rel).cos();
+                let mri_5 = 0.20 * (5.0 * phi + 1.4 * r - 0.8 * z_rel).sin();
+                let mri = (0.95 + mri_1 + mri_2 + mri_3 + mri_5).max(0.06);
                 let torus_rho = cfg.rho_max * radial * vertical * mri;
 
                 // Hollow parabolic BZ jet sheath (evacuated spine near theta=0).
                 let abs_z = z.abs();
-                let jet_prof = if abs_z > 1.5 {
-                    let r_sheath = cfg.jet_r0 * (abs_z / cfg.jet_r0).sqrt();
-                    let w_s = (0.28 * r_sheath).max(0.35);
+                let jet_prof = if abs_z > 1.4 {
+                    let r_sheath = cfg.jet_r0 * (abs_z / cfg.jet_r0).powf(0.58);
+                    let w_s = (0.22 * r_sheath).max(0.24);
                     let d_s = (r_cyl - r_sheath) / w_s;
-                    cfg.jet_rho * (-0.5 * d_s * d_s).exp()
+                    let helix =
+                        1.0 + 0.38 * (2.0 * phi - 0.75 * abs_z + 0.4 * r_cyl).sin();
+                    cfg.jet_rho * 0.65 * (-0.5 * d_s * d_s).exp() * helix.max(0.15)
                 } else {
                     0.0
                 };
                 let rho = (torus_rho + jet_prof).max(0.0);
                 let jet_norm = jet_prof / cfg.jet_rho.max(1.0e-9);
-                let u_int = rho * (0.08 + 0.40 * vertical + 0.25 * jet_norm);
+                let u_int = rho * (0.05 + 0.30 * vertical + 0.95 * jet_norm);
 
                 let omega_k = 1.0 / (r * r.sqrt() + a);
                 let b_tor = cfg.b_max * vertical * (torus_rho / cfg.rho_max.max(1.0e-12));
                 let b_pol = cfg.b_max * 0.45 * (jet_prof / cfg.jet_rho.max(1.0e-12));
-                let sig_tot = 0.85 * rho;
+                let sig_tot = 0.45 * rho;
 
                 if let Some(d) = grid.rho.get_mut(flat) {
                     *d = rho;
@@ -659,6 +707,7 @@ pub fn render_kerr_grmhd_frame_cpu(
     let w_f = usize_to_f64(cfg.width.max(1));
     let h_f = usize_to_f64(cfg.height.max(1));
     let eye = [cam.eye.x, cam.eye.y, cam.eye.z];
+    let r_cam = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt();
     let mut rgb = vec![[0.0_f64; 3]; n_px];
 
     let trace_pixel = |px: usize, py: usize| -> ([f64; 3], u64) {
@@ -705,14 +754,29 @@ pub fn render_kerr_grmhd_frame_cpu(
                 let ds = kerr_adaptive_substep(r_ks, r_plus, 1.0);
                 let (np, nm) = kerr_rk4_step(pos, mom, 1.0, a, ds);
                 if let Some((rho, u_int, sig_t, _sig_m)) = grid.sample_cartesian(pos)
-                    && sig_t > 0.0
+                    && (rho > 1.0e-7 || sig_t > 1.0e-7)
                 {
-                    let dtau = sig_t * ds;
+                    let alpha_eff = 0.12 * sig_t;
+                    let g_raw = kerr_redshift_factor(pos, mom, 1.0, a, r_cam);
+                    let g = if g_raw.is_finite() && g_raw > 0.0 {
+                        g_raw.clamp(0.15, 2.4)
+                    } else {
+                        1.0
+                    };
+                    let u_over_rho = u_int / (rho + 1.0e-4);
+                    let t_emit =
+                        (2_000.0 + 13_000.0 * u_over_rho).clamp(1_200.0, 22_000.0);
+                    let t_obs = (t_emit * g).clamp(800.0, 32_000.0);
+                    let bb = planck_blackbody_rgb(t_obs);
+                    let j_synch = 0.006_5 * rho * (0.20 + 1.6 * u_over_rho) * g * g;
+                    let dtau = alpha_eff * ds;
                     let att = (-dtau).exp();
-                    let temp =
-                        (2_500.0 + 18_000.0 * (u_int / (rho + 1.0e-4))).min(30_000.0);
-                    let bb = planck_blackbody_rgb(temp);
-                    let em = 1.4 * rho * (1.0 - att);
+                    let step_w = if dtau > 1.0e-5 {
+                        (1.0 - att) / alpha_eff
+                    } else {
+                        ds * (1.0 - 0.5 * dtau)
+                    };
+                    let em = j_synch * step_w;
                     rad[0] += tr * em * bb[0];
                     rad[1] += tr * em * bb[1];
                     rad[2] += tr * em * bb[2];

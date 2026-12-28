@@ -133,6 +133,8 @@ struct CliOptions {
     flare: bool,
     flare_radius: f64,
     flare_phase: f64,
+    flare_width: f64,
+    flare_temp_k: f64,
     grmhd_grid: Option<PathBuf>,
     synthetic_mad: bool,
     freq_ghz: f64,
@@ -176,6 +178,8 @@ impl Default for CliOptions {
             flare: false,
             flare_radius: 2.2,
             flare_phase: 0.0,
+            flare_width: 0.35,
+            flare_temp_k: 14_000.0,
             grmhd_grid: None,
             synthetic_mad: false,
             freq_ghz: FREQ_230_GHZ,
@@ -347,6 +351,20 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--flare-phase" => {
             opts.flare_phase = parse_f64("--flare-phase", val)?;
         }
+        "--flare-width" => {
+            let w = parse_f64("--flare-width", val)?;
+            if w <= 0.0 {
+                return Err("--flare-width must be > 0".into());
+            }
+            opts.flare_width = w;
+        }
+        "--flare-temp" => {
+            let t = parse_f64("--flare-temp", val)?;
+            if t <= 100.0 {
+                return Err("--flare-temp must be > 100 K".into());
+            }
+            opts.flare_temp_k = t;
+        }
         "--grmhd-grid" => {
             opts.grmhd_grid = Some(PathBuf::from(val));
         }
@@ -512,8 +530,8 @@ fn print_usage() {
     );
     println!(
         "                   [--slow-light] [--flare] [--flare-radius F] \
-         [--flare-phase F] [--grmhd-grid FILE] [--synthetic-mad] \
-         [--freq GHZ] [--dual-tonemap]"
+         [--flare-phase F] [--flare-width F] [--flare-temp K] \
+         [--grmhd-grid FILE] [--synthetic-mad] [--freq GHZ] [--dual-tonemap]"
     );
 }
 
@@ -802,6 +820,7 @@ fn run_tiled_still(
              dt={dt:.2}s mrays_s={mrays_s:.2} eta={eta_s:.0}s",
             t_idx + 1
         );
+        let _ = io::stdout().flush();
     }
 
     let elapsed_s = t_total.elapsed().as_secs_f64();
@@ -1301,8 +1320,8 @@ fn make_kerr_cfg(opts: &CliOptions, max_steps: u32) -> KerrRenderConfig {
         flare: opts.flare,
         flare_radius: opts.flare_radius,
         flare_phase: opts.flare_phase,
-        flare_width: base.flare_width,
-        flare_temp_k: base.flare_temp_k,
+        flare_width: opts.flare_width,
+        flare_temp_k: opts.flare_temp_k,
     }
 }
 
@@ -1965,6 +1984,7 @@ fn run_kerr_still(
              dt={dt:.2}s mrays_s={mrays_s:.2} eta={eta_s:.0}s",
             t_idx + 1
         );
+        let _ = io::stdout().flush();
     }
 
     let elapsed_s = t_total.elapsed().as_secs_f64();
@@ -2060,6 +2080,21 @@ fn run_kerr_still(
             )
             .map_err(|e| e.to_string())?;
             println!("{label}_DUAL tm={alt_tag} file={alt_name} sha256={alt_sha}");
+            if cfg.width > 4096 {
+                let alt_prev = format!("kerr_imax_preview_4k_{alt_tag}.ppm");
+                let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+                    &dir.join(&alt_prev),
+                    &img,
+                    bloom_strength,
+                    4096,
+                    alt_tm,
+                )
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "{label}_DUAL_PREVIEW tm={alt_tag} dims={pw}x{ph} \
+                     file={alt_prev} sha256={psha}"
+                );
+            }
         }
     } else {
         println!(
@@ -2083,7 +2118,9 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
         GrmhdGrid::from_bytes(&bytes).map_err(|e| e.to_string())?
     } else {
         let cfg_m = SyntheticMadConfig {
-            dims: (32, 24, 32),
+            dims: (96, 48, 48),
+            r_in: 1.4,
+            r_out: 36.0,
             spin: opts.spin,
             ..SyntheticMadConfig::default()
         };
@@ -2420,7 +2457,9 @@ fn run_bh_bench(
     // 4. Kerr 3D GRMHD synthetic MAD CPU (256x144 @ 2 spp).
     {
         let cfg_m = SyntheticMadConfig {
-            dims: (32, 24, 32),
+            dims: (96, 48, 48),
+            r_in: 1.4,
+            r_out: 36.0,
             spin: opts.spin,
             ..SyntheticMadConfig::default()
         };
@@ -3026,11 +3065,17 @@ mod tests {
             "--slow-light".into(),
             "--flare".into(),
             "--flare-radius".into(),
-            "2.2".into(),
+            "2.6".into(),
+            "--flare-width".into(),
+            "0.36".into(),
+            "--flare-temp".into(),
+            "14000".into(),
         ])?
         .ok_or_else(|| "expected flare opts".to_string())?;
         assert!(fl.slow_light && fl.flare);
-        assert!((fl.flare_radius - 2.2).abs() < 1.0e-12);
+        assert!((fl.flare_radius - 2.6).abs() < 1.0e-12);
+        assert!((fl.flare_width - 0.36).abs() < 1.0e-12);
+        assert!((fl.flare_temp_k - 14_000.0).abs() < 1.0e-12);
         Ok(())
     }
 
@@ -3043,5 +3088,7 @@ mod tests {
         assert!(parse_cli(&["--cam-radius".into(), "1.0".into()]).is_err());
         assert!(parse_cli(&["--fov".into(), "5.0".into()]).is_err());
         assert!(parse_cli(&["--freq".into(), "0.0".into()]).is_err());
+        assert!(parse_cli(&["--flare-width".into(), "0.0".into()]).is_err());
+        assert!(parse_cli(&["--flare-temp".into(), "50.0".into()]).is_err());
     }
 }

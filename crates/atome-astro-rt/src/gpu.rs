@@ -2805,4 +2805,140 @@ mod tests {
         assert!(max_f_diff <= 1.0e-12);
         Ok(())
     }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test logs graceful skips and slowlight parity metrics"
+    )]
+    #[test]
+    fn gpu_grrt_kerr_slowlight_matches_cpu_parity() -> Result<(), McError> {
+        use crate::kerr::{KerrDiskCorona, KerrRenderConfig, render_kerr_frame_cpu};
+        use crate::render::compare_frames_ulp;
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_grrt_kerr_slowlight_matches_cpu_parity: GPU required"
+            );
+            eprintln!("[gpu-test] gpu_grrt_kerr_slowlight_matches_cpu_parity: skipped");
+            return Ok(());
+        }
+        let rt = match CudaRuntime::try_init(0) {
+            Ok(rt) => rt,
+            Err(e) => {
+                assert!(
+                    !require,
+                    "gpu_grrt_kerr_slowlight_matches_cpu_parity: init failed: {e}"
+                );
+                eprintln!(
+                    "[gpu-test] gpu_grrt_kerr_slowlight_matches_cpu_parity: skipped"
+                );
+                return Ok(());
+            }
+        };
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_sl_gpu_tests");
+        let medium = KerrDiskCorona::default();
+        let cfg = KerrRenderConfig {
+            width: 16,
+            height: 12,
+            spp: 2,
+            max_steps: 512,
+            slow_light: true,
+            flare: true,
+            flare_radius: 2.6,
+            flare_phase: 1.2,
+            flare_width: 0.36,
+            flare_temp_k: 14_000.0,
+            ..KerrRenderConfig::default()
+        };
+        let cpu = render_kerr_frame_cpu(&cfg, &medium)?;
+        let mut renderer = GpuRenderer::new(&rt, &cache)?;
+        let gpu = renderer.render_kerr_slowlight_tile(
+            &cfg,
+            &medium,
+            &rt,
+            &GpuExecOptions {
+                steps_per_launch: 16,
+                chunk_spp_override: Some(2),
+            },
+            0,
+            cfg.height,
+        )?;
+        let cmp = compare_frames_ulp(&cpu, &gpu)?;
+        eprintln!(
+            "KERR_SLOWLIGHT_GPU_PARITY max_ulp={} max_abs_diff={:.3e}",
+            cmp.max_ulp_diff, cmp.max_abs_diff
+        );
+        for px in &gpu.rgb {
+            assert!(px[0].is_finite() && px[1].is_finite() && px[2].is_finite());
+        }
+        assert!(cmp.max_abs_diff <= 1.0e-9);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test logs graceful skips and GRMHD parity metrics"
+    )]
+    #[test]
+    fn gpu_grrt_kerr_grmhd_matches_cpu_parity() -> Result<(), McError> {
+        use crate::grmhd::{
+            SyntheticMadConfig, generate_synthetic_mad, render_kerr_grmhd_frame_cpu,
+        };
+        use crate::kerr::KerrRenderConfig;
+        use crate::render::compare_frames_ulp;
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_grrt_kerr_grmhd_matches_cpu_parity: GPU required"
+            );
+            eprintln!("[gpu-test] gpu_grrt_kerr_grmhd_matches_cpu_parity: skipped");
+            return Ok(());
+        }
+        let rt = match CudaRuntime::try_init(0) {
+            Ok(rt) => rt,
+            Err(e) => {
+                assert!(
+                    !require,
+                    "gpu_grrt_kerr_grmhd_matches_cpu_parity: init failed: {e}"
+                );
+                eprintln!("[gpu-test] gpu_grrt_kerr_grmhd_matches_cpu_parity: skipped");
+                return Ok(());
+            }
+        };
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_grmhd_gpu_tests");
+        let grid = generate_synthetic_mad(&SyntheticMadConfig {
+            dims: (24, 16, 16),
+            r_in: 1.4,
+            r_out: 36.0,
+            ..SyntheticMadConfig::default()
+        })?;
+        let cfg = KerrRenderConfig {
+            width: 16,
+            height: 12,
+            spp: 2,
+            max_steps: 256,
+            ..KerrRenderConfig::default()
+        };
+        let cpu = render_kerr_grmhd_frame_cpu(&cfg, &grid)?;
+        let renderer = GpuRenderer::new(&rt, &cache)?;
+        let gpu = renderer.render_kerr_grmhd_frame(&cfg, &grid, &rt)?;
+        let cmp = compare_frames_ulp(&cpu, &gpu)?;
+        eprintln!(
+            "KERR_GRMHD_GPU_PARITY max_ulp={} max_abs_diff={:.3e}",
+            cmp.max_ulp_diff, cmp.max_abs_diff
+        );
+        for px in &gpu.rgb {
+            assert!(px[0].is_finite() && px[1].is_finite() && px[2].is_finite());
+        }
+        assert!(cmp.max_abs_diff <= 1.0e-9);
+        Ok(())
+    }
 }

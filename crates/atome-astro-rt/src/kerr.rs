@@ -460,7 +460,8 @@ pub fn kerr_keplerian_omega(r: f64, mass: f64, a: f64) -> f64 {
 #[must_use]
 #[allow(
     clippy::too_many_arguments,
-    reason = "flare physical parameters are independent inputs"
+    clippy::imprecise_flops,
+    reason = "flare params are independent and sqrt matches CUDA 0-ULP"
 )]
 pub fn kerr_flare_emission(
     pos: [f64; 3],
@@ -474,23 +475,36 @@ pub fn kerr_flare_emission(
     flare_width: f64,
     flare_temp_k: f64,
 ) -> ([f64; 3], f64) {
+    let rho = (pos[0] * pos[0] + pos[2] * pos[2]).sqrt();
+    if pos[1].abs() > 15.0 * flare_width
+        || (rho - flare_radius).abs() > 30.0 * flare_width
+    {
+        return ([0.0; 3], 0.0);
+    }
     let omega = kerr_keplerian_omega(flare_radius, mass, a);
     // Prograde sign matches disk velocity (vx = +omega*z, vz = -omega*x).
     let phi_flare = flare_phase - omega * t_emit;
+    let cos_phi = phi_flare.cos();
+    let sin_phi = phi_flare.sin();
 
-    let fx = flare_radius * phi_flare.cos();
-    let fz = flare_radius * phi_flare.sin();
+    let fx = flare_radius * cos_phi;
+    let fz = flare_radius * sin_phi;
 
     let dx = pos[0] - fx;
     let dy = pos[1];
     let dz = pos[2] - fz;
-    let dist2 = dx * dx + dy * dy + dz * dz;
-    let w2 = flare_width * flare_width;
-    let gauss = (-dist2 / (2.0 * w2)).exp();
-
-    if gauss < 1.0e-12 {
+    let dr = dx * cos_phi + dz * sin_phi;
+    let dt = -dx * sin_phi + dz * cos_phi;
+    let qr = dr / flare_width;
+    let qy = dy / (0.85 * flare_width);
+    let qt = dt / (1.8 * flare_width);
+    let q2 = qr * qr + qy * qy + qt * qt;
+    if q2 > 140.0 {
         return ([0.0; 3], 0.0);
     }
+    let g_core = (-0.5 * q2).exp();
+    let g_halo = (-0.5 * q2 / 4.84).exp();
+    let profile = g_core + 0.22 * g_halo;
 
     let g_raw = kerr_redshift_factor(pos, p, mass, a, r_cam);
     let g = if g_raw.is_finite() && g_raw > 0.0 {
@@ -499,11 +513,8 @@ pub fn kerr_flare_emission(
         1.0
     };
     let bb = planck_blackbody_rgb(flare_temp_k * g);
-    let intensity = gauss * 50.0 * g * g * g;
-    (
-        [intensity * bb[0], intensity * bb[1], intensity * bb[2]],
-        gauss,
-    )
+    let j_em = 1.65 * profile * g;
+    ([j_em * bb[0], j_em * bb[1], j_em * bb[2]], profile)
 }
 
 /// Computes the gravitational light-echo delay between direct (`n=0`) and
@@ -970,8 +981,8 @@ impl Default for KerrRenderConfig {
             flare: false,
             flare_radius: 2.2,
             flare_phase: 0.0,
-            flare_width: 0.3,
-            flare_temp_k: 12_000.0,
+            flare_width: 0.35,
+            flare_temp_k: 14_000.0,
         }
     }
 }
@@ -1169,14 +1180,38 @@ fn step_kerr_ray(
         return Ok(());
     }
 
-    let mut sigma_maj = medium.segment_majorant(ray.pos, chord_len);
-    if cfg.flare {
-        // Sound upper bound on flare Gaussian extinction density (peak = 1.0).
-        sigma_maj = (sigma_maj + 1.0 * MAJORANT_SAFETY).max(MAJORANT_FLOOR);
-    }
+    let sigma_maj = medium.segment_majorant(ray.pos, chord_len);
     let draw = ray.rng.next_f64()?;
     let dist = -(1.0 - draw).ln() / sigma_maj;
     if chord_len <= dist {
+        if cfg.flare {
+            let mid = [
+                ray.pos[0] + 0.5 * cx,
+                ray.pos[1] + 0.5 * cy,
+                ray.pos[2] + 0.5 * cz,
+            ];
+            let t_mid = ray.t_ks + 0.5 * dt_ks;
+            let t_em_f = if cfg.slow_light {
+                medium.disk_time - t_mid
+            } else {
+                medium.disk_time
+            };
+            let (fl_j, _) = kerr_flare_emission(
+                mid,
+                ray.mom,
+                t_em_f,
+                medium.mass,
+                a,
+                r_cam,
+                cfg.flare_radius,
+                cfg.flare_phase,
+                cfg.flare_width,
+                cfg.flare_temp_k,
+            );
+            ray.radiance[0] += ray.throughput[0] * fl_j[0] * chord_len;
+            ray.radiance[1] += ray.throughput[1] * fl_j[1] * chord_len;
+            ray.radiance[2] += ray.throughput[2] * fl_j[2] * chord_len;
+        }
         tracker.record_boundary();
         ray.pos = next_pos;
         ray.mom = next_mom;
@@ -1185,6 +1220,35 @@ fn step_kerr_ray(
     }
 
     let frac = dist / chord_len;
+    if cfg.flare {
+        let hfrac = 0.5 * frac;
+        let mid = [
+            ray.pos[0] + hfrac * cx,
+            ray.pos[1] + hfrac * cy,
+            ray.pos[2] + hfrac * cz,
+        ];
+        let t_mid = ray.t_ks + hfrac * dt_ks;
+        let t_em_f = if cfg.slow_light {
+            medium.disk_time - t_mid
+        } else {
+            medium.disk_time
+        };
+        let (fl_j, _) = kerr_flare_emission(
+            mid,
+            ray.mom,
+            t_em_f,
+            medium.mass,
+            a,
+            r_cam,
+            cfg.flare_radius,
+            cfg.flare_phase,
+            cfg.flare_width,
+            cfg.flare_temp_k,
+        );
+        ray.radiance[0] += ray.throughput[0] * fl_j[0] * dist;
+        ray.radiance[1] += ray.throughput[1] * fl_j[1] * dist;
+        ray.radiance[2] += ray.throughput[2] * fl_j[2] * dist;
+    }
     let cand = [
         ray.pos[0] + frac * cx,
         ray.pos[1] + frac * cy,
@@ -1197,27 +1261,10 @@ fn step_kerr_ray(
         medium.disk_time
     };
     let (sd, sc, emit_tex, fbm) = medium.extinction_components_at_time(cand, t_emit);
-    let (flare_rgb, flare_dens) = if cfg.flare {
-        kerr_flare_emission(
-            cand,
-            ray.mom,
-            t_emit,
-            medium.mass,
-            a,
-            r_cam,
-            cfg.flare_radius,
-            cfg.flare_phase,
-            cfg.flare_width,
-            cfg.flare_temp_k,
-        )
-    } else {
-        ([0.0; 3], 0.0)
-    };
-    let sig_t = sd + sc + flare_dens;
+    let sig_t = sd + sc;
     if !sig_t.is_finite() || sig_t < 0.0 || sig_t > sigma_maj {
         return Err(McError::Tracking(format!(
-            "Kerr majorant violated: sig_t={sig_t} > maj={sigma_maj} \
-             (sd={sd} sc={sc} fl={flare_dens})"
+            "Kerr majorant violated: sig_t={sig_t} > maj={sigma_maj} (sd={sd} sc={sc})"
         )));
     }
     let u_acc = ray.rng.next_f64()?;
@@ -1230,14 +1277,9 @@ fn step_kerr_ray(
         let emit = medium
             .local_emission_rgb_cached(ray.pos, ray.mom, r_cam, sd, sc, emit_tex, fbm);
         let em_w = 1.0 - medium.albedo;
-        let bg_frac = (sd + sc) / sig_t;
-        let fl_frac = flare_dens / sig_t;
-        let e0 = bg_frac * emit[0] + fl_frac * flare_rgb[0];
-        let e1 = bg_frac * emit[1] + fl_frac * flare_rgb[1];
-        let e2 = bg_frac * emit[2] + fl_frac * flare_rgb[2];
-        ray.radiance[0] += ray.throughput[0] * em_w * e0;
-        ray.radiance[1] += ray.throughput[1] * em_w * e1;
-        ray.radiance[2] += ray.throughput[2] * em_w * e2;
+        ray.radiance[0] += ray.throughput[0] * em_w * emit[0];
+        ray.radiance[1] += ray.throughput[1] * em_w * emit[1];
+        ray.radiance[2] += ray.throughput[2] * em_w * emit[2];
         ray.throughput[0] *= medium.albedo;
         ray.throughput[1] *= medium.albedo;
         ray.throughput[2] *= medium.albedo;
