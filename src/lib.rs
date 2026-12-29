@@ -31,6 +31,7 @@
 pub use atome_astro_galaxy as galaxy;
 pub use atome_astro_kernel as kernel;
 pub use atome_astro_rt::{gpu, kerr, medium, metric, ppm, reduce, render};
+pub use atome_astro_stars as stars;
 
 // - tests section                                                                    - //
 

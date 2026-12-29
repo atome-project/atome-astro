@@ -310,3 +310,59 @@ pub fn grrt_kerr_pol_mueller_sexpr(mutate_id: u32) -> String {
     };
     d.sexpr(root)
 }
+
+/// Exact `tov_pressure_gradient` algebraic GR hydrostatic equilibrium DAG.
+#[must_use]
+pub fn tov_pressure_grad_sexpr(mutate_id: u32) -> String {
+    let mut d = Dag::new();
+    let g = d.input("g");
+    let eps = d.input("eps");
+    let p = d.input("p");
+    let m = d.input("m");
+    let r = d.input("r");
+    let c2 = d.input("c2");
+    let four_pi = d.input("four_pi");
+    let c_two = d.c(2.0);
+    let r2 = d.mul(r, r);
+    let r3 = d.mul(r2, r);
+    let p_c2 = d.div(p, c2);
+    let num1 = d.add(eps, p_c2);
+    let fpr3 = d.mul(four_pi, r3);
+    let fpr3p = d.mul(fpr3, p);
+    let rel_m = d.div(fpr3p, c2);
+    let num2 = d.add(m, rel_m);
+    let two_g = d.mul(c_two, g);
+    let two_gm = d.mul(two_g, m);
+    let rs = d.div(two_gm, c2);
+    let r_minus_rs = if mutate_id == 11 {
+        d.add(r, rs) // wrong horizon sign
+    } else {
+        d.sub(r, rs)
+    };
+    let denom = d.mul(r, r_minus_rs);
+    let gn1 = d.mul(g, num1);
+    let gn12 = d.mul(gn1, num2);
+    let frac = d.div(gn12, denom);
+    let root = d.neg(frac);
+    d.sexpr(root)
+}
+
+/// Exact small-tau Sobolev escape probability Taylor formula DAG.
+#[must_use]
+pub fn sobolev_pcygni_sexpr(mutate_id: u32) -> String {
+    let mut d = Dag::new();
+    let tau = d.input("tau");
+    let c1 = d.c(1.0);
+    let ch = d.c(0.5);
+    let c6 = d.c(6.0);
+    let half_t = d.mul(ch, tau);
+    let lin = d.sub(c1, half_t);
+    let t2 = d.mul(tau, tau);
+    let quad = d.div(t2, c6);
+    let root = if mutate_id == 12 {
+        d.sub(lin, quad) // flipped quadratic sign
+    } else {
+        d.add(lin, quad)
+    };
+    d.sexpr(root)
+}

@@ -32,6 +32,7 @@ fn u32_to_usize(v: u32) -> usize {
 })]
 #[allow(
     clippy::as_conversions,
+    clippy::cast_lossless,
     clippy::cast_possible_truncation,
     clippy::checked_conversions,
     reason = "guarded against u32::MAX before narrowing cast; Creusot-native"
@@ -97,6 +98,72 @@ pub fn validate_grmhd_header_ints(
     }
 }
 
+/// Pure Creusot-friendly `u32 -> u64` widening conversion.
+#[inline]
+#[must_use]
+#[ensures(result@ == v@)]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_lossless,
+    reason = "exact widening u32 -> u64 cast for Creusot without extern spec"
+)]
+fn u32_to_u64(v: u32) -> u64 {
+    v as u64
+}
+
+/// Pure Creusot-friendly checked `u64 -> u32` narrowing conversion.
+#[inline]
+#[must_use]
+#[ensures(match result {
+    Some(u) => u@ == v@ && v@ <= u32::MAX@,
+    None => v@ > u32::MAX@,
+})]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::checked_conversions,
+    reason = "guarded against u32::MAX before narrowing cast; Creusot-native"
+)]
+fn u64_to_u32_checked(v: u64) -> Option<u32> {
+    if v <= u32::MAX as u64 {
+        Some(v as u32)
+    } else {
+        None
+    }
+}
+
+/// Maps a pulsar phase step in `[0, n_steps)` into a phase bin in `[0, n_bins)`
+/// without intermediate overflow.
+#[must_use]
+#[requires(n_steps@ >= 1 && n_bins@ >= 1 && phase_step@ < n_steps@)]
+#[ensures(result@ < n_bins@)]
+pub fn stars_phase_bin_index(phase_step: u32, n_steps: u32, n_bins: u32) -> u32 {
+    let prod = u32_to_u64(phase_step) * u32_to_u64(n_bins);
+    let idx = prod / u32_to_u64(n_steps);
+    match u64_to_u32_checked(idx) {
+        Some(v) => {
+            if v < n_bins {
+                v
+            } else {
+                n_bins - 1
+            }
+        }
+        None => n_bins - 1,
+    }
+}
+
+/// Checked spherical-shell table index lookup.
+#[inline]
+#[must_use]
+#[ensures(match result {
+    Some(i) => i@ == idx@ && idx@ < n_shells@,
+    None => idx@ >= n_shells@,
+})]
+pub fn checked_shell_index(idx: usize, n_shells: usize) -> Option<usize> {
+    if idx < n_shells { Some(idx) } else { None }
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]
@@ -112,5 +179,12 @@ mod tests {
         assert_eq!(validate_grmhd_header_ints(2, 3, 4, 1920), Some(1920));
         assert_eq!(validate_grmhd_header_ints(2, 3, 4, 1919), None);
         assert_eq!(validate_grmhd_header_ints(0, 3, 4, 0), None);
+        assert_eq!(stars_phase_bin_index(0, 64, 16), 0);
+        assert_eq!(stars_phase_bin_index(32, 64, 16), 8);
+        assert_eq!(stars_phase_bin_index(63, 64, 16), 15);
+        assert_eq!(stars_phase_bin_index(u32::MAX - 1, u32::MAX, 64), 63);
+        assert_eq!(checked_shell_index(0, 32), Some(0));
+        assert_eq!(checked_shell_index(31, 32), Some(31));
+        assert_eq!(checked_shell_index(32, 32), None);
     }
 }

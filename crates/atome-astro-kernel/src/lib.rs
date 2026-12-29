@@ -26,7 +26,10 @@ mod kani_harnesses;
 
 // - reexports section                                                                - //
 
-pub use bounds::{auto_chunk_spp_checked, validate_grmhd_header_ints};
+pub use bounds::{
+    auto_chunk_spp_checked, checked_shell_index, stars_phase_bin_index,
+    validate_grmhd_header_ints,
+};
 pub use grid_index::{
     check_majorant_array, checked_grmhd_payload_bytes, flat_to_voxel, grmhd_cell_to_flat,
     grmhd_flat_to_cell, voxel_to_flat,

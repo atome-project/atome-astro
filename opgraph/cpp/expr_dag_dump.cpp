@@ -69,5 +69,31 @@ int main()
         const Expr out = aq * si + ai * sq + rv * su - ru * sv;
         std::printf("grrt_kerr_pol_mueller=%s\n", out.s.c_str());
     }
+
+    // 5. tov_pressure_grad
+    {
+        const Expr g       = input("g");
+        const Expr eps     = input("eps");
+        const Expr p       = input("p");
+        const Expr m       = input("m");
+        const Expr r       = input("r");
+        const Expr c2      = input("c2");
+        const Expr four_pi = input("four_pi");
+        const Expr r2      = r * r;
+        const Expr r3      = r2 * r;
+        const Expr num1    = eps + p / c2;
+        const Expr num2    = m + (four_pi * r3 * p) / c2;
+        const Expr rs      = (c(2.0) * g * m) / c2;
+        const Expr denom   = r * (r - rs);
+        const Expr out     = -((g * num1 * num2) / denom);
+        std::printf("tov_pressure_grad=%s\n", out.s.c_str());
+    }
+
+    // 6. sobolev_pcygni
+    {
+        const Expr tau = input("tau");
+        const Expr out = (c(1.0) - c(0.5) * tau) + (tau * tau) / c(6.0);
+        std::printf("sobolev_pcygni=%s\n", out.s.c_str());
+    }
     return 0;
 }

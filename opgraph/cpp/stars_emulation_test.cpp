@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+// C++20 host emulation parity harness for Track E stars_rt.cu (4 kernels).
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "stars_rt.cu"
+
+namespace {
+
+uint64_t f64_bits(const double v)
+{
+    uint64_t out = 0ULL;
+    std::memcpy(&out, &v, sizeof(out));
+    return out;
+}
+
+void cross3(const double a[3], const double b[3], double out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+void norm3(double v[3])
+{
+    const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (l > 1.0e-15) {
+        v[0] /= l;
+        v[1] /= l;
+        v[2] /= l;
+    } else {
+        v[0] = 0.0;
+        v[1] = 0.0;
+        v[2] = 1.0;
+    }
+}
+
+void star_tint(const double temp_k, double out[3])
+{
+    const double t = std::min(std::max(temp_k, 1200.0), 80000.0) * 0.01;
+    if (t <= 66.0) {
+        out[0] = 1.0;
+        out[1] = std::clamp(0.390081578 * std::log(t) - 0.631841444, 0.0, 1.0);
+    } else {
+        const double u = std::max(t - 60.0, 1.0);
+        out[0] = std::clamp(
+            1.292936186 * std::exp(std::log(u) * -0.1332047592), 0.0, 1.0);
+        out[1] = std::clamp(
+            1.129890861 * std::exp(std::log(u) * -0.0755148492), 0.0, 1.0);
+    }
+    if (t >= 66.0) {
+        out[2] = 1.0;
+    } else if (t <= 19.0) {
+        out[2] = 0.0;
+    } else {
+        out[2] = std::clamp(
+            0.543206789 * std::log(t - 10.0) - 1.196254089, 0.0, 1.0);
+    }
+}
+
+template <class Fn>
+uint64_t launch_and_sum(
+    Fn kernel,
+    const double u[24],
+    const uint32_t w,
+    const uint32_t h,
+    const uint64_t seed)
+{
+    const uint32_t n = w * h;
+    std::vector<double> r(n, 0.0), g(n, 0.0), b(n, 0.0);
+    blockDim = {256U, 1U, 1U};
+    const uint32_t grid = (n + 255U) / 256U;
+    gridDim = {grid, 1U, 1U};
+    for (uint32_t bx = 0U; bx < grid; ++bx) {
+        blockIdx = {bx, 0U, 0U};
+        for (uint32_t tx = 0U; tx < 256U; ++tx) {
+            threadIdx = {tx, 0U, 0U};
+            kernel(u, r.data(), g.data(), b.data(), w, h, seed);
+        }
+    }
+    double s = 0.0;
+    for (uint32_t i = 0U; i < n; ++i) {
+        s += r[i] + g[i] + b[i];
+    }
+    return f64_bits(s);
+}
+
+}  // namespace
+
+int main()
+{
+    constexpr uint32_t W = 16U;
+    constexpr uint32_t H = 12U;
+    constexpr uint64_t SEED = 0x57A40001ULL;
+    constexpr double TAU = 6.28318530717958647692;
+
+    // 1. E1 TDE uniforms (matching TdeConfig::default(), phase=0.2)
+    double u_tde[24] = {};
+    {
+        const double cam_d = 24.0, el = 0.42, az = 0.55 + 0.2 * 0.25;
+        const double ox = cam_d * std::cos(el) * std::cos(az);
+        const double oy = cam_d * std::cos(el) * std::sin(az);
+        const double oz = cam_d * std::sin(el);
+        double fwd[3] = {-ox, -oy, -oz};
+        norm3(fwd);
+        const double zu[3] = {0.0, 0.0, 1.0};
+        double right[3] = {}, up[3] = {};
+        cross3(fwd, zu, right);
+        norm3(right);
+        cross3(right, fwd, up);
+        u_tde[0] = ox; u_tde[1] = oy; u_tde[2] = oz;
+        u_tde[3] = fwd[0]; u_tde[4] = fwd[1]; u_tde[5] = fwd[2];
+        u_tde[6] = right[0]; u_tde[7] = right[1]; u_tde[8] = right[2];
+        u_tde[9] = up[0]; u_tde[10] = up[1]; u_tde[11] = up[2];
+        u_tde[12] = 0.48 * 2.5;
+        u_tde[13] = 0.85;
+        u_tde[14] = 1.75;
+        u_tde[15] = 0.52;
+        u_tde[16] = 0.2;
+        u_tde[17] = 1.0;
+    }
+
+    // 2. E2 Pulsar uniforms (matching PulsarConfig::default(), r_km=11.8)
+    double u_pul[24] = {};
+    {
+        const double g_msun = 1.476625;
+        const double rs_km = (2.0 * 6.67430e-8 * (1.4 * 1.98847e33))
+                             / (2.99792458e10 * 2.99792458e10 * 1.0e5);
+        const double x_c = (g_msun * 1.4) / 11.8;
+        const double omega = TAU * 400.0;
+        const double ob2 = (omega * omega * 11.8 * 11.8 * 11.8)
+                           / (g_msun * 1.4 * 299792.458 * 299792.458);
+        const double rat = std::clamp(1.0 + (-0.788 + 1.030 * x_c) * ob2,
+                                      0.65, 1.0);
+        const double r_eq = 11.8 / rs_km;
+        const double r_pol = (11.8 * rat) / rs_km;
+        const double cam_d = r_eq * 6.8;
+        const double inc = 1.26, obl = 0.92, ph = 0.42;
+        const double ox = cam_d * std::sin(inc), oy = 0.0;
+        const double oz = cam_d * std::cos(inc);
+        double fwd[3] = {-ox, -oy, -oz};
+        norm3(fwd);
+        const double zu[3] = {0.0, 0.0, 1.0};
+        double right[3] = {}, up[3] = {};
+        cross3(fwd, zu, right);
+        norm3(right);
+        cross3(right, fwd, up);
+        const double b_eq = (TAU * 400.0 * 11.8 * 1.0e5) / 2.99792458e10;
+        u_pul[0] = ox; u_pul[1] = oy; u_pul[2] = oz;
+        u_pul[3] = fwd[0]; u_pul[4] = fwd[1]; u_pul[5] = fwd[2];
+        u_pul[6] = right[0]; u_pul[7] = right[1]; u_pul[8] = right[2];
+        u_pul[9] = up[0]; u_pul[10] = up[1]; u_pul[11] = up[2];
+        u_pul[12] = r_eq; u_pul[13] = r_pol; u_pul[14] = b_eq;
+        u_pul[15] = std::sin(obl) * std::cos(ph);
+        u_pul[16] = std::sin(obl) * std::sin(ph);
+        u_pul[17] = std::cos(obl);
+        u_pul[18] = 0.42; u_pul[19] = 0.34;
+        u_pul[20] = obl; u_pul[21] = inc; u_pul[22] = ph; u_pul[23] = 1.0;
+    }
+
+    // 3. E3 Photosphere uniforms (Solar, phase=0.35)
+    double u_pho[24] = {};
+    {
+        const double ph = 0.35, cam_d = 5.45;
+        const double ox = cam_d * std::cos(ph * 0.2);
+        const double oy = cam_d * std::sin(ph * 0.2);
+        const double oz = 0.42;
+        double fwd[3] = {-ox, -oy, -oz};
+        norm3(fwd);
+        const double zu[3] = {0.0, 0.0, 1.0};
+        double right[3] = {}, up[3] = {};
+        cross3(fwd, zu, right);
+        norm3(right);
+        cross3(right, fwd, up);
+        double base[3] = {};
+        star_tint(5778.0, base);
+        u_pho[0] = ox; u_pho[1] = oy; u_pho[2] = oz;
+        u_pho[3] = fwd[0]; u_pho[4] = fwd[1]; u_pho[5] = fwd[2];
+        u_pho[6] = right[0]; u_pho[7] = right[1]; u_pho[8] = right[2];
+        u_pho[9] = up[0]; u_pho[10] = up[1]; u_pho[11] = up[2];
+        u_pho[12] = 1.0; u_pho[13] = 5778.0;
+        u_pho[14] = base[0]; u_pho[15] = base[1]; u_pho[16] = base[2];
+        u_pho[17] = 16.0; u_pho[18] = 0.42; u_pho[19] = 0.95;
+        u_pho[20] = 0.25; u_pho[21] = 0.48; u_pho[22] = 0.80; u_pho[23] = ph;
+    }
+
+    // 4. E4 Supernova uniforms (KilonovaGw170817, day=1.5)
+    double u_sn[24] = {};
+    {
+        const double day = 1.5, cam_d = 14.5, el = 0.24, az = 0.52 + day * 0.02;
+        const double ox = cam_d * std::cos(el) * std::cos(az);
+        const double oy = cam_d * std::cos(el) * std::sin(az);
+        const double oz = cam_d * std::sin(el);
+        double fwd[3] = {-ox, -oy, -oz};
+        norm3(fwd);
+        const double zu[3] = {0.0, 0.0, 1.0};
+        double right[3] = {}, up[3] = {};
+        cross3(fwd, zu, right);
+        norm3(right);
+        cross3(right, fwd, up);
+        u_sn[0] = ox; u_sn[1] = oy; u_sn[2] = oz;
+        u_sn[3] = fwd[0]; u_sn[4] = fwd[1]; u_sn[5] = fwd[2];
+        u_sn[6] = right[0]; u_sn[7] = right[1]; u_sn[8] = right[2];
+        u_sn[9] = up[0]; u_sn[10] = up[1]; u_sn[11] = up[2];
+        u_sn[12] = 1.0; u_sn[13] = day; u_sn[14] = 3.6; u_sn[15] = 0.50;
+    }
+
+    std::printf("STARS_CUDA_TDE_BITS=0x%016llx\n",
+        static_cast<unsigned long long>(
+            launch_and_sum(stars_tde_trace, u_tde, W, H, SEED)));
+    std::printf("STARS_CUDA_PULSAR_BITS=0x%016llx\n",
+        static_cast<unsigned long long>(
+            launch_and_sum(stars_pulsar_trace, u_pul, W, H, SEED)));
+    std::printf("STARS_CUDA_PHOTO_BITS=0x%016llx\n",
+        static_cast<unsigned long long>(
+            launch_and_sum(stars_photosphere_trace, u_pho, W, H, SEED)));
+    std::printf("STARS_CUDA_SN_BITS=0x%016llx\n",
+        static_cast<unsigned long long>(
+            launch_and_sum(stars_supernova_trace, u_sn, W, H, SEED)));
+    return 0;
+}

@@ -57,6 +57,12 @@ REAL_THEOREMS=(
   "L1_Astro_V032 periodic_min_image_norm_bound"
   "L1_Astro_V032 sph_ideal_pressure_nonneg"
   "L1_Astro_V032 sph_polytrope_pressure_nonneg"
+  "L1_Astro_V034_Stars tov_dp_dr_negative"
+  "L1_Astro_V034_Stars tov_gr_exceeds_newtonian"
+  "L1_Astro_V034_Stars schwarzschild_redshift_gt_one"
+  "L1_Astro_V034_Stars tde_fallback_rate_monotone_decreasing"
+  "L1_Astro_V034_Stars bateman_ni56_chain_mass_conserved"
+  "L1_Astro_V034_Stars sobolev_escape_prob_unit_interval"
 )
 
 TMP_V="$(mktemp /tmp/astro_assumptions_XXXXXX.v)"

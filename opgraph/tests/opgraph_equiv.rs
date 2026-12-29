@@ -7,7 +7,7 @@ use std::process::Command;
 
 use atome_astro_opgraph::{
     galaxy_tree_accel_pair_sexpr, grrt_kerr_pol_mueller_sexpr, kerr_rk4_step_core_sexpr,
-    wendland_c2_sexpr,
+    sobolev_pcygni_sexpr, tov_pressure_grad_sexpr, wendland_c2_sexpr,
 };
 
 // - equivalence and mutation section                                                 - //
@@ -54,7 +54,7 @@ type DagCheck<'a> = (&'a str, fn(u32) -> String, &'a [u32]);
 fn expr_dag_matches_cpp20_and_kills_all_mutations() -> Result<(), String> {
     let cpp = run_cpp_dump()?;
 
-    let checks: [DagCheck<'_>; 4] = [
+    let checks: [DagCheck<'_>; 6] = [
         ("wendland_c2_kernel", wendland_c2_sexpr, &[1, 2]),
         (
             "galaxy_tree_accel_pair",
@@ -67,6 +67,8 @@ fn expr_dag_matches_cpp20_and_kills_all_mutations() -> Result<(), String> {
             grrt_kerr_pol_mueller_sexpr,
             &[8, 9, 10],
         ),
+        ("tov_pressure_grad", tov_pressure_grad_sexpr, &[11]),
+        ("sobolev_pcygni", sobolev_pcygni_sexpr, &[12]),
     ];
 
     let mut total_muts = 0_u32;
@@ -84,7 +86,7 @@ fn expr_dag_matches_cpp20_and_kills_all_mutations() -> Result<(), String> {
             killed += 1;
         }
     }
-    assert_eq!(total_muts, 10);
+    assert_eq!(total_muts, 12);
     assert_eq!(killed, total_muts);
     Ok(())
 }

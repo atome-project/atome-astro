@@ -25,7 +25,7 @@ help:
 	@printf '  make fmt-check           - check rustfmt formatting\n'
 	@printf '  make rust-style          - audit 90-col Rust/TOML style and banners\n'
 	@printf '  make cuda-style          - audit 79-col CUDA style and SPDX headers\n'
-	@printf '  make faial-drf           - run Faial DRF / NVRTC header-free audit (9/9 .cu)\n'
+	@printf '  make faial-drf           - run Faial DRF / NVRTC header-free audit (10/10 .cu)\n'
 	@printf '  make opgraph             - C++20 0-ULP emulation + ExprDag 100%% mutation-kill\n'
 	@printf '  make rocq                - compile L1 Rocq theories (switch $(ROCQ_SWITCH))\n'
 	@printf '  make check-axioms-strict - fail closed on Admitted/Axiom + require Qed.\n'
@@ -118,6 +118,7 @@ kani:
 	cargo +stable kani -p atome-astro-kernel -j --output-format terse
 	cargo +stable kani -p atome-astro-rt -j --output-format terse
 	cargo +stable kani -p atome-astro-galaxy -j --output-format terse
+	cargo +stable kani -p atome-astro-stars -j --output-format terse
 
 deny:
 	cargo deny check
@@ -282,6 +283,26 @@ opgraph:
 		-o opgraph/build/postproc_emulation_test
 	@echo "==> Running C++20 GPU postproc emulation (5/5 tonemaps + bloom)"
 	opgraph/build/postproc_emulation_test
+	@echo "==> Compiling C++20 Track E stars_rt host-emulation parity binary"
+	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-stars/kernels \
+		opgraph/cpp/stars_emulation_test.cpp \
+		-o opgraph/build/stars_emulation_test
+	@echo "==> Verifying 0-ULP Track E stars_rt parity (4/4 kernels)"
+	@set -euo pipefail; \
+		cu_out="$$(opgraph/build/stars_emulation_test)"; \
+		echo "$$cu_out"; \
+		rs_out="$$(cargo run -q -p atome-astro-stars --bin atome-stars -- --mode stars-parity)"; \
+		echo "$$rs_out"; \
+		for pair in "STARS_CUDA_TDE_BITS:STARS_CPU_TDE_BITS" \
+		            "STARS_CUDA_PULSAR_BITS:STARS_CPU_PULSAR_BITS" \
+		            "STARS_CUDA_PHOTO_BITS:STARS_CPU_PHOTO_BITS" \
+		            "STARS_CUDA_SN_BITS:STARS_CPU_SN_BITS"; do \
+			ck="$${pair%%:*}"; rk="$${pair##*:}"; \
+			cv="$$(printf '%s\n' "$$cu_out" | awk -F= -v k="$$ck" '$$1==k{print $$2}')"; \
+			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
+			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
+		done; \
+		echo "PASS: 0-ULP Track E stars_rt parity (4/4 keys bit-identical)"
 	@echo "==> Running symbolic ExprDag + 100% mutation-kill crate"
 	cargo test --manifest-path opgraph/Cargo.toml
 

@@ -101,4 +101,23 @@ fn kani_auto_chunk_and_grmhd_header() {
     let np: u32 = kani::any();
     let plen: usize = kani::any();
     let _ = validate_grmhd_header_ints(nr, nt, np, plen);
+
+    let n_steps_b: u8 = kani::any();
+    let n_bins_b: u8 = kani::any();
+    let phase_step_b: u8 = kani::any();
+    kani::assume(n_steps_b >= 1 && n_bins_b >= 1 && phase_step_b < n_steps_b);
+    let bin = crate::stars_phase_bin_index(
+        u32::from(phase_step_b),
+        u32::from(n_steps_b),
+        u32::from(n_bins_b),
+    );
+    assert!(bin < u32::from(n_bins_b));
+
+    let idx: usize = kani::any();
+    let n_shells: usize = kani::any();
+    if let Some(i) = crate::checked_shell_index(idx, n_shells) {
+        assert!(i == idx && i < n_shells);
+    } else {
+        assert!(idx >= n_shells);
+    }
 }

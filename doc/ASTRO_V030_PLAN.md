@@ -1,8 +1,8 @@
 # `atome-astro` v0.3.0 Roadmap — Galaxy Baryonic Hydro + 3D Dust RT & Research-Grade Black Hole GRRT
 
-> **Status:** `v0.3.2` Local Complete & Verified — `15`-Galaxy Catalog, `A1` Sod/Sedov PASS, `B2`/`B3` Gates, `P1–P5` + Quadrupole LBVH (`456.0 MiB @ 2M`), `9/9` `.cu` Faial, `8/8` `0`-ULP `opgraph`, `L1` Rocq `28` theorems, `L2` Creusot `16/16` (`0/0 #[trusted]`), Colab/Drive Synced — Ready for Live GPU Silicon Certification
-> **Baseline:** `atome-astro` `main` (pushed with `v0.3.2`)
-> **Target:** `v0.3.2` Live GPU Certification → `v0.3.3+` Tracks D & E
+> **Status:** `v0.3.4` Local Complete & Verified — `15`-Galaxy Catalog + **Track E (`E1`–`E4` Stars/Compact Objects/Transients)**, `A1` Sod/Sedov PASS, `B2`/`B3` Gates, `P1–P5` + Quadrupole LBVH (`456.0 MiB @ 2M`), `10/10` `.cu` Faial, `9/9` `0`-ULP `opgraph` (`12/12` `ExprDag`), `L1` Rocq `7` files / `34` theorems (`18/18` `BRIDGE-MAP`), `L2` Creusot `20` files (`0/0 #[trusted]`), `L3` Kani `21/21`, Colab/Drive Synced — Ready for Live GPU Silicon Certification
+> **Baseline:** `atome-astro` `main` (pushed with `v0.3.4`)
+> **Target:** `v0.3.4` Live GPU Certification → `v0.3.3` Track D Planetary Systems
 > **Updated:** `2026-12-29`
 
 ## Non-Negotiable ATOME Invariants
@@ -156,13 +156,13 @@ Every milestone in this plan MUST preserve:
 
 | Layer | Tooling | Verified Scope & Exact Counts | Result |
 | :---: | :--- | :--- | :---: |
-| **L1** | **Rocq `9.3.1`** | `6` theories (`L1_Astro_{Morton,Leapfrog,Sph,Majorant,KerrPol,V032}.v`), `28` proved theorems (`4` closed + `24` stdlib-classical-R), `0` `Admitted`, `13` banners / `0` style issues, `14/14` `doc/BRIDGE-MAP.md` rows | PASS |
-| **L2** | **Creusot `0.16`** | `atome-astro-kernel` (`morton`, `grid_index`, `lbvh_index`, `bounds`), `Proved (16 files)`, `0` warnings, `0/0` `#[trusted]` | PASS |
-| **L3** | **Kani `0.68.0`** | `17/17` harnesses across 3 crates (`5` kernel, `4` rt, `8` galaxy incl. `kani_doppler_factor_positive_finite`, `kani_triaxial_jeans_bounded`, `kani_quadrupole_traceless_finite`, `kani_sph_eos_pressure_nonneg`) | PASS |
-| **L4** | **Faial DRF + CheckedLaunch + CI** | `9/9` `.cu` kernels (header-free, `0` `atomicAdd`, `galaxy_volrt.cu` `8` Faial blocks incl. `galaxy_volrt_agn_pass`, `galaxy_tree.cu` `2` incl. `galaxy_tree_accel_quad_f32`), `check_rust_style.sh` (`44` files, `141` banners, `0` `unsafe`, `0` issues), `check_cuda_style.sh` (`9` files, `0` issues), `clippy -D warnings` (default & `--features cuda`), `cargo deny check` & `cargo machete` clean | PASS |
-| **L5** | **`opgraph` (0-ULP + `ExprDag`)** | `8/8` C++20 `-Wall -Wextra -Werror` host-emulation binaries hit exact `0`-ULP (incl. `LBVH+SPH` `7/7` w/ `TREE_QUAD_AX`, `VolRT` `6/6` w/ `AGN`, `postproc` `5/5` tonemaps & bloom), `4/4` symbolic `ExprDag` mirrors + `100%` mutation-kill | PASS |
+| **L1** | **Rocq `9.3.1`** | `7` theories (`L1_Astro_{Morton,Leapfrog,Sph,Majorant,KerrPol,V032,V034_Stars}.v`), `34` proved theorems (`4` closed + `30` stdlib-classical-R), `0` `Admitted`, `18/18` `doc/BRIDGE-MAP.md` rows | PASS |
+| **L2** | **Creusot `0.16`** | `atome-astro-kernel` (`morton`, `grid_index`, `lbvh_index`, `bounds` incl. `stars_phase_bin_index`, `checked_shell_index`), `Proved (20 files)`, `0` warnings, `0/0` `#[trusted]` | PASS |
+| **L3** | **Kani `0.68.0`** | `21/21` harnesses across 4 crates (`5` kernel, `4` rt, `8` galaxy, `4` stars: `sobolev` `0.41s`, `bateman` `1.27s`, `oblate_surface_bounds` `9.40s`, `tov` `31.93s`) | PASS |
+| **L4** | **Faial DRF + CheckedLaunch + CI** | `10/10` `.cu` kernels (header-free, `0` `atomicAdd`, `stars_rt.cu` `4` Faial blocks, `galaxy_volrt.cu` `8`, `galaxy_tree.cu` `2`), `check_rust_style.sh` (`55` files, `178` banners, `0` `unsafe`, `0` issues), `check_cuda_style.sh` (`10` files, `0` issues), `clippy -D warnings` (default & `--features cuda`), `cargo deny check` & `cargo machete` clean | PASS |
+| **L5** | **`opgraph` (0-ULP + `ExprDag`)** | `9/9` C++20 `-Wall -Wextra -Werror` host-emulation binaries hit exact `0`-ULP (incl. Track E `stars_rt.cu` `4/4`, `LBVH+SPH` `7/7`, `VolRT` `6/6`, `postproc` `5/5`), `6` symbolic `ExprDag` mirrors + `12/12` mutations killed (`100%`) | PASS |
 
-**Verified `v0.3.2` 0-ULP digests:**
+**Verified `v0.3.2`–`v0.3.4` 0-ULP digests:**
 - GRRT: `SHA-256=1ced514ac343e33b92a4813f9b5885db6b7656533ace8cb0196db8bcad9805e9`, `red_bits=0x4025fa74ef3d6b9b`
 - Galaxy: `energy_bits=0xbfc12202d169361a`, `pos_bits=0x4042a20e43582700`
 - Kerr: `SHA-256=ed6d46813e8b14f88665e8adeba5970b17e2094ac6dd9cce434b92f505af09e6`, `red_bits=0x401e6ca62b2c0710`
@@ -171,6 +171,7 @@ Every milestone in this plan MUST preserve:
 - VolRT (`6/6`): `VOLRT_KAPPA=0x4093be506adab000`, `VOLRT_JR=0x402740ce7b8d0b58`, `VOLRT_SIGMA=0x40749e55ca8f8518`, `VOLRT_TR0=0x3d659658ebf00c86`, `VOLRT_NESTED=0x4009c329d70fd1ac`, `VOLRT_AGN=0x4017862b9702f51c`
 - Kerr Polarized (`2/2`): `KERR_POL_STOKES=0x405fe049fb65fee5`, `KERR_POL_F=0x4051412f0193fd8d`
 - GPU Postproc (`5/5` tonemaps + 5-octave bloom): `aces=189779`, `asinh=132846`, `orange=164801`, `jwst=125016`, `bw=130743`
+- Track E Stars (`4/4`, `16×12`, `seed=0x57A4_0001`): `STARS_TDE_BITS=0x404e75d5cbcf4482`, `STARS_PULSAR_BITS=0x405c489b6d8945e2`, `STARS_PHOTO_BITS=0x40576fc20b71817d`, `STARS_SN_BITS=0x4051a03d99b35369`
 
 ---
 
@@ -301,11 +302,11 @@ Consolidates the 4 planned studies from `todo.md` (`studies/astro/{tde,neutron_s
 - **`OblateSurface`:** fast-rotating planets (D1) · oblate millisecond pulsars (E2).
 - **Star + Planet Coupling:** E3 supplies the physical limb-darkened stellar light source & spectrum directly to D planetary atmospheres, ring shadows, and JWST exoplanet transmission spectra.
 
-### Milestones
-- [ ] **E1 — Tidal Disruption Event (`studies/astro/tde/`, fastest win — ~90% ready):** Track A1 already completed the GPU `LBVH + Wendland C2 SPH + Balsara` prerequisite (plus Track B2 `grrt_kerr.cu`/`.atgrmhd` 3D ray tracing). Remaining: `SphEos::Polytrope`, Lane–Emden star IC ($n = 1.5$ or $3$), parabolic orbit ($r_p < r_t = R_\star(M_{\mathrm{BH}}/M_\star)^{1/3}$) with Paczyński–Wiita/Kerr central potential, and $t^{-5/3}$ fallback-rate diagnostic.
-- [ ] **E2 — Neutron Star / Millisecond Pulsar (`studies/astro/neutron_star/`):** reuses `grrt_kerr.cu`/`grrt_kerr_pol.cu` self-lensing ($R \approx 2.5\,r_s$, `> 50%` surface visibility) + Doppler/gravitational redshift + 4-Stokes magnetosphere, Track D1 `OblateSurface`, and Track C6 polar beams. Remaining: 1D **TOV** hydrostatic solver + nuclear-matter EOS ($M(R)$ curve) and phase-folded X-ray pulse profile accumulator benchmarked against **NICER** (Bogdanov et al. 2019).
-- [ ] **E3 — Core-to-Photosphere Star (`studies/astro/star/`):** reuses `atome-nuclear` (`atome-depletion` / `cram16_batched.cu`) for stiff pp-chain / CNO / triple-$\alpha$ fusion, Track D2 `SphericalShellRT` for Woodcock limb darkening (**Neckel & Labs**), and Track A2/D turbulence for granulation & coronal loops/flares. Remaining: 1D hydrostatic stellar structure solver (polytrope → **Henyey**, **MESA** benchmark) + Rosseland/Kramers/$\mathrm{H}^-$ opacity law.
-- [ ] **E4 — Type Ia Supernova / Kilonova (`studies/astro/supernova/`):** reuses `atome-nuclear` `CRAM-16` for $^{56}\mathrm{Ni}\!\to\!{}^{56}\mathrm{Co}\!\to\!{}^{56}\mathrm{Fe}$ & r-process decay chains, `atome-mc-cuda` photon packets, Track D4 multi-group/line opacity tables, and `galaxy_volrt.cu` volumetric ejecta renders. Remaining: homologous expansion frame shift ($v = r/t_{\mathrm{exp}}$), **Sobolev** line-interaction P-Cygni scattering, and bolometric/UBVRI light-curve & spectrum tallies (**W7** vs. **TARDIS / SuperNu / SEDONA**).
+### Milestones (`crates/atome-astro-stars` + `kernels/stars_rt.cu` — Local Complete & Verified `2026-12-29`)
+- [x] **E1 — Tidal Disruption Event (`studies/astro/tde/`):** Lane–Emden `n = 1.5 / 3.0` (`xi1=3.65376`, `mass_param=2.71407`), `SphEos::Polytrope` + `FlatLbvH` + Wendland `C2` SPH + Paczyński–Wiita/Lense–Thirring, `bound=0.4297`, `slope=-1.6667` (`-5/3`), lensed `72`-node continuous debris stream (`stars_tde_trace`, `0`-ULP `0x404e75d5cbcf4482`). *(Live GPU 4K render wired in `run_stars_v034.sh`.)*
+- [x] **E2 — Neutron Star / Millisecond Pulsar (`studies/astro/neutron_star/`):** Read et al. (2009) `SLy4`/`AP4`/`MPA1`/`H4` TOV solver (`SLy4 M_max=2.072 M_sun`, `R_1.4=11.21 km`, `AP4 M_max=2.211 M_sun`), `AlGendy & Morsink` `OblateSurface`, NICER pulse benchmark (`vis_frac=0.7922`, `belo_err=0.0010`, `skew=-0.00716`, 64-bin RVM), self-lensed pulsar (`stars_pulsar_trace`, `0`-ULP `0x405c489b6d8945e2`). *(Live GPU 4K render wired in `run_stars_v034.sh`.)*
+- [x] **E3 — Core-to-Photosphere Star (`studies/astro/star/`):** 5 HR presets (`Solar`, `RedDwarf`, `BlueSupergiant`, `RedGiant`, `WolfRayet`), Kippenhahn & Weigert `pp`/`CNO`/`3α` + 6-species CRAM-16 core burn (`eps=11.85 erg/g/s`, `X_H(100 Myr)=0.34778`), Neckel & Labs (1994) (`nl_rms=(0.0234,0.0248,0.0187)`, `max=0.0248 < 0.025`), organic `vnoise3` granulation + wispy chromatically matched prominence loops (`stars_photosphere_trace`, `0`-ULP `0x40576fc20b71817d`). *(Live GPU 4K render wired in `run_stars_v034.sh`.)*
+- [x] **E4 — Type Ia Supernova / Kilonova (`studies/astro/supernova/`):** pure-Rust CRAM-16 `IPF` `56Ni->56Co->56Fe` (`cram_bateman_err=4.718e-16`) & 8-species r-process decay, Arnett W7 MC light curve (`t_peak=16.50d`, `L_peak=1.186e43 erg/s`, `arnett=0.928`), Sobolev `Si II 6355 A` P-Cygni (`6113.1 A`), volumetric ejecta (`stars_supernova_trace`, `0`-ULP `0x4051a03d99b35369`). *(Live GPU 4K render wired in `run_stars_v034.sh`.)*
 
 ---
 

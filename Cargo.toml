@@ -33,6 +33,7 @@ members = [
   "crates/atome-astro-kernel",
   "crates/atome-astro-rt",
   "crates/atome-astro-galaxy",
+  "crates/atome-astro-stars",
 ]
 
 [workspace.metadata.creusot]
@@ -54,6 +55,7 @@ atome-mc-cuda = { version = "0.2.0", path = "../atome-mc/crates/atome-mc-cuda" }
 atome-astro-kernel = { version = "0.2.0", path = "crates/atome-astro-kernel" }
 atome-astro-rt = { version = "0.2.0", path = "crates/atome-astro-rt" }
 atome-astro-galaxy = { version = "0.2.0", path = "crates/atome-astro-galaxy" }
+atome-astro-stars = { version = "0.2.0", path = "crates/atome-astro-stars" }
 creusot-std = "0.16"
 sha2 = "0.10"
 
@@ -64,6 +66,7 @@ sha2 = "0.10"
 atome-astro-kernel.workspace = true
 atome-astro-rt.workspace = true
 atome-astro-galaxy.workspace = true
+atome-astro-stars.workspace = true
 # Required by `cargo creusot` so workspace-level Creusot patching applies.
 creusot-std.workspace = true
 
@@ -75,7 +78,11 @@ ignored = ["creusot-std"]
 
 [features]
 default = []
-cuda = ["atome-astro-rt/cuda", "atome-astro-galaxy/cuda"]
+cuda = [
+  "atome-astro-rt/cuda",
+  "atome-astro-galaxy/cuda",
+  "atome-astro-stars/cuda",
+]
 
 
 # - lints section (mirrored from atome-core / atome-mc)                              - #

@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_elim_Some": { "prover": "alt-ergo", "time": 0.013 },
+      "vc_stars_phase_bin_index": { "prover": "alt-ergo", "time": 0.034 },
+      "vc_u32_to_u64": { "prover": "alt-ergo", "time": 0.015 },
+      "vc_u64_to_u32_checked": { "prover": "alt-ergo", "time": 0.014 }
+    }
+  }
+}
