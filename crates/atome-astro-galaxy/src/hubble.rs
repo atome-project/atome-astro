@@ -797,22 +797,21 @@ fn push_projected_splat(
 fn build_spike_stars(width: usize, height: usize, seed: u64) -> Vec<SpikeStar> {
     let w_f = f64::from(u32::try_from(width).unwrap_or(1));
     let h_f = f64::from(u32::try_from(height).unwrap_or(1));
-    let scale = (h_f / 1000.0).sqrt().clamp(0.7, 3.6);
-    let anchors: [(f64, f64, f64, [f64; 3]); 4] = [
-        (0.14, 0.76, 1.00, [0.88, 0.94, 1.00]),
-        (0.62, 0.56, 0.78, [0.96, 0.98, 1.00]),
-        (0.84, 0.24, 0.62, [1.00, 0.90, 0.72]),
-        (0.28, 0.20, 0.48, [0.82, 0.90, 1.00]),
+    let scale = (h_f / 1_080.0).powf(0.85).clamp(0.24, 3.5);
+    let anchors: [(f64, f64, f64, [f64; 3]); 2] = [
+        (0.12, 0.80, 0.86, [0.86, 0.93, 1.00]),
+        (0.88, 0.22, 0.62, [1.00, 0.92, 0.78]),
     ];
     let _ = seed;
     let mut stars = Vec::with_capacity(anchors.len());
-    for (u, v, mag, rgb) in anchors {
+    for (idx, (u, v, mag, rgb)) in anchors.into_iter().enumerate() {
+        let star_gain = if idx == 0 { 1.0 } else { 0.62 };
         stars.push(SpikeStar {
             sx: u * w_f,
             sy: v * h_f,
-            core_sigma: (1.05 + 0.55 * mag) * scale,
-            spike_len: (10.0 + 14.0 * mag) * scale,
-            intensity: 4.5 + 8.5 * mag,
+            core_sigma: (0.52 + 0.25 * mag) * scale,
+            spike_len: (9.0 + 11.0 * mag) * scale,
+            intensity: (1.5 + 2.4 * mag) * star_gain,
             rgb,
         });
     }
@@ -1102,8 +1101,18 @@ fn render_spike_star_onto_tile(
     let x0 = idx_floor_usize((star.sx - reach).max(0.0), w.saturating_sub(1));
     let x1 = idx_floor_usize((star.sx + reach).ceil().min(wf - 1.0), w.saturating_sub(1));
     let inv_2cs2 = 0.5 / (star.core_sigma * star.core_sigma);
-    let spike_w = (star.core_sigma * 0.24).max(0.42);
+    let spike_w = (star.core_sigma * 0.14).max(0.26);
     let inv_2sw2 = 0.5 / (spike_w * spike_w);
+    let inv_decay = 1.0 / (star.spike_len * 0.65);
+    // Nancy Grace Roman Space Telescope (WFI) 6-axis (12-spike) V-paired PSF.
+    let roman_axes: [[f64; 2]; 6] = [
+        [0.933_580_426_497_201_7, 0.358_367_949_545_300_3],
+        [0.777_145_961_456_970_9, 0.629_320_391_049_837_5],
+        [0.156_434_465_040_230_9, 0.987_688_340_595_137_8],
+        [-0.156_434_465_040_230_9, 0.987_688_340_595_137_8],
+        [-0.777_145_961_456_970_9, 0.629_320_391_049_837_5],
+        [-0.933_580_426_497_201_7, 0.358_367_949_545_300_3],
+    ];
 
     for py in y0..=y1 {
         let dy = f64::from(u32::try_from(py).unwrap_or(0)) + 0.5 - star.sy;
@@ -1111,15 +1120,16 @@ fn render_spike_star_onto_tile(
         let row = (py - row_start) * w;
         for px in x0..=x1 {
             let dx = f64::from(u32::try_from(px).unwrap_or(0)) + 0.5 - star.sx;
-            let dx2 = dx * dx;
-            let r2 = dx2 + dy2;
+            let r2 = dx * dx + dy2;
             let core = (-r2 * inv_2cs2).exp();
-            let halo = 0.10 * (-r2 * inv_2cs2 * 0.12).exp();
-            let sp_h =
-                (-dy2 * inv_2sw2).exp() * (-(dx.abs()) / (star.spike_len * 0.72)).exp();
-            let sp_v =
-                (-dx2 * inv_2sw2).exp() * (-(dy.abs()) / (star.spike_len * 0.72)).exp();
-            let total = (core + halo + 0.34 * (sp_h + sp_v)) * star.intensity * exposure;
+            let halo = 0.03 * (-r2 * inv_2cs2 * 0.12).exp();
+            let mut sp_sum = 0.0_f64;
+            for ax in roman_axes {
+                let along = (dx * ax[0] + dy * ax[1]).abs();
+                let perp = (-dx * ax[1] + dy * ax[0]).abs();
+                sp_sum += (-(perp * perp) * inv_2sw2).exp() * (-along * inv_decay).exp();
+            }
+            let total = (core + halo + 0.11 * sp_sum) * star.intensity * exposure;
             if total > 1.0e-6
                 && let Some(dst) = img.rgb_f32.get_mut(row + px)
             {

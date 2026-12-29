@@ -538,7 +538,7 @@ pub fn eval_agn_ray_packed(
         }
     }
 
-    // 2. Analytic torus-attenuated unresolved AGN core + 4-point spikes.
+    // 2. Analytic torus-attenuated unresolved AGN core + Roman 12-point spikes.
     if core_lum > 0.0 {
         let t_ca = -b;
         if t_ca > 0.0 && t_ca < max_dist {
@@ -557,7 +557,7 @@ pub fn eval_agn_ray_packed(
             let psf = (-(b_imp2) / 0.045).exp()
                 + 0.22 / (1.0 + b_imp2 * 6.5)
                 + 0.035 / (1.0 + b_imp2 * 0.45);
-            // Straight 4-point diffraction spikes locked to camera axis (-oc).
+            // Straight Roman 12-point diffraction spikes locked to camera axis (-oc).
             let ocl = (ocx * ocx + ocy * ocy + ocz * ocz).sqrt().max(1.0e-12);
             let (cvx, cvy, cvz) = (-ocx / ocl, -ocy / ocl, -ocz / ocl);
             let ref_up = if cvz.abs() < 0.9 {
@@ -573,11 +573,30 @@ pub fn eval_agn_ray_packed(
             let ux = ry * cvz - rz * cvy;
             let uy = rz * cvx - rx * cvz;
             let uz = rx * cvy - ry * cvx;
-            let sx = (px * rx + py * ry + pz * rz).abs();
-            let sy = (px * ux + py * uy + pz * uz).abs();
-            let sp1 = (-sy * sy / 0.0012).exp() * (-sx / 2.8).exp();
-            let sp2 = (-sx * sx / 0.0012).exp() * (-sy / 2.8).exp();
-            let spike = if b_imp < 8.5 { 0.30 * (sp1 + sp2) } else { 0.0 };
+            let cx_s = px * rx + py * ry + pz * rz;
+            let cy_s = px * ux + py * uy + pz * uz;
+            // Nancy Grace Roman Space Telescope (WFI) 6-axis (12-spike) PSF.
+            let roman_axes: [[f64; 2]; 6] = [
+                [0.933_580_426_497_201_7, 0.358_367_949_545_300_3],
+                [0.777_145_961_456_970_9, 0.629_320_391_049_837_5],
+                [0.156_434_465_040_230_9, 0.987_688_340_595_137_8],
+                [-0.156_434_465_040_230_9, 0.987_688_340_595_137_8],
+                [-0.777_145_961_456_970_9, 0.629_320_391_049_837_5],
+                [-0.933_580_426_497_201_7, 0.358_367_949_545_300_3],
+            ];
+            let spike = if b_imp < 8.5 {
+                let fade = 1.0 - b_imp / 8.5;
+                let fade3 = fade * fade * fade;
+                let mut sp = 0.0_f64;
+                for ax_r in roman_axes {
+                    let along = (cx_s * ax_r[0] + cy_s * ax_r[1]).abs();
+                    let perp = (-cx_s * ax_r[1] + cy_s * ax_r[0]).abs();
+                    sp += (-(perp * perp) / 0.000_75).exp() * (-along / 1.85).exp();
+                }
+                0.10 * fade3 * sp
+            } else {
+                0.0
+            };
             let val = core_lum * (psf + spike);
             out[0] += val * 0.78 * tr[0];
             out[1] += val * 0.90 * tr[1];

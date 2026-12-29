@@ -93,7 +93,7 @@ Every milestone in this plan MUST preserve:
 - [x] Primary camera pass via exact unbiased Woodcock delta-tracking (`atome-mc-kernel` / `atome-mc-cuda`) with per-voxel/per-block majorant $\Sigma_{\max}$.
 - [x] **Cardelli–Clayton–Mathis Milky Way extinction law:** $\tau_R : \tau_G : \tau_B = 0.68 : 1.00 : 1.44$ (real reddening & pitch-dark edge-on dust lanes).
 - [x] **Henyey–Greenstein dust scattering:** $g_{\mathrm{dust}} = 0.60$, albedo $\omega_{\mathrm{dust}} = 0.58$ (physical blue reflection nebulae around young OB arms).
-- [x] **Line-of-sight attenuated star clusters & diffraction spikes:** attenuate individual luminous clusters by exact $\tau(\mathbf{x}_i \to \mathbf{x}_{\mathrm{cam}})$, plus crisp 4-point diffraction spikes on bright foreground stars.
+- [x] **Line-of-sight attenuated star clusters & diffraction spikes:** attenuate individual luminous clusters by exact $\tau(\mathbf{x}_i \to \mathbf{x}_{\mathrm{cam}})$, plus 2 subtle corner foreground stars with 12-point Nancy Grace Roman Space Telescope (WFI) diffraction spikes (6 non-parallel V-paired struts, also used with cubic outer taper on unresolved AGN cores).
 - [x] Reuse `atome-astro-rt`'s `HdrImage`, resumable `.hdrf32` tiles (`18K IMAX` ready), 5-octave pyramid bloom, and `LuptonAsinh` / `AcesFilmic` tone-mapping.
 - [ ] Target GPU speed on A100 / G4: `1920×1080` @ `16–32 spp` in `~1–2 s/frame` (`240`-frame movie in `~4–8 min`); `18000×12588` 18K IMAX @ `32 spp` in `~15–25 min` *(silicon measurement pending)*.
 

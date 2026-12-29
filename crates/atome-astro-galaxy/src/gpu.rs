@@ -3572,7 +3572,7 @@ mod live {
             let max_chunk_rows = (2_097_152_usize / w.max(1)).max(1).min(th);
             let max_px = w * max_chunk_rows;
             let h_f = f64::from(u32::try_from(cam.height).unwrap_or(1));
-            let spike_scale = (h_f / 1_080.0).powf(0.35).clamp(0.75, 2.2);
+            let spike_scale = (h_f / 1_080.0).powf(0.85).clamp(0.24, 3.5);
             let show_bg = u32::from(cam.show_background);
             let st_arr = style.pack_style_f64();
             let st_bits = [

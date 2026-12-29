@@ -2276,38 +2276,41 @@ pub fn composite_volrt_background_and_stars(
         }
     });
 
-    // Seed-derived foreground Milky Way 4-point diffraction-spike stars placed
-    // strictly outside the central galaxy silhouette (r > 0.34 from center).
+    // Nancy Grace Roman Space Telescope (WFI) 6-axis (12-spike) V-paired
+    // spider geometry: 3 pairs separated by 60 deg with +/-9 deg split.
+    let roman_axes: [[f64; 2]; 6] = [
+        [0.933_580_426_497_201_7, 0.358_367_949_545_300_3],
+        [0.777_145_961_456_970_9, 0.629_320_391_049_837_5],
+        [0.156_434_465_040_230_9, 0.987_688_340_595_137_8],
+        [-0.156_434_465_040_230_9, 0.987_688_340_595_137_8],
+        [-0.777_145_961_456_970_9, 0.629_320_391_049_837_5],
+        [-0.933_580_426_497_201_7, 0.358_367_949_545_300_3],
+    ];
+    // 2 subtle seed-derived foreground Milky Way stars in opposite corners.
     let w_f = usize_to_f64(w);
     let h_f = usize_to_f64(h);
-    let scale = (h_f / 1080.0).powf(0.35).clamp(0.75, 2.2);
-    let palettes: [[f64; 3]; 4] = [
-        [0.86, 0.93, 1.00],
-        [1.00, 0.96, 0.88],
-        [1.00, 0.86, 0.66],
-        [0.80, 0.89, 1.00],
-    ];
+    let scale = (h_f / 1_080.0).powf(0.85).clamp(0.24, 3.5);
+    let palettes: [[f64; 3]; 2] = [[0.86, 0.93, 1.00], [1.00, 0.92, 0.78]];
     let y0_f = usize_to_f64(y0);
     let y1_f = usize_to_f64(y0.saturating_add(th));
-    for si in 0_usize..4_usize {
+    for si in 0_usize..2_usize {
         let si_u = u64::try_from(si).unwrap_or(0);
         let h_a = sky_hash(seed ^ si_u.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let h_r = sky_hash(h_a.wrapping_add(0xBF58_476D_1CE4_E5B9));
         let h_m = sky_hash(h_r.wrapping_add(0x94D0_49BB_1331_11EB));
-        // Distribute one star per quadrant perimeter, avoiding galaxy core/arms.
-        let quad =
-            f64::from(u32::try_from(si).unwrap_or(0)) * (std::f64::consts::PI * 0.5);
-        let ang = quad + 0.24 + 1.05 * sky_u01(h_a);
-        let rad = 0.36 + 0.11 * sky_u01(h_r);
+        let quad = f64::from(u32::try_from(si).unwrap_or(0)) * std::f64::consts::PI;
+        let ang = quad + 0.32 + 0.90 * sky_u01(h_a);
+        let rad = 0.42 + 0.06 * sky_u01(h_r);
         let u = (0.5 + rad * ang.cos()).clamp(0.05, 0.95);
         let v = (0.5 + rad * ang.sin()).clamp(0.06, 0.94);
         let mag = 0.42 + 0.52 * sky_u01(h_m);
         let rgb = palettes.get(si).copied().unwrap_or([0.92, 0.95, 1.0]);
         let sx = u * w_f;
         let sy = v * h_f;
-        let core_sigma = (0.95 + 0.45 * mag) * scale;
-        let spike_len = (10.0 + 13.0 * mag) * scale;
-        let intensity = (4.0 + 7.5 * mag) * cam.exposure;
+        let core_sigma = (0.52 + 0.25 * mag) * scale;
+        let spike_len = (9.0 + 11.0 * mag) * scale;
+        let star_gain = if si == 0 { 1.0 } else { 0.62 };
+        let intensity = (1.5 + 2.4 * mag) * star_gain * cam.exposure;
         let reach = spike_len * 1.15;
         if sy + reach < y0_f || sy - reach >= y1_f {
             continue;
@@ -2317,23 +2320,26 @@ pub fn composite_volrt_background_and_stars(
         let px0 = floor_idx((sx - reach).max(0.0), w.saturating_sub(1));
         let px1 = floor_idx((sx + reach).ceil().min(w_f - 1.0), w.saturating_sub(1));
         let inv_2cs2 = 0.5 / (core_sigma * core_sigma);
-        let spike_w = (core_sigma * 0.19).max(0.36);
+        let spike_w = (core_sigma * 0.14).max(0.26);
         let inv_2sw2 = 0.5 / (spike_w * spike_w);
+        let inv_decay = 1.0 / (spike_len * 0.65);
         for py in py0..=py1 {
             let dy = usize_to_f64(py) + 0.5 - sy;
             let dy2 = dy * dy;
             let row = (py - y0) * w;
             for px in px0..=px1 {
                 let dx = usize_to_f64(px) + 0.5 - sx;
-                let dx2 = dx * dx;
-                let r2 = dx2 + dy2;
+                let r2 = dx * dx + dy2;
                 let core = (-r2 * inv_2cs2).exp();
-                let halo = 0.08 * (-r2 * inv_2cs2 * 0.10).exp();
-                let sp_h =
-                    (-dy2 * inv_2sw2).exp() * (-(dx.abs()) / (spike_len * 0.68)).exp();
-                let sp_v =
-                    (-dx2 * inv_2sw2).exp() * (-(dy.abs()) / (spike_len * 0.68)).exp();
-                let total = (core + halo + 0.30 * (sp_h + sp_v)) * intensity;
+                let halo = 0.03 * (-r2 * inv_2cs2 * 0.12).exp();
+                let mut sp_sum = 0.0_f64;
+                for ax in roman_axes {
+                    let along = (dx * ax[0] + dy * ax[1]).abs();
+                    let perp = (-dx * ax[1] + dy * ax[0]).abs();
+                    sp_sum +=
+                        (-(perp * perp) * inv_2sw2).exp() * (-along * inv_decay).exp();
+                }
+                let total = (core + halo + 0.11 * sp_sum) * intensity;
                 if total > 1.0e-6
                     && let Some(dst) = img.rgb_f32.get_mut(row + px)
                 {

@@ -1931,33 +1931,35 @@ __launch_bounds__(256, 2) void galaxy_volrt_composite_sky_f32(
         b += sb * atome_astro::astro_exp(-atome_astro::ro_load(in_tb + idx))
              * expv;
 
-        // 4 seed-derived perimeter 4-point diffraction-spike stars.
-        const f64 pal[4][3] = {
-            {0.86, 0.93, 1.00},
-            {1.00, 0.96, 0.88},
-            {1.00, 0.86, 0.66},
-            {0.80, 0.89, 1.00},
+        // 2 subtle corner Nancy Grace Roman 12-point diffraction stars.
+        const f64 roman_c[6] = {
+            0.9335804264972017, 0.7771459614569709, 0.1564344650402309,
+            -0.1564344650402309, -0.7771459614569709, -0.9335804264972017
+        };
+        const f64 roman_s[6] = {
+            0.3583679495453003, 0.6293203910498375, 0.9876883405951378,
+            0.9876883405951378, 0.6293203910498375, 0.3583679495453003
         };
         const f64 px_c = static_cast<f64>(lx) + 0.5;
         const f64 py_c = static_cast<f64>(gy) + 0.5;
-        for (uint32_t si = 0U; si < 4U; ++si) {
+        for (uint32_t si = 0U; si < 2U; ++si) {
             const uint64_t ha = atome_astro::volrt_sky_hash(
                 seed ^ (static_cast<uint64_t>(si) * 0x9E3779B97F4A7C15ULL));
             const uint64_t hr = atome_astro::volrt_sky_hash(
                 ha + 0xBF58476D1CE4E5B9ULL);
             const uint64_t hm = atome_astro::volrt_sky_hash(
                 hr + 0x94D049BB133111EBULL);
-            const f64 ang = static_cast<f64>(si) * (atome_astro::kPi * 0.5)
-                + 0.24 + 1.05 * atome_astro::volrt_sky_u01(ha);
-            const f64 rad = 0.36 + 0.11 * atome_astro::volrt_sky_u01(hr);
+            const f64 ang = static_cast<f64>(si) * atome_astro::kPi
+                + 0.32 + 0.90 * atome_astro::volrt_sky_u01(ha);
+            const f64 rad = 0.42 + 0.06 * atome_astro::volrt_sky_u01(hr);
             const f64 u = atome_astro::astro_clamp(
                 0.5 + rad * atome_astro::astro_cos(ang), 0.05, 0.95);
             const f64 v = atome_astro::astro_clamp(
                 0.5 + rad * atome_astro::astro_sin(ang), 0.06, 0.94);
             const f64 mag = 0.42 + 0.52 * atome_astro::volrt_sky_u01(hm);
             const f64 sx = u * w_f, sy = v * h_f;
-            const f64 csig = (0.95 + 0.45 * mag) * spike_scale;
-            const f64 slen = (10.0 + 13.0 * mag) * spike_scale;
+            const f64 csig = (0.52 + 0.25 * mag) * spike_scale;
+            const f64 slen = (9.0 + 11.0 * mag) * spike_scale;
             const f64 reach = slen * 1.15;
             const f64 sdx = px_c - sx, sdy = py_c - sy;
             if (atome_astro::astro_abs(sdx) > reach + 1.0
@@ -1965,25 +1967,33 @@ __launch_bounds__(256, 2) void galaxy_volrt_composite_sky_f32(
                 continue;
             }
             const f64 inv_2c = 0.5 / (csig * csig);
-            const f64 sw0 = csig * 0.19;
-            const f64 sw = (sw0 > 0.36) ? sw0 : 0.36;
+            const f64 sw0 = csig * 0.14;
+            const f64 sw = (sw0 > 0.26) ? sw0 : 0.26;
             const f64 inv_2w = 0.5 / (sw * sw);
-            const f64 dx2 = sdx * sdx, dy2 = sdy * sdy;
-            const f64 r2 = dx2 + dy2;
+            const f64 inv_dec = 1.0 / (slen * 0.65);
+            const f64 r2 = sdx * sdx + sdy * sdy;
             const f64 core = atome_astro::astro_exp(-r2 * inv_2c);
-            const f64 halo = 0.08 * atome_astro::astro_exp(-r2 * inv_2c * 0.1);
-            const f64 sh = atome_astro::astro_exp(-dy2 * inv_2w)
-                * atome_astro::astro_exp(-atome_astro::astro_abs(sdx)
-                                         / (slen * 0.68));
-            const f64 sv = atome_astro::astro_exp(-dx2 * inv_2w)
-                * atome_astro::astro_exp(-atome_astro::astro_abs(sdy)
-                                         / (slen * 0.68));
-            const f64 tot = (core + halo + 0.30 * (sh + sv))
-                * (4.0 + 7.5 * mag) * expv;
+            const f64 halo = 0.03
+                * atome_astro::astro_exp(-r2 * inv_2c * 0.12);
+            f64 sp_sum = 0.0;
+            for (int rk = 0; rk < 6; ++rk) {
+                const f64 along = atome_astro::astro_abs(
+                    sdx * roman_c[rk] + sdy * roman_s[rk]);
+                const f64 perp = atome_astro::astro_abs(
+                    -sdx * roman_s[rk] + sdy * roman_c[rk]);
+                sp_sum += atome_astro::astro_exp(-(perp * perp) * inv_2w)
+                          * atome_astro::astro_exp(-along * inv_dec);
+            }
+            const f64 sgain = (si == 0U) ? 1.0 : 0.62;
+            const f64 tot = (core + halo + 0.11 * sp_sum)
+                * (1.5 + 2.4 * mag) * sgain * expv;
             if (tot > 1.0e-6) {
-                r += tot * pal[si][0];
-                g += tot * pal[si][1];
-                b += tot * pal[si][2];
+                const f64 pr = (si == 0U) ? 0.86 : 1.00;
+                const f64 pg = (si == 0U) ? 0.93 : 0.92;
+                const f64 pb = (si == 0U) ? 1.00 : 0.78;
+                r += tot * pr;
+                g += tot * pg;
+                b += tot * pb;
             }
         }
     }
@@ -2460,15 +2470,33 @@ __launch_bounds__(256, 2) void galaxy_volrt_agn_pass(
                 const f64 eux = ery * cvz - erz * cvy;
                 const f64 euy = erz * cvx - erx * cvz;
                 const f64 euz = erx * cvy - ery * cvx;
-                const f64 sx = atome_astro::astro_abs(
-                    px * erx + py * ery + pz * erz);
-                const f64 sy = atome_astro::astro_abs(
-                    px * eux + py * euy + pz * euz);
-                const f64 sp1 = atome_astro::astro_exp(-sy * sy / 0.0012)
-                                * atome_astro::astro_exp(-sx / 2.8);
-                const f64 sp2 = atome_astro::astro_exp(-sx * sx / 0.0012)
-                                * atome_astro::astro_exp(-sy / 2.8);
-                const f64 spk = (bi < 8.5) ? (0.30 * (sp1 + sp2)) : 0.0;
+                const f64 cx_s = px * erx + py * ery + pz * erz;
+                const f64 cy_s = px * eux + py * euy + pz * euz;
+                const f64 roman_c[6] = {
+                    0.9335804264972017, 0.7771459614569709,
+                    0.1564344650402309, -0.1564344650402309,
+                    -0.7771459614569709, -0.9335804264972017
+                };
+                const f64 roman_s[6] = {
+                    0.3583679495453003, 0.6293203910498375,
+                    0.9876883405951378, 0.9876883405951378,
+                    0.6293203910498375, 0.3583679495453003
+                };
+                f64 spk = 0.0;
+                if (bi < 8.5) {
+                    const f64 fade = 1.0 - bi / 8.5;
+                    const f64 fade3 = fade * fade * fade;
+                    f64 sp = 0.0;
+                    for (int rk = 0; rk < 6; ++rk) {
+                        const f64 al = atome_astro::astro_abs(
+                            cx_s * roman_c[rk] + cy_s * roman_s[rk]);
+                        const f64 pp = atome_astro::astro_abs(
+                            -cx_s * roman_s[rk] + cy_s * roman_c[rk]);
+                        sp += atome_astro::astro_exp(-(pp * pp) / 0.00075)
+                              * atome_astro::astro_exp(-al / 1.85);
+                    }
+                    spk = 0.10 * fade3 * sp;
+                }
                 const f64 val = core_lum * (psf + spk);
                 ar += val * 0.78 * tr0;
                 ag += val * 0.90 * tr1;
