@@ -918,8 +918,18 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
              (expected none|seyfert1|seyfert2|quasar|starburst|centaurus-a)"
         ));
     }
-    if opts.layers.regrade_all && opts.mode != Mode::Regrade {
-        return Err("--tonemap all is only valid with --mode regrade".into());
+    if opts.layers.regrade_all
+        && matches!(
+            opts.mode,
+            Mode::Parity
+                | Mode::LbvhSphParity
+                | Mode::LbvhBuildParity
+                | Mode::VolrtParity
+                | Mode::Bench
+                | Mode::HydroValidate
+        )
+    {
+        return Err("--tonemap all requires a visual, IMAX, or regrade mode".into());
     }
     if opts.mode == Mode::Regrade && opts.in_hdr.is_none() {
         return Err("--mode regrade requires --in-hdr <FILE|TILES_DIR>".into());
@@ -3698,6 +3708,19 @@ mod tests {
         assert!(reg.layers.regrade_all);
         assert!(reg.layers.bloom);
         assert_eq!(reg.in_hdr, Some(PathBuf::from("/tmp/fake.hdrf32")));
+
+        let gal_all =
+            parse_args(&args(&["--mode", "barred-spiral", "--tonemap", "all"]))?;
+        assert!(gal_all.layers.regrade_all);
+        let gal_imax_all = parse_args(&args(&[
+            "--mode",
+            "barred-spiral",
+            "--imax",
+            "--tonemap",
+            "all",
+        ]))?;
+        assert!(gal_imax_all.layers.regrade_all);
+        assert!(parse_args(&args(&["--mode", "parity", "--tonemap", "all"])).is_err());
         Ok(())
     }
 
