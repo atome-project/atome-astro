@@ -1043,8 +1043,8 @@ __launch_bounds__(256, 1) void stars_photosphere_trace(
             ob_ = ob_ * tb + ab;
         }
         const f64 tau = 6.28318530717958647692;
-        for (uint64_t k = 0ULL; k < 48ULL; ++k) {
-            const uint64_t hk = seed
+        for (atome_astro::uint64_t k = 0ULL; k < 48ULL; ++k) {
+            const atome_astro::uint64_t hk = seed
                 ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x12400001ULL;
             const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
             const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
@@ -1532,8 +1532,8 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
 
     const f64 tau = 6.28318530717958647692;
     if (sn_mode < 0.5) {
-        for (uint64_t k = 0ULL; k < 36ULL; ++k) {
-            const uint64_t hk = seed
+        for (atome_astro::uint64_t k = 0ULL; k < 36ULL; ++k) {
+            const atome_astro::uint64_t hk = seed
                 ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x51A70001ULL;
             const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
             const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
@@ -1573,8 +1573,8 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
             }
         }
     } else if (sn_mode > 1.5) {
-        for (uint64_t k = 0ULL; k < 40ULL; ++k) {
-            const uint64_t hk = seed
+        for (atome_astro::uint64_t k = 0ULL; k < 40ULL; ++k) {
+            const atome_astro::uint64_t hk = seed
                 ^ (k * 0xBF58476D1CE4E5B9ULL) ^ 0xCA5A0002ULL;
             const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
             const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);

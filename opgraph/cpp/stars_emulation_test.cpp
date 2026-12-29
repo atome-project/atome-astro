@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // C++20 host emulation parity harness for Track E stars_rt.cu (4 kernels).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

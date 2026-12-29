@@ -19,6 +19,25 @@ while IFS= read -r f; do
     printf '%s:%s: line exceeds 79 columns\n' "$f" "$over"
     issues=$((issues + 1))
   fi
+  # Guard Linux x86_64 LP64 ambiguity between ::uint64_t and atome_astro::uint64_t.
+  lp64="$(awk '
+    /extern "C".*__global__/ { in_g = 1; d = 0; uses_ns = 0 }
+    in_g {
+      if ($0 ~ /using namespace atome_astro;/) uses_ns = 1
+      line = $0
+      sub(/\/\/.*/, "", line)
+      d += gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
+      if (uses_ns && line ~ /(^|[^:A-Za-z0-9_])u?int64_t([^A-Za-z0-9_]|$)/) {
+        print FNR
+        exit
+      }
+      if (d == 0 && $0 ~ /\}/) in_g = 0
+    }
+  ' "$f")"
+  if [[ -n "$lp64" ]]; then
+    printf '%s:%s: unqualified (u)int64_t inside using namespace atome_astro (LP64 clash)\n' "$f" "$lp64"
+    issues=$((issues + 1))
+  fi
 done < <(find . -path ./target -prune -o -path ./.git -prune -o -type f -name '*.cu' -print | sort)
 
 if [[ "$count" -eq 0 ]]; then

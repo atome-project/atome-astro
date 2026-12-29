@@ -8,6 +8,7 @@
 // CTA+batch+tile invariance, and emits SHA-256 + IEEE-754 red_bits verified
 // against Rust `atome-astro --mode kerr-parity`.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

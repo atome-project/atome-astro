@@ -4,6 +4,7 @@
 // Mirrors `atome-astro --mode kerr-pol-parity` (`n=64`) at exact 0-ULP under
 // both ascending and reversed CTA schedules.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
