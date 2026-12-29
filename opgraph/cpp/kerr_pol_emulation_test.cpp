@@ -187,6 +187,80 @@ bool run_pol_trace_smoke()
     return true;
 }
 
+bool run_eht_trace_parity()
+{
+    constexpr atome_astro::uint32_t w = 16U, h = 16U, n_px = w * h;
+    constexpr atome_astro::f64      r_cam  = 36.0;
+    constexpr atome_astro::f64      cam_az = 1.5707963267948966;
+    constexpr atome_astro::f64      cam_el = 1.274, fov_y = 0.56;
+    constexpr atome_astro::f64      spin  = 0.9375;
+    const atome_astro::f64 eye_x = r_cam * std::cos(cam_el) * std::cos(cam_az);
+    const atome_astro::f64 eye_y = r_cam * std::sin(cam_el);
+    const atome_astro::f64 eye_z = r_cam * std::cos(cam_el) * std::sin(cam_az);
+    auto norm3 = [](atome_astro::f64& x, atome_astro::f64& y,
+                    atome_astro::f64& z) {
+        const atome_astro::f64 l = std::sqrt(x * x + y * y + z * z);
+        x /= l; y /= l; z /= l;
+    };
+    atome_astro::f64 fx = -eye_x, fy = -eye_y, fz = -eye_z;
+    norm3(fx, fy, fz);
+    atome_astro::f64 rx = -fz, ry = 0.0, rz = fx;
+    norm3(rx, ry, rz);
+    atome_astro::f64 ux = ry * fz - rz * fy;
+    atome_astro::f64 uy = rz * fx - rx * fz;
+    atome_astro::f64 uz = rx * fy - ry * fx;
+    norm3(ux, uy, uz);
+    const atome_astro::f64 hh = std::tan(fov_y * 0.5);
+    const atome_astro::f64 hw =
+        hh * (static_cast<atome_astro::f64>(w)
+              / static_cast<atome_astro::f64>(h));
+    const atome_astro::f64 s  = spin;
+    const atome_astro::f64 c1 = std::cbrt(std::max(0.0, 1.0 - s * s));
+    const atome_astro::f64 z1 =
+        1.0 + c1 * (std::cbrt(1.0 + s) + std::cbrt(1.0 - s));
+    const atome_astro::f64 z2     = std::sqrt(3.0 * s * s + z1 * z1);
+    const atome_astro::f64 r_isco =
+        3.0 + z2
+        - std::sqrt(std::max(0.0, (3.0 - z1) * (3.0 + z1 + 2.0 * z2)));
+    const atome_astro::f64 r_plus = 1.0 + std::sqrt(std::max(0.0, 1.0 - s * s));
+    const atome_astro::f64 cam[16] = {
+        eye_x, eye_y, eye_z,
+        fx, fy, fz,
+        rx, ry, rz,
+        ux, uy, uz,
+        hw, hh, r_isco, r_plus,
+    };
+    std::vector<atome_astro::f64> oi(n_px, 0.0), oq(n_px, 0.0);
+    std::vector<atome_astro::f64> ou(n_px, 0.0), ov(n_px, 0.0);
+    const atome_astro::uint32_t   nb = (n_px + 255U) / 256U;
+    std::vector<unsigned>         sched(nb);
+    for (unsigned b = 0U; b < nb; ++b) {
+        sched[b] = b;
+    }
+    atome_astro_shim::launch_permuted_1d(sched, nb, 256U, [&] {
+        grrt_kerr_pol_trace(cam, w, h, 384U, spin, 230.0,
+                            oi.data(), oq.data(), ou.data(), ov.data());
+    });
+    atome_astro::f64 acc = 0.0;
+    for (atome_astro::uint32_t i = 0U; i < n_px; ++i) {
+        if (!std::isfinite(oi[i]) || !std::isfinite(oq[i])
+            || !std::isfinite(ou[i]) || !std::isfinite(ov[i])
+            || oi[i] < 0.0) {
+            std::fprintf(stderr, "FAIL: eht_trace bad Stokes at %u\n", i);
+            return false;
+        }
+        const atome_astro::f64 pnorm =
+            std::sqrt(oq[i] * oq[i] + ou[i] * ou[i] + ov[i] * ov[i]);
+        if (pnorm > oi[i] + 1.0e-12) {
+            std::fprintf(stderr, "FAIL: eht_trace unphysical P>I at %u\n", i);
+            return false;
+        }
+        acc += oi[i] + 1.5 * oq[i] + 2.25 * ou[i] + 3.125 * ov[i];
+    }
+    std::printf("KERR_POL_CUDA_TRACE_SUM=%.17e\n", acc);
+    return true;
+}
+
 }  // namespace
 
 int main()
@@ -202,6 +276,9 @@ int main()
     std::printf("KERR_POL_CUDA_F_BITS=0x%016llx\n",
                 static_cast<unsigned long long>(asc.f_bits));
     if (!run_pol_trace_smoke()) {
+        return 1;
+    }
+    if (!run_eht_trace_parity()) {
         return 1;
     }
     return 0;

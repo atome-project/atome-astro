@@ -2487,6 +2487,25 @@ fn run_kerr_pol_parity() {
     }
     println!("KERR_POL_CPU_STOKES_BITS=0x{:016x}", s_acc.to_bits());
     println!("KERR_POL_CPU_F_BITS=0x{:016x}", f_acc.to_bits());
+    let cfg = KerrRenderConfig {
+        width: 16,
+        height: 16,
+        spp: 1,
+        max_steps: 384,
+        camera_radius: 36.0,
+        camera_elevation: 1.274,
+        fov_y_rad: 0.56,
+        ..KerrRenderConfig::default()
+    };
+    if let Ok(map) =
+        atome_astro_rt::pol::render_kerr_pol_frame_cpu(&cfg, 0.9375, FREQ_230_GHZ)
+    {
+        let mut t_acc = 0.0_f64;
+        for s in &map.pixels {
+            t_acc += s.i + 1.5 * s.q + 2.25 * s.u + 3.125 * s.v;
+        }
+        println!("KERR_POL_CPU_TRACE_SUM={t_acc:.17e}");
+    }
 }
 
 struct BhBenchRow {

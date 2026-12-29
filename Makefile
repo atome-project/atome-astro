@@ -276,6 +276,13 @@ opgraph:
 			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
 			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
 		done; \
+		ct="$$(printf '%s\n' "$$cu_out" | awk -F= '$$1=="KERR_POL_CUDA_TRACE_SUM"{print $$2}')"; \
+		rt="$$(printf '%s\n' "$$rs_out" | awk -F= '$$1=="KERR_POL_CPU_TRACE_SUM"{print $$2}')"; \
+		test -n "$$ct" && test -n "$$rt" || { echo "FAIL: missing KERR_POL_*_TRACE_SUM" >&2; exit 1; }; \
+		diff="$$(awk -v a="$$ct" -v b="$$rt" 'BEGIN{d=a-b; if(d<0) d=-d; printf "%.3e", d}')"; \
+		awk -v d="$$diff" 'BEGIN{exit (d+0 <= 1e-12 ? 0 : 1)}' \
+			|| { echo "FAIL: KERR_POL_TRACE_SUM cu=$$ct rs=$$rt diff=$$diff" >&2; exit 1; }; \
+		echo "PASS: Kerr polarized trace EHT parity (diff=$$diff)"; \
 		echo "PASS: 0-ULP Kerr polarized parity (2/2 keys bit-identical)"
 	@echo "==> Compiling C++20 GPU bloom/tonemap host-emulation parity binary"
 	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-rt/kernels \

@@ -579,8 +579,8 @@ pol_ks_rhs(const f64 px, const f64 py, const f64 pz,
                         + 2.0 * h * l_lo[mu] * fdlk;
         gf[mu] = 0.5 * (t1f + t2f - t3f);
     }
-    const f64 lgk = -gk[0] + lx * gk[1] + ly * gk[2] + lz * gk[3];
-    const f64 lgf = -gf[0] + lx * gf[1] + ly * gf[2] + lz * gf[3];
+    const f64 lgk = gk[0] + lx * gk[1] + ly * gk[2] + lz * gk[3];
+    const f64 lgf = gf[0] + lx * gf[1] + ly * gf[2] + lz * gf[3];
     dk0 = -(-gk[0] - 2.0 * h * l_up[0] * lgk);
     dk1 = -(gk[1] - 2.0 * h * l_up[1] * lgk);
     dk2 = -(gk[2] - 2.0 * h * l_up[2] * lgk);
@@ -732,7 +732,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_pol_trace(
     const atome_astro::f64 pc1 = (-dx + 2.0 * h0 * ldk * lx0) * ie;
     const atome_astro::f64 pc2 = (-dy + 2.0 * h0 * ldk * ly0) * ie;
     const atome_astro::f64 pc3 = (-dz + 2.0 * h0 * ldk * lz0) * ie;
-    const atome_astro::f64 lp0 = 1.0 + lx0 * pc1 + ly0 * pc2 + lz0 * pc3;
+    const atome_astro::f64 lp0 = -1.0 + lx0 * pc1 + ly0 * pc2 + lz0 * pc3;
     atome_astro::f64 k0 = 1.0 - 2.0 * h0 * lp0;
     atome_astro::f64 k1 = pc1 - 2.0 * h0 * lx0 * lp0;
     atome_astro::f64 k2 = pc2 - 2.0 * h0 * ly0 * lp0;
@@ -741,8 +741,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_pol_trace(
     atome_astro::f64 si = 0.0, sq = 0.0, su = 0.0, sv = 0.0;
 
     const atome_astro::f64 c_cgs = 2.99792458e10;
-    const atome_astro::f64 e_cgs = 4.80320427e-10;
-    const atome_astro::f64 m_cgs = 9.1093837015e-28;
+    const atome_astro::f64 e_cgs = 4.803204712570263e-10;
+    const atome_astro::f64 m_cgs = 9.109383701528208e-28;
     const atome_astro::f64 kb = 1.380649e-16;
     const atome_astro::f64 hpl = 6.62607015e-27;
     const atome_astro::f64 pi = 3.14159265358979323846;
