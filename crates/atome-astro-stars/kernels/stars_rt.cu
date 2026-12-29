@@ -379,8 +379,10 @@ __device__ __forceinline__ void s_sky_and_roman(
     const f64 hf = static_cast<f64>((height > 1U) ? height : 1U);
     const f64 fx = static_cast<f64>(px) + 0.5;
     const f64 fy = static_cast<f64>(py) + 0.5;
-    const uint32_t gx = px / 8U;
-    const uint32_t gy = py / 8U;
+    const uint32_t cell = (height / 135U > 8U) ? (height / 135U) : 8U;
+    const f64 cell_f = static_cast<f64>(cell);
+    const uint32_t gx = px / cell;
+    const uint32_t gy = py / cell;
     const uint64_t ch = seed
         ^ (static_cast<uint64_t>(gx) * 0x9E3779B97F4A7C15ULL)
         ^ (static_cast<uint64_t>(gy) * 0xBF58476D1CE4E5B9ULL);
@@ -389,21 +391,24 @@ __device__ __forceinline__ void s_sky_and_roman(
     ob_ = 0.0046;
     const f64 pick = s_hash_u01(ch);
     if (pick > 0.90) {
-        const f64 sx = static_cast<f64>(gx * 8U) + 1.5
-                       + 5.0 * s_hash_u01(ch ^ 0x1111ULL);
-        const f64 sy = static_cast<f64>(gy * 8U) + 1.5
-                       + 5.0 * s_hash_u01(ch ^ 0x2222ULL);
+        const f64 sx = static_cast<f64>(gx * cell)
+            + cell_f * (0.1875 + 0.625 * s_hash_u01(ch ^ 0x1111ULL));
+        const f64 sy = static_cast<f64>(gy * cell)
+            + cell_f * (0.1875 + 0.625 * s_hash_u01(ch ^ 0x2222ULL));
         const f64 d2 = (fx - sx) * (fx - sx) + (fy - sy) * (fy - sy);
-        if (d2 < 6.0) {
+        const f64 rst = s_sqrt(cell_f * 0.125) * 0.55
+                        + (cell_f * 0.125) * 0.45;
+        const f64 d2n = d2 / (rst * rst);
+        if (d2n < 6.0) {
             const f64 br = (pick - 0.90) * 9.5;
-            const f64 val = br * s_exp(-d2 * 1.85);
+            const f64 val = br * s_exp(-d2n * 1.85);
             const f64 tint = s_hash_u01(ch ^ 0x3333ULL);
             or_ += val * (0.72 + 0.36 * tint);
             og_ += val * (0.86 + 0.06 * tint);
             ob_ += val * (1.06 - 0.34 * tint);
         }
     }
-    const f64 sc = s_clamp(s_exp(s_log(hf / 1080.0) * 0.85), 0.24, 3.5);
+    const f64 sc = s_clamp(s_exp(s_log(hf / 1080.0) * 0.85), 0.24, 9.5);
     const f64 uvx[2] = {0.11, 0.89};
     const f64 uvy[2] = {0.14, 0.84};
     const f64 pr[2] = {0.86, 1.00};
@@ -440,11 +445,12 @@ __device__ __forceinline__ void s_sky_and_roman(
 // - E1: TDE kernel section                                                - //
 
 /*@
-  context_everywhere width > 0 && height > 0 && blockDim.x == 256;
+  context_everywhere width > 0 && height > 0 && tile_rows > 0
+                  && blockDim.x == 256;
   requires \pointer(u_f64, 24, read)
-        && \pointer(out_r, width * height, write)
-        && \pointer(out_g, width * height, write)
-        && \pointer(out_b, width * height, write);
+        && \pointer(out_r, width * tile_rows, write)
+        && \pointer(out_g, width * tile_rows, write)
+        && \pointer(out_b, width * tile_rows, write);
   ensures writes disjoint pixel RGB for E1 lensed TDE stream;
 @*/
 extern "C" __global__
@@ -455,16 +461,21 @@ __launch_bounds__(256, 2) void stars_tde_trace(
     atome_astro::f64* __restrict__ out_b,
     const atome_astro::uint32_t width,
     const atome_astro::uint32_t height,
+    const atome_astro::uint32_t row_start,
+    const atome_astro::uint32_t tile_rows,
     const atome_astro::uint64_t seed)
 {
     using namespace atome_astro;
     const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
-    const uint32_t n_px = width * height;
-    if (idx >= n_px || width == 0U || height == 0U) {
+    const uint32_t n_px = width * tile_rows;
+    if (idx >= n_px || width == 0U || height == 0U || tile_rows == 0U) {
         return;
     }
-    const uint32_t py = idx / width;
+    const uint32_t py = row_start + (idx / width);
     const uint32_t px = idx % width;
+    if (py >= height) {
+        return;
+    }
     const f64 wf = static_cast<f64>(width);
     const f64 hf = static_cast<f64>(height);
     const f64 aspect = wf / hf;
@@ -591,10 +602,11 @@ __launch_bounds__(256, 2) void stars_tde_trace(
     f64 or_ = 0.0, og_ = 0.0, ob_ = 0.0;
     if (!captured) {
         s_sky_and_roman(px, py, width, height, seed, or_, og_, ob_);
+        const f64 psf_s = s_max(hf / 1080.0, 0.5);
         const f64 sp = s_roman_psf_12(
             static_cast<f64>(px) - wf * 0.5,
             static_cast<f64>(py) - hf * 0.5,
-            1.15, 0.016);
+            1.15 * psf_s, 0.016 / psf_s);
         or_ += 0.015 * sp;
         og_ += 0.013 * sp;
         ob_ += 0.010 * sp;
@@ -608,11 +620,12 @@ __launch_bounds__(256, 2) void stars_tde_trace(
 // - E2: self-lensed pulsar kernel section                                 - //
 
 /*@
-  context_everywhere width > 0 && height > 0 && blockDim.x == 256;
+  context_everywhere width > 0 && height > 0 && tile_rows > 0
+                  && blockDim.x == 256;
   requires \pointer(u_f64, 24, read)
-        && \pointer(out_r, width * height, write)
-        && \pointer(out_g, width * height, write)
-        && \pointer(out_b, width * height, write);
+        && \pointer(out_r, width * tile_rows, write)
+        && \pointer(out_g, width * tile_rows, write)
+        && \pointer(out_b, width * tile_rows, write);
   ensures writes disjoint pixel RGB for E2 self-lensed pulsar;
 @*/
 extern "C" __global__
@@ -623,16 +636,21 @@ __launch_bounds__(256, 2) void stars_pulsar_trace(
     atome_astro::f64* __restrict__ out_b,
     const atome_astro::uint32_t width,
     const atome_astro::uint32_t height,
+    const atome_astro::uint32_t row_start,
+    const atome_astro::uint32_t tile_rows,
     const atome_astro::uint64_t seed)
 {
     using namespace atome_astro;
     const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
-    const uint32_t n_px = width * height;
-    if (idx >= n_px || width == 0U || height == 0U) {
+    const uint32_t n_px = width * tile_rows;
+    if (idx >= n_px || width == 0U || height == 0U || tile_rows == 0U) {
         return;
     }
-    const uint32_t py = idx / width;
+    const uint32_t py = row_start + (idx / width);
     const uint32_t px = idx % width;
+    if (py >= height) {
+        return;
+    }
     const f64 wf = static_cast<f64>(width);
     const f64 hf = static_cast<f64>(height);
     const f64 aspect = wf / hf;
@@ -848,11 +866,12 @@ __launch_bounds__(256, 2) void stars_pulsar_trace(
 // - E3: 3D photosphere and corona kernel section                          - //
 
 /*@
-  context_everywhere width > 0 && height > 0 && blockDim.x == 256;
+  context_everywhere width > 0 && height > 0 && tile_rows > 0
+                  && blockDim.x == 256;
   requires \pointer(u_f64, 24, read)
-        && \pointer(out_r, width * height, write)
-        && \pointer(out_g, width * height, write)
-        && \pointer(out_b, width * height, write);
+        && \pointer(out_r, width * tile_rows, write)
+        && \pointer(out_g, width * tile_rows, write)
+        && \pointer(out_b, width * tile_rows, write);
   ensures writes disjoint pixel RGB for E3 star photosphere and corona;
 @*/
 extern "C" __global__
@@ -863,16 +882,21 @@ __launch_bounds__(256, 2) void stars_photosphere_trace(
     atome_astro::f64* __restrict__ out_b,
     const atome_astro::uint32_t width,
     const atome_astro::uint32_t height,
+    const atome_astro::uint32_t row_start,
+    const atome_astro::uint32_t tile_rows,
     const atome_astro::uint64_t seed)
 {
     using namespace atome_astro;
     const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
-    const uint32_t n_px = width * height;
-    if (idx >= n_px || width == 0U || height == 0U) {
+    const uint32_t n_px = width * tile_rows;
+    if (idx >= n_px || width == 0U || height == 0U || tile_rows == 0U) {
         return;
     }
-    const uint32_t py = idx / width;
+    const uint32_t py = row_start + (idx / width);
     const uint32_t px = idx % width;
+    if (py >= height) {
+        return;
+    }
     const f64 wf = static_cast<f64>(width);
     const f64 hf = static_cast<f64>(height);
     const f64 aspect = wf / hf;
@@ -912,6 +936,160 @@ __launch_bounds__(256, 2) void stars_photosphere_trace(
     const f64 disc = b * b - c;
     const f64 rca = s_sqrt(s_max(s_dot3(ox, oy, oz, ox, oy, oz) - b * b,
                                  0.0));
+    if (wnd > 1.10) {
+        f64 or_ = 0.0, og_ = 0.0, ob_ = 0.0;
+        s_sky_and_roman(px, py, width, height, seed, or_, og_, ob_);
+        const f64 rbd = 2.45;
+        const f64 cn = s_dot3(ox, oy, oz, ox, oy, oz) - rbd * rbd;
+        const f64 dn = b * b - cn;
+        const f64 rwr = 0.14;
+        if (dn > 0.0) {
+            const f64 sd = s_sqrt(dn);
+            const f64 t0 = s_max(-b - sd, 0.0);
+            const f64 t1 = s_max(-b + sd, t0);
+            const f64 dt = (t1 - t0) / 96.0;
+            f64 tr = 1.0, tg = 1.0, tb = 1.0;
+            f64 ar = 0.0, ag = 0.0, ab = 0.0;
+            for (uint32_t s = 0U; s < 96U; ++s) {
+                const f64 t = t0 + (static_cast<f64>(s) + 0.5) * dt;
+                const f64 pwx = ox + t * dx;
+                const f64 pwy = oy + t * dy;
+                const f64 pwz = oz + t * dz;
+                const f64 rw = s_max(
+                    s_sqrt(pwx * pwx + pwy * pwy + pwz * pwz), 1.0e-5);
+                if (rw > rbd) {
+                    continue;
+                }
+                const f64 evr = s_clamp(1.0 - rw / rbd, 0.0, 1.0);
+                const f64 env = evr * evr * evr;
+                const f64 nco = s_fbm_vnoise3(
+                    pwx * 0.95, pwy * 0.95, pwz * 0.95);
+                const f64 nmd = s_fbm_vnoise3(
+                    pwx * 2.15 + 1.1 + nco * 0.95,
+                    pwy * 2.15 - 0.8 - nco * 0.80,
+                    pwz * 2.15 + 1.7 + nco * 0.70);
+                const f64 fa = s_fbm_vnoise3(
+                    pwx * 1.55 + 0.5 * nco,
+                    pwy * 1.55 - 0.4 * nco,
+                    pwz * 1.55 + 0.3 * nco);
+                const f64 fbv = s_fbm_vnoise3(
+                    pwx * 1.85 + 3.7 - 0.4 * nmd,
+                    pwy * 1.85 - 2.3 + 0.5 * nmd,
+                    pwz * 1.85 + 1.5 + 0.3 * nmd);
+                const f64 fcv = s_fbm_vnoise3(
+                    pwx * 3.45 - 2.9 + 0.5 * nmd,
+                    pwy * 3.45 + 4.3 - 0.4 * nmd,
+                    pwz * 3.45 - 1.4 + 0.4 * nmd);
+                const f64 qa1 = fa / 0.068;
+                const f64 qb1 = fbv / 0.095;
+                const f64 qa2 = fa / 0.060;
+                const f64 qc2 = fcv / 0.105;
+                const f64 wb1 = s_exp(-(qa1 * qa1)) * s_exp(-(qb1 * qb1));
+                const f64 wb2 = s_exp(-(qa2 * qa2)) * s_exp(-(qc2 * qc2));
+                const f64 rcv = 0.48 + 0.12 * nco;
+                const f64 rlb = 1.68 + 0.55 * nco + 0.22 * nmd;
+                const f64 cmk = (rw > rcv)
+                    ? s_clamp((rw - rcv) / 0.20, 0.0, 1.0)
+                    : 0.0;
+                const f64 drm = (rw - (rcv + 0.14)) / 0.055;
+                const f64 irm = s_exp(-(drm * drm)) * (0.06 + 1.45 * wb1);
+                f64 lnv = 0.0;
+                if (rw < rlb) {
+                    const f64 lru = s_clamp(
+                        1.0 - rw / s_max(rlb, 0.2), 0.0, 1.0);
+                    lnv = lru * lru * cmk * env;
+                }
+                const f64 rps = s_clamp(
+                    s_sin(rw * 8.4 + nco * 1.35 + ph * 0.4) * 0.5 + 0.5,
+                    0.0, 1.0);
+                const f64 r2r = rps * rps;
+                const f64 rpl = r2r * r2r * r2r * lnv * (0.25 + 0.75 * wb2);
+                const f64 dst = s_max(nmd * 2.0 + 0.25, 0.0) * lnv * wb1;
+                const f64 crm = (wb1 * 1.25 + wb2 * 0.70) * lnv;
+                const f64 gld = (wb2 * 1.20 + rpl * 1.95) * lnv;
+                const f64 lav = (wb1 * 0.85 * s_max(0.5 - nco, 0.0)) * lnv;
+                const f64 kwr = 0.0;
+                const f64 kds = 3.6 * dst;
+                const f64 erv = 13.5 * crm * 2.25 + 11.5 * gld * 2.15
+                                + 9.5 * lav * 0.72 + 4.5 * irm * 1.85;
+                const f64 egv = 13.5 * crm * 0.28 + 11.5 * gld * 1.06
+                                + 9.5 * lav * 0.58 + 4.5 * irm * 1.15;
+                const f64 ebv = 13.5 * crm * 0.72 + 11.5 * gld * 0.26
+                                + 9.5 * lav * 2.15 + 4.5 * irm * 1.55;
+                ar += tr * erv * dt;
+                ag += tg * egv * dt;
+                ab += tb * ebv * dt;
+                tr *= s_exp(-(kwr + kds * 0.55) * dt);
+                tg *= s_exp(-(kwr + kds * 0.95) * dt);
+                tb *= s_exp(-(kwr + kds * 1.45) * dt);
+            }
+            or_ = or_ * tr + ar;
+            og_ = og_ * tg + ag;
+            ob_ = ob_ * tb + ab;
+        }
+        const f64 tau = 6.28318530717958647692;
+        for (uint64_t k = 0ULL; k < 48ULL; ++k) {
+            const uint64_t hk = seed
+                ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x12400001ULL;
+            const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
+            const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
+            const f64 sx = s_sqrt(s_max(1.0 - zu * zu, 0.0));
+            const f64 kx = sx * s_cos(pu);
+            const f64 ky = sx * s_sin(pu);
+            const f64 kz = zu;
+            const f64 rk = 0.55 + 1.60 * s_hash_u01(hk ^ 0x3333ULL);
+            const f64 pxk = kx * rk, pyk = ky * rk, pzk = kz * rk;
+            const f64 tp = (pxk - ox) * dx + (pyk - oy) * dy
+                           + (pzk - oz) * dz;
+            if (tp > 0.0) {
+                const f64 cx = ox + tp * dx;
+                const f64 cy = oy + tp * dy;
+                const f64 cz = oz + tp * dz;
+                const f64 d2 = (cx - pxk) * (cx - pxk)
+                               + (cy - pyk) * (cy - pyk)
+                               + (cz - pzk) * (cz - pzk);
+                const f64 kw = 0.015 + 0.015 * s_hash_u01(hk ^ 0x4444ULL);
+                const f64 glb = s_exp(-d2 / (kw * kw));
+                const f64 sal = cx * kx + cy * ky + cz * kz;
+                const f64 tln = 0.18 + 0.22 * s_hash_u01(hk ^ 0x6666ULL);
+                f64 tl = 0.0;
+                if (sal > rk && sal < rk + tln) {
+                    const f64 wx = cx - sal * kx;
+                    const f64 wy = cy - sal * ky;
+                    const f64 wz = cz - sal * kz;
+                    const f64 ut = (sal - rk) / tln;
+                    const f64 tw = 0.008 + 0.014 * ut;
+                    const f64 tf = s_max(1.0 - ut, 0.0);
+                    tl = s_exp(-(wx * wx + wy * wy + wz * wz) / (tw * tw))
+                         * tf * tf;
+                }
+                const f64 tnt = s_hash_u01(hk ^ 0x5555ULL);
+                const f64 br = 2.20 * glb + 1.05 * tl;
+                or_ += br * (1.85 - 0.90 * tnt);
+                og_ += br * (0.48 + 0.65 * tnt);
+                ob_ += br * (0.58 + 1.15 * tnt);
+            }
+        }
+        const f64 cd = s_exp(-(rca * rca) / (rwr * rwr * 0.22));
+        const f64 cgl = s_exp(-(rca * rca) / 0.0085);
+        or_ += 8.5 * cd * 1.2 + 2.2 * cgl * 0.75;
+        og_ += 8.5 * cd * 1.5 + 2.2 * cgl * 1.05;
+        ob_ += 8.5 * cd * 2.2 + 2.2 * cgl * 1.65;
+        const f64 sp = s_roman_psf_12(
+            static_cast<f64>(px) - wf * 0.5,
+            static_cast<f64>(py) - hf * 0.5,
+            s_max(hf / 1080.0, 0.45) * 0.85,
+            0.0075 / s_max(hf / 540.0, 0.6));
+        const f64 dxc = (static_cast<f64>(px) - wf * 0.5) / hf;
+        const f64 dyc = (static_cast<f64>(py) - hf * 0.5) / hf;
+        const f64 fd = s_clamp(
+            1.0 - s_sqrt(dxc * dxc + dyc * dyc) / 0.56, 0.0, 1.0);
+        const f64 fd3 = fd * fd * fd;
+        out_r[idx] = or_ + 1.15 * fd3 * sp * 0.88;
+        out_g[idx] = og_ + 1.15 * fd3 * sp * 0.96;
+        out_b[idx] = ob_ + 1.15 * fd3 * sp * 1.25;
+        return;
+    }
     f64 or_ = 0.0, og_ = 0.0, ob_ = 0.0;
     if (disc >= 0.0 && -b - s_sqrt(disc) > 0.0) {
         const f64 th = -b - s_sqrt(disc);
@@ -1029,10 +1207,11 @@ __launch_bounds__(256, 2) void stars_photosphere_trace(
         }
     }
     if (wnd > 0.7 && disc < 0.0) {
+        const f64 psf_s = s_max(hf / 1080.0, 0.5);
         const f64 sp = s_roman_psf_12(
             static_cast<f64>(px) - wf * 0.5,
             static_cast<f64>(py) - hf * 0.5,
-            1.1, 0.011);
+            1.1 * psf_s, 0.011 / psf_s);
         const f64 gn = 0.032 * (wnd - 0.6);
         or_ += gn * sp * br0;
         og_ += gn * sp * bg0;
@@ -1047,11 +1226,12 @@ __launch_bounds__(256, 2) void stars_photosphere_trace(
 // - E4: supernova and kilonova kernel section                             - //
 
 /*@
-  context_everywhere width > 0 && height > 0 && blockDim.x == 256;
+  context_everywhere width > 0 && height > 0 && tile_rows > 0
+                  && blockDim.x == 256;
   requires \pointer(u_f64, 24, read)
-        && \pointer(out_r, width * height, write)
-        && \pointer(out_g, width * height, write)
-        && \pointer(out_b, width * height, write);
+        && \pointer(out_r, width * tile_rows, write)
+        && \pointer(out_g, width * tile_rows, write)
+        && \pointer(out_b, width * tile_rows, write);
   ensures writes disjoint pixel RGB for E4 supernova/kilonova ejecta;
 @*/
 extern "C" __global__
@@ -1062,16 +1242,21 @@ __launch_bounds__(256, 2) void stars_supernova_trace(
     atome_astro::f64* __restrict__ out_b,
     const atome_astro::uint32_t width,
     const atome_astro::uint32_t height,
+    const atome_astro::uint32_t row_start,
+    const atome_astro::uint32_t tile_rows,
     const atome_astro::uint64_t seed)
 {
     using namespace atome_astro;
     const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
-    const uint32_t n_px = width * height;
-    if (idx >= n_px || width == 0U || height == 0U) {
+    const uint32_t n_px = width * tile_rows;
+    if (idx >= n_px || width == 0U || height == 0U || tile_rows == 0U) {
         return;
     }
-    const uint32_t py = idx / width;
+    const uint32_t py = row_start + (idx / width);
     const uint32_t px = idx % width;
+    if (py >= height) {
+        return;
+    }
     const f64 wf = static_cast<f64>(width);
     const f64 hf = static_cast<f64>(height);
     const f64 aspect = wf / hf;
@@ -1094,9 +1279,9 @@ __launch_bounds__(256, 2) void stars_supernova_trace(
     const f64 dl = s_max(
         s_sqrt(rdx * rdx + rdy * rdy + rdz * rdz), 1.0e-12);
     const f64 dx = rdx / dl, dy = rdy / dl, dz = rdz / dl;
-    const bool is_kn = s_ro_load(u_f64 + 12) > 0.5;
+    const f64 sn_mode = s_ro_load(u_f64 + 12);
     const f64 r_ej = s_ro_load(u_f64 + 14);
-    const f64 r_bd = r_ej * 1.45;
+    const f64 r_bd = r_ej * 1.62;
     const f64 b = s_dot3(ox, oy, oz, dx, dy, dz);
     const f64 c = s_dot3(ox, oy, oz, ox, oy, oz) - r_bd * r_bd;
     const f64 disc = b * b - c;
@@ -1106,10 +1291,10 @@ __launch_bounds__(256, 2) void stars_supernova_trace(
         const f64 sd = s_sqrt(disc);
         const f64 t0 = s_max(-b - sd, 0.0);
         const f64 t1 = s_max(-b + sd, t0);
-        const f64 dt = (t1 - t0) / 56.0;
+        const f64 dt = (t1 - t0) / 128.0;
         f64 tr = 1.0, tg = 1.0, tb = 1.0;
         f64 ar = 0.0, ag = 0.0, ab = 0.0;
-        for (uint32_t s = 0U; s < 56U; ++s) {
+        for (uint32_t s = 0U; s < 128U; ++s) {
             const f64 t = t0 + (static_cast<f64>(s) + 0.5) * dt;
             const f64 pw_x = ox + t * dx;
             const f64 pw_y = oy + t * dy;
@@ -1117,80 +1302,305 @@ __launch_bounds__(256, 2) void stars_supernova_trace(
             const f64 r = s_max(
                 s_sqrt(pw_x * pw_x + pw_y * pw_y + pw_z * pw_z), 1.0e-5);
             const f64 rn = r / r_ej;
-            if (rn > 1.38) {
+            if (rn > 1.56) {
                 continue;
             }
-            const f64 evr = s_clamp(1.0 - rn / 1.38, 0.0, 1.0);
+            const f64 evr = s_clamp(1.0 - rn / 1.56, 0.0, 1.0);
             const f64 env = evr * evr * evr;
-            const f64 rtn = s_fbm_vnoise3(
-                pw_x * 0.95, pw_y * 0.95, pw_z * 0.95);
-            const f64 fln = s_fbm_vnoise3(
-                pw_x * 2.1 + 0.7 + rtn * 0.9,
-                pw_y * 2.1 - 0.5,
-                pw_z * 2.1 + 1.1 - rtn * 0.6);
-            const f64 clp = s_clamp(
-                0.52 + 0.44 * rtn + 0.34 * fln, 0.04, 1.55);
-            if (is_kn) {
+            const f64 nxd = pw_x / r;
+            const f64 nyd = pw_y / r;
+            const f64 nzd = pw_z / r;
+
+            const f64 nco = s_fbm_vnoise3(
+                pw_x * 0.85, pw_y * 0.85, pw_z * 0.85);
+            const f64 nmd = s_fbm_vnoise3(
+                pw_x * 1.95 + 1.3 + nco * 1.15,
+                pw_y * 1.95 - 0.7 - nco * 0.90,
+                pw_z * 1.95 + 2.1 + nco * 0.75);
+            const f64 nfn = s_fbm_vnoise3(
+                pw_x * 4.4 - 2.4 + nmd * 0.85,
+                pw_y * 4.4 + 1.9 + nmd * 0.70,
+                pw_z * 4.4 - 0.8 - nmd * 0.65);
+            const f64 r1b = s_clamp(
+                (1.0 - s_abs(nmd * 2.15)) - 0.36, 0.0, 1.0) / 0.64;
+            const f64 rd1 = r1b * r1b;
+            const f64 r2b = s_clamp(
+                (1.0 - s_abs(nfn * 2.15)) - 0.42, 0.0, 1.0) / 0.58;
+            const f64 rd2 = r2b * r2b;
+            const f64 af = s_fbm_vnoise3(nxd * 5.8, nyd * 5.8, nzd * 5.8);
+            const f64 fb = s_clamp((af * 1.85 + 0.5) - 0.46, 0.0, 1.0) / 0.54;
+            const f64 fg3 = fb * fb;
+
+            f64 er_v = 0.0, eg_v = 0.0, eb_v = 0.0;
+            f64 kr = 0.0, kg = 0.0, kb = 0.0;
+            if (sn_mode > 1.5) {
+                const f64 rlb = 0.88 + 0.32 * nco + 0.14 * nmd;
+                const f64 fa = s_fbm_vnoise3(
+                    pw_x * 1.45 + 0.4 * nco,
+                    pw_y * 1.45 - 0.5 * nco,
+                    pw_z * 1.45 + 0.3 * nco);
+                const f64 fbv = s_fbm_vnoise3(
+                    pw_x * 1.65 + 4.1 - 0.35 * nmd,
+                    pw_y * 1.65 - 2.7 + 0.45 * nmd,
+                    pw_z * 1.65 + 1.9 + 0.30 * nmd);
+                const f64 fcv = s_fbm_vnoise3(
+                    pw_x * 3.10 - 3.3 + 0.50 * nmd,
+                    pw_y * 3.10 + 5.2 - 0.40 * nmd,
+                    pw_z * 3.10 - 1.7 + 0.45 * nmd);
+                const f64 qa1 = fa / 0.058;
+                const f64 qb1 = fbv / 0.082;
+                const f64 qc2 = fcv / 0.088;
+                const f64 qa2 = fa / 0.052;
+                const f64 wb1 = s_exp(-(qa1 * qa1)) * s_exp(-(qb1 * qb1));
+                const f64 wb2 = s_exp(-(qa2 * qa2)) * s_exp(-(qc2 * qc2));
+                const f64 dsi = (rn - 0.62 * rlb) / 0.12;
+                const f64 dso = (rn - 0.94 * rlb) / 0.11;
+                const f64 sin_ = s_exp(-(dsi * dsi)) * env;
+                const f64 sou = s_exp(-(dso * dso)) * env;
+                f64 icv = 0.0;
+                if (rn < 0.72 * rlb) {
+                    const f64 cw = s_clamp(
+                        1.0 - rn / s_max(0.72 * rlb, 0.1), 0.0, 1.0);
+                    icv = cw * cw;
+                }
+                const f64 dpc = rn / 0.036;
+                const f64 ppt = s_exp(-(dpc * dpc));
+                const f64 zp = (0.82 * nzd - 0.48 * nxd + 0.31 * nyd) * rn;
+                const f64 dpt = (rn - 0.25) / 0.044;
+                const f64 zpt = zp / 0.026;
+                const f64 ptr = s_exp(-(dpt * dpt)) * s_exp(-(zpt * zpt));
+                const f64 rjp = s_sqrt(s_max(rn * rn - zp * zp, 0.0));
+                const f64 jw = rjp / (0.020 + 0.06 * s_abs(zp));
+                const f64 pjt = s_exp(-(jw * jw))
+                                * s_exp(-s_abs(zp) * 2.5) * icv;
+                const f64 da_ = (rn - 1.06 * rlb) / 0.012;
+                const f64 agt = (nmd > 0.02) ? 1.0 : 0.0;
+                const f64 sar = s_exp(-(da_ * da_)) * env * agt;
+                const f64 ored = (wb1 * 1.25 + wb2 * 0.85) * sou;
+                const f64 ogld = (wb2 * 1.30 + wb1 * 0.48 * fg3) * sou;
+                const f64 io3 = (wb1 * 0.90 + wb2 * 0.72) * sin_;
+                const f64 iar = (wb2 * 0.78 * fg3) * sin_;
+                const f64 cwb = (wb1 * 0.30 + wb2 * 0.22) * icv * env;
+                const f64 pwn = 0.055 * icv
+                                * (0.40 + 0.60 * s_max(nco, 0.0)) * env;
+                const f64 psum = pwn + 2.60 * ptr + 2.20 * pjt;
+                const f64 kfl = 3.0 * ored + 2.4 * ogld
+                                + 1.5 * io3 + 0.9 * cwb;
+                er_v = 16.5 * ored * 2.25 + 14.5 * ogld * 2.05
+                       + 11.0 * io3 * 0.10 + 8.5 * iar * 0.18
+                       + 4.2 * cwb * 0.22 + psum * 0.22
+                       + ppt * 14.0 + 7.5 * sar * 0.18;
+                eg_v = 16.5 * ored * 0.20 + 14.5 * ogld * 1.08
+                       + 11.0 * io3 * 1.72 + 8.5 * iar * 1.82
+                       + 4.2 * cwb * 1.28 + psum * 0.82
+                       + ppt * 16.0 + 7.5 * sar * 0.92;
+                eb_v = 16.5 * ored * 0.08 + 14.5 * ogld * 0.14
+                       + 11.0 * io3 * 2.20 + 8.5 * iar * 1.15
+                       + 4.2 * cwb * 1.90 + psum * 2.05
+                       + ppt * 22.0 + 7.5 * sar * 2.25;
+                kr = kfl * 0.65;
+                kg = kfl * 1.05;
+                kb = kfl * 1.45;
+            } else if (sn_mode >= 0.5) {
+                const f64 rco = 0.30 + 0.025 * nco;
+                const f64 dco = rn / (rco * 0.88);
+                const f64 csf = s_exp(-(dco * dco));
+                const f64 ctx = 0.75 + 0.55 * rd1 + 0.40 * rd2;
+
+                const f64 rxy = s_max(s_sqrt(pw_x * pw_x + pw_y * pw_y),
+                                      1.0e-5);
+                const f64 cp = pw_x / rxy;
+                const f64 sp = pw_y / rxy;
+                const f64 c2p = cp * cp - sp * sp;
+                const f64 s2p = 2.0 * cp * sp;
+                const f64 asm_ = 0.16 * (cp * 0.82 + sp * 0.57)
+                                 + 0.09 * (c2p * 0.65 - s2p * 0.76);
+                const f64 zw = pw_z / r_ej
+                               - 0.075 * (sp * 0.88 - cp * 0.47);
+                const f64 eqb = s_exp(-(zw * zw) / (0.011 + 0.010 * rn));
+                const f64 rbt = 0.68 + asm_ + 0.065 * nco;
+                const f64 dbt = (rn - rbt) / 0.18;
+                const f64 bnv = s_exp(-(dbt * dbt)) * eqb * env;
+                const f64 bfl = (rd1 * 1.15 + rd2 * 1.55) * bnv;
+                const f64 bab = bnv * (0.28 + 2.15 * rd1 + 1.45 * rd2);
+
                 const f64 ct = s_abs(pw_z / r);
-                const f64 pol = s_clamp(
-                    ct * ct * (1.28 + 0.32 * rtn), 0.0, 1.0);
-                const f64 eq = (1.0 - pol) * (1.0 - pol);
-                const f64 rw = s_exp(-rn * rn * 2.15) * env;
-                const f64 dt_r = s_abs((rn - 0.62) / 0.24);
-                const f64 zf = s_abs(pw_z / (r_ej * 0.24));
-                const f64 tor = s_exp(-dt_r * dt_r)
-                                * s_exp(-zf * zf) * eq * env;
-                const f64 kr = 0.62 * tor * clp;
-                const f64 eb_ = 1.25 * pol * rw * clp;
-                const f64 er_ = 1.85 * tor * (0.35 + 0.95 * clp);
-                const f64 ec_ = 2.65 * s_exp(-rn * rn * 13.5);
-                ar += tr * (ec_ * 0.92 + eb_ * 0.20 + er_ * 1.48) * dt;
-                ag += tg * (ec_ * 0.98 + eb_ * 0.74 + er_ * 0.26) * dt;
-                ab += tb * (ec_ * 1.22 + eb_ * 1.75 + er_ * 0.16) * dt;
-                tr *= s_exp(-kr * 0.35 * dt);
-                tg *= s_exp(-kr * 0.85 * dt);
-                tb *= s_exp(-kr * 1.65 * dt);
+                const f64 pol = s_clamp(ct * ct, 0.0, 1.0);
+                const f64 plc = pol * pol;
+                const f64 stk = s_fbm_vnoise3(
+                    nxd * 7.2, nyd * 7.2, nzd * 2.0);
+                const f64 sb = s_clamp(
+                    (1.0 - s_abs(stk * 2.15)) - 0.34, 0.0, 1.0) / 0.66;
+                const f64 srb = sb * sb;
+                const f64 wdr = s_exp(-s_max(rn - 0.28, 0.0) * 1.55) * env;
+                const f64 wdo = (rn > rco * 0.88)
+                    ? (plc * wdr * (0.35 * fg3 + 1.25 * srb))
+                    : 0.0;
+                const f64 jdm = r_ej * (0.055
+                                + 0.085 * s_abs(pw_z / r_ej));
+                const f64 jw = rxy / jdm;
+                const f64 jr = s_exp(-(jw * jw));
+                const f64 jsp = (rn > rco && rn < 1.26)
+                    ? (jr * s_exp(-(rn - 0.26) * 1.25)
+                       * (0.40 + 1.15 * rd2) * env)
+                    : 0.0;
+
+                const f64 cm = s_clamp((rco + 0.06 - rn) / 0.18, 0.0, 1.0);
+                const f64 kco = 5.5 * cm * cm * cm;
+                const f64 kla = 5.4 * bab;
+                er_v = csf * ctx * 1.85 + 9.40 * bfl * 1.58
+                       + 2.85 * wdo * 0.12 + 3.60 * jsp * 0.42;
+                eg_v = csf * ctx * 2.15 + 9.40 * bfl * 0.20
+                       + 2.85 * wdo * 0.72 + 3.60 * jsp * 1.12;
+                eb_v = csf * ctx * 2.85 + 9.40 * bfl * 0.18
+                       + 2.85 * wdo * 1.85 + 3.60 * jsp * 1.95;
+                kr = kco + kla * 0.55;
+                kg = kco + kla * 1.25;
+                kb = kco + kla * 2.40;
             } else {
-                const f64 co = s_exp(-rn * rn * 11.5);
-                const f64 im = s_exp(-((rn - 0.52) / 0.21)
-                                     * ((rn - 0.52) / 0.21)) * env;
-                const f64 ou = s_exp(-((rn - 0.82) / 0.22)
-                                     * ((rn - 0.82) / 0.22)) * env;
-                const f64 td = 0.25 + 0.85 * s_max(rtn + 0.6 * fln, 0.0);
-                const f64 er_ = 3.2 * co * 0.94
-                                + 0.95 * im * clp * 1.18
-                                + 0.52 * ou * td * 0.96;
-                const f64 eg_ = 3.2 * co * 0.98
-                                + 0.95 * im * clp * 0.80
-                                + 0.52 * ou * td * 0.38;
-                const f64 eb_ = 3.2 * co * 1.15
-                                + 0.95 * im * clp * 0.44
-                                + 0.52 * ou * td * 0.16;
-                ar += tr * er_ * dt;
-                ag += tg * eg_ * dt;
-                ab += tb * eb_ * dt;
-                const f64 kp = 0.26 * im * clp;
-                tr *= s_exp(-kp * 0.65 * dt);
-                tg *= s_exp(-kp * 0.95 * dt);
-                tb *= s_exp(-kp * 1.35 * dt);
+                const f64 dfk = rn / 0.12;
+                const f64 kco = 2.2 * s_exp(-(dfk * dfk));
+                const f64 dfl = rn / 0.10;
+                const f64 fls = s_exp(-(dfl * dfl));
+                const f64 dhl = rn / 0.24;
+                const f64 hlo = s_exp(-(dhl * dhl));
+
+                const f64 a1 = s_fbm_vnoise3(
+                    nxd * 3.8 + rn * 0.45,
+                    nyd * 3.8 - rn * 0.35,
+                    nzd * 3.8 + 1.2);
+                const f64 a2 = s_fbm_vnoise3(
+                    nxd * 4.2 - 2.1 - rn * 0.30,
+                    nyd * 4.2 + 1.7 + rn * 0.40,
+                    nzd * 4.2 - 0.9);
+                const f64 q1 = a1 / 0.088;
+                const f64 q2 = a2 / 0.102;
+                const f64 rcr = s_exp(-(q1 * q1)) * s_exp(-(q2 * q2));
+                const f64 rch = 0.72 + 0.76 * s_clamp(0.5 + nco, 0.0, 1.0);
+                const f64 rin = s_clamp((rn - 0.04) / 0.18, 0.0, 1.0);
+                const f64 ur = s_clamp(rn / rch, 0.0, 1.0);
+                const f64 fr = s_max(1.0 - ur, 0.0);
+                const f64 rnv = (rn <= 1.48) ? (rin * rin * fr * fr) : 0.0;
+                const f64 rvl = rcr * rnv * (0.60 + 1.20 * rd2);
+                const f64 cl_ = s_clamp(rn / 1.10, 0.0, 1.0);
+
+                const f64 zt = (0.78 * nzd + 0.52 * nxd - 0.34 * nyd) * rn;
+                const f64 drg = (rn - (0.64 + 0.10 * nco)) / 0.032;
+                const f64 zrg = zt / 0.028;
+                const f64 rng = s_exp(-(drg * drg)) * s_exp(-(zrg * zrg))
+                                * (0.28 + 1.95 * rd2) * env;
+
+                er_v = fls * 9.5 * 1.9 + hlo * 1.1 * 0.85
+                       + rvl * 22.0 * (0.78 + 1.50 * cl_)
+                       + rng * 9.2 * (0.65 + 1.15 * rd1);
+                eg_v = fls * 9.5 * 2.3 + hlo * 1.1 * 1.15
+                       + rvl * 22.0 * (1.28 - 0.88 * cl_)
+                       + rng * 9.2 * 1.28;
+                eb_v = fls * 9.5 * 3.1 + hlo * 1.1 * 1.75
+                       + rvl * 22.0 * (1.88 - 1.65 * cl_)
+                       + rng * 9.2 * 1.60;
+                kr = kco + rvl * 1.2;
+                kg = kco + rvl * 1.6;
+                kb = kco + rvl * 2.1;
             }
+            ar += tr * er_v * dt;
+            ag += tg * eg_v * dt;
+            ab += tb * eb_v * dt;
+            tr *= s_exp(-kr * dt);
+            tg *= s_exp(-kg * dt);
+            tb *= s_exp(-kb * dt);
         }
         or_ = or_ * tr + ar;
         og_ = og_ * tg + ag;
         ob_ = ob_ * tb + ab;
     }
-    const f64 sp = s_roman_psf_12(
-        static_cast<f64>(px) - wf * 0.5,
-        static_cast<f64>(py) - hf * 0.5,
-        s_max(hf / 1080.0, 0.45) * 0.85,
-        0.012 / s_max(hf / 540.0, 0.6));
-    const f64 sg = is_kn ? 0.030 : 0.055;
-    const f64 dxc = (static_cast<f64>(px) - wf * 0.5) / hf;
-    const f64 dyc = (static_cast<f64>(py) - hf * 0.5) / hf;
-    const f64 fade = s_clamp(
-        1.0 - s_sqrt(dxc * dxc + dyc * dyc) / 0.42, 0.0, 1.0);
-    const f64 f2 = fade * fade;
-    out_r[idx] = or_ + sg * f2 * sp * 0.92;
-    out_g[idx] = og_ + sg * f2 * sp * 0.95;
-    out_b[idx] = ob_ + sg * f2 * sp * 1.08;
+
+    const f64 tau = 6.28318530717958647692;
+    if (sn_mode < 0.5) {
+        for (uint64_t k = 0ULL; k < 36ULL; ++k) {
+            const uint64_t hk = seed
+                ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x51A70001ULL;
+            const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
+            const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
+            const f64 sx = s_sqrt(s_max(1.0 - zu * zu, 0.0));
+            const f64 kx = sx * s_cos(pu);
+            const f64 ky = sx * s_sin(pu);
+            const f64 kz = zu;
+            const f64 rk = r_ej * (0.32 + 0.96 * s_hash_u01(hk ^ 0x3333ULL));
+            const f64 pxk = kx * rk, pyk = ky * rk, pzk = kz * rk;
+            const f64 tp = (pxk - ox) * dx + (pyk - oy) * dy
+                           + (pzk - oz) * dz;
+            if (tp > 0.0) {
+                const f64 cx = ox + tp * dx;
+                const f64 cy = oy + tp * dy;
+                const f64 cz = oz + tp * dz;
+                const f64 d2 = (cx - pxk) * (cx - pxk)
+                               + (cy - pyk) * (cy - pyk)
+                               + (cz - pzk) * (cz - pzk);
+                const f64 kw = 0.055 + 0.045 * s_hash_u01(hk ^ 0x4444ULL);
+                const f64 knt = s_exp(-d2 / (kw * kw));
+                const f64 sal = cx * kx + cy * ky + cz * kz;
+                f64 wk = 0.0;
+                if (sal > 0.18 * r_ej && sal < rk) {
+                    const f64 wx = cx - sal * kx;
+                    const f64 wy = cy - sal * ky;
+                    const f64 wz = cz - sal * kz;
+                    const f64 ww = 0.022 + 0.030 * (sal / rk);
+                    const f64 tf = s_clamp(sal / rk, 0.0, 1.0);
+                    wk = s_exp(-(wx * wx + wy * wy + wz * wz) / (ww * ww))
+                         * tf * tf;
+                }
+                const f64 ht = s_hash_u01(hk ^ 0x5555ULL);
+                const f64 br = 1.65 * knt + 0.85 * wk;
+                or_ += br * (1.25 + 0.55 * (1.0 - ht));
+                og_ += br * (0.72 + 0.55 * ht);
+                ob_ += br * (0.28 + 1.05 * ht);
+            }
+        }
+    } else if (sn_mode > 1.5) {
+        for (uint64_t k = 0ULL; k < 40ULL; ++k) {
+            const uint64_t hk = seed
+                ^ (k * 0xBF58476D1CE4E5B9ULL) ^ 0xCA5A0002ULL;
+            const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
+            const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
+            const f64 sx = s_sqrt(s_max(1.0 - zu * zu, 0.0));
+            const f64 kx = sx * s_cos(pu);
+            const f64 ky = sx * s_sin(pu);
+            const f64 kz = zu;
+            const f64 ln = 0.88 + 0.32 * s_fbm_vnoise3(
+                kx * 2.1, ky * 2.1, kz * 2.1);
+            const f64 rk = r_ej * ln
+                           * (0.76 + 0.52 * s_hash_u01(hk ^ 0x3333ULL));
+            const f64 pxk = kx * rk, pyk = ky * rk, pzk = kz * rk;
+            const f64 tp = (pxk - ox) * dx + (pyk - oy) * dy
+                           + (pzk - oz) * dz;
+            if (tp > 0.0) {
+                const f64 cx = ox + tp * dx;
+                const f64 cy = oy + tp * dy;
+                const f64 cz = oz + tp * dz;
+                const f64 d2 = (cx - pxk) * (cx - pxk)
+                               + (cy - pyk) * (cy - pyk)
+                               + (cz - pzk) * (cz - pzk);
+                const f64 kw = 0.048 + 0.042 * s_hash_u01(hk ^ 0x4444ULL);
+                const f64 knt = s_exp(-d2 / (kw * kw));
+                const f64 el = s_hash_u01(hk ^ 0x5555ULL);
+                if (el < 0.36) {
+                    or_ += knt * 2.35;
+                    og_ += knt * 0.32;
+                    ob_ += knt * 0.14;
+                } else if (el < 0.72) {
+                    or_ += knt * 2.15;
+                    og_ += knt * 1.18;
+                    ob_ += knt * 0.22;
+                } else {
+                    or_ += knt * 0.16;
+                    og_ += knt * 1.80;
+                    ob_ += knt * 2.20;
+                }
+            }
+        }
+    }
+    out_r[idx] = or_;
+    out_g[idx] = og_;
+    out_b[idx] = ob_;
 }

@@ -15,7 +15,7 @@ use atome_mc_kernel::error::McError;
 
 use crate::cram::{evolve_stellar_burn_cram16, stellar_fusion_rates};
 use crate::geometry::{
-    SphericalShellProfile, cross3, dot3, fbm_vnoise3, intersect_sphere, norm3,
+    SphericalShellProfile, cross3, dot3, fbm_vnoise3, hash_u01, intersect_sphere, norm3,
     roman_psf_12_axis_sum, star_blackbody_tint, stars_sky_and_roman_foreground,
 };
 
@@ -317,6 +317,192 @@ pub fn eval_photosphere_pixel(
     let disc = b * b - c;
     let r_ca = (dot3(origin, origin) - b * b).max(0.0).sqrt();
 
+    // Dedicated JWST WR 124 Wolf-Rayet star + ejected circumstellar nebula.
+    if wind > 1.10 {
+        let mut out = stars_sky_and_roman_foreground(px, py, width, height, seed);
+        let r_bound = 2.45_f64;
+        let c_neb = dot3(origin, origin) - r_bound * r_bound;
+        let d_neb = b * b - c_neb;
+        let r_wr = 0.14_f64;
+        if d_neb > 0.0 {
+            let sd = d_neb.sqrt();
+            let t0 = (-b - sd).max(0.0);
+            let t1 = (-b + sd).max(t0);
+            let n_steps = 96_u32;
+            let dt = (t1 - t0) / f64::from(n_steps);
+            let mut tr = 1.0_f64;
+            let mut tg = 1.0_f64;
+            let mut tb = 1.0_f64;
+            let mut ar = 0.0_f64;
+            let mut ag = 0.0_f64;
+            let mut ab = 0.0_f64;
+
+            for s in 0..n_steps {
+                let t = t0 + (f64::from(s) + 0.5) * dt;
+                let px_w = origin[0] + t * dir[0];
+                let py_w = origin[1] + t * dir[1];
+                let pz_w = origin[2] + t * dir[2];
+                let rw = (px_w * px_w + py_w * py_w + pz_w * pz_w).sqrt().max(1.0e-5);
+                if rw > r_bound {
+                    continue;
+                }
+                let env_r = (1.0 - rw / r_bound).clamp(0.0, 1.0);
+                let env = env_r * env_r * env_r;
+
+                let n_coarse = fbm_vnoise3(px_w * 0.95, py_w * 0.95, pz_w * 0.95);
+                let n_mid = fbm_vnoise3(
+                    px_w * 2.15 + 1.1 + n_coarse * 0.95,
+                    py_w * 2.15 - 0.8 - n_coarse * 0.80,
+                    pz_w * 2.15 + 1.7 + n_coarse * 0.70,
+                );
+                let fa = fbm_vnoise3(
+                    px_w * 1.55 + 0.5 * n_coarse,
+                    py_w * 1.55 - 0.4 * n_coarse,
+                    pz_w * 1.55 + 0.3 * n_coarse,
+                );
+                let fb = fbm_vnoise3(
+                    px_w * 1.85 + 3.7 - 0.4 * n_mid,
+                    py_w * 1.85 - 2.3 + 0.5 * n_mid,
+                    pz_w * 1.85 + 1.5 + 0.3 * n_mid,
+                );
+                let fc = fbm_vnoise3(
+                    px_w * 3.45 - 2.9 + 0.5 * n_mid,
+                    py_w * 3.45 + 4.3 - 0.4 * n_mid,
+                    pz_w * 3.45 - 1.4 + 0.4 * n_mid,
+                );
+                let qa1 = fa / 0.068;
+                let qb1 = fb / 0.095;
+                let qa2 = fa / 0.060;
+                let qc2 = fc / 0.105;
+                let web1 = (-(qa1 * qa1)).exp() * (-(qb1 * qb1)).exp();
+                let web2 = (-(qa2 * qa2)).exp() * (-(qc2 * qc2)).exp();
+
+                // Hollow wind-blown cavity + jagged petal envelope + WR 140 ripples.
+                let r_cav = 0.48 + 0.12 * n_coarse;
+                let r_lobe = 1.68 + 0.55 * n_coarse + 0.22 * n_mid;
+                let cav_mask = if rw > r_cav {
+                    ((rw - r_cav) / 0.20).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let d_rim = (rw - (r_cav + 0.14)) / 0.055;
+                let inner_rim = (-(d_rim * d_rim)).exp() * (0.06 + 1.45 * web1);
+                let lobe_env = if rw < r_lobe {
+                    let lr_u = (1.0 - rw / r_lobe.max(0.2)).clamp(0.0, 1.0);
+                    lr_u * lr_u * cav_mask * env
+                } else {
+                    0.0
+                };
+
+                // Concentric WR 140-style shocked dust/wind ripples.
+                let rip_s = ((rw * 8.4 + n_coarse * 1.35 + phase * 0.4).sin() * 0.5
+                    + 0.5)
+                    .clamp(0.0, 1.0);
+                let r2_rip = rip_s * rip_s;
+                let ripple = r2_rip * r2_rip * r2_rip * lobe_env * (0.25 + 0.75 * web2);
+
+                let dust_clump = ((n_mid * 2.0 + 0.25).max(0.0)) * lobe_env * web1;
+                let crim = (web1 * 1.25 + web2 * 0.70) * lobe_env;
+                let gold = (web2 * 1.20 + ripple * 1.95) * lobe_env;
+                let lav = (web1 * 0.85 * (0.5 - n_coarse).max(0.0)) * lobe_env;
+
+                let kap_wr = 0.0;
+                let kap_dust = 3.6 * dust_clump;
+                let er_v = 13.5 * crim * 2.25
+                    + 11.5 * gold * 2.15
+                    + 9.5 * lav * 0.72
+                    + 4.5 * inner_rim * 1.85;
+                let eg_v = 13.5 * crim * 0.28
+                    + 11.5 * gold * 1.06
+                    + 9.5 * lav * 0.58
+                    + 4.5 * inner_rim * 1.15;
+                let eb_v = 13.5 * crim * 0.72
+                    + 11.5 * gold * 0.26
+                    + 9.5 * lav * 2.15
+                    + 4.5 * inner_rim * 1.55;
+                ar += tr * er_v * dt;
+                ag += tg * eg_v * dt;
+                ab += tb * eb_v * dt;
+                tr *= (-(kap_wr + kap_dust * 0.55) * dt).exp();
+                tg *= (-(kap_wr + kap_dust * 0.95) * dt).exp();
+                tb *= (-(kap_wr + kap_dust * 1.45) * dt).exp();
+            }
+            out[0] = out[0] * tr + ar;
+            out[1] = out[1] * tg + ag;
+            out[2] = out[2] * tb + ab;
+        }
+
+        // 48 jewel-like irradiated dust/gas globules + outward cometary tails.
+        for k in 0_u64..48_u64 {
+            let hk = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1240_0001;
+            let z_u = 2.0 * hash_u01(hk ^ 0x1111) - 1.0;
+            let phi_u = std::f64::consts::TAU * hash_u01(hk ^ 0x2222);
+            let s_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
+            let kx = s_xy * phi_u.cos();
+            let ky = s_xy * phi_u.sin();
+            let kz = z_u;
+            let rk = 0.55 + 1.60 * hash_u01(hk ^ 0x3333);
+            let px_k = kx * rk;
+            let py_k = ky * rk;
+            let pz_k = kz * rk;
+            let tp = (px_k - origin[0]) * dir[0]
+                + (py_k - origin[1]) * dir[1]
+                + (pz_k - origin[2]) * dir[2];
+            if tp > 0.0 {
+                let cx = origin[0] + tp * dir[0];
+                let cy = origin[1] + tp * dir[1];
+                let cz = origin[2] + tp * dir[2];
+                let d2 = (cx - px_k) * (cx - px_k)
+                    + (cy - py_k) * (cy - py_k)
+                    + (cz - pz_k) * (cz - pz_k);
+                let kr_w = 0.015 + 0.015 * hash_u01(hk ^ 0x4444);
+                let glob = (-d2 / (kr_w * kr_w)).exp();
+                let s_al = cx * kx + cy * ky + cz * kz;
+                let tail_len = 0.18 + 0.22 * hash_u01(hk ^ 0x6666);
+                let tail = if s_al > rk && s_al < rk + tail_len {
+                    let wx = cx - s_al * kx;
+                    let wy = cy - s_al * ky;
+                    let wz = cz - s_al * kz;
+                    let u_t = (s_al - rk) / tail_len;
+                    let tw = 0.008 + 0.014 * u_t;
+                    let tf = (1.0 - u_t).max(0.0);
+                    (-(wx * wx + wy * wy + wz * wz) / (tw * tw)).exp() * tf * tf
+                } else {
+                    0.0
+                };
+                let tint = hash_u01(hk ^ 0x5555);
+                let br = 2.20 * glob + 1.05 * tail;
+                out[0] += br * (1.85 - 0.90 * tint);
+                out[1] += br * (0.48 + 0.65 * tint);
+                out[2] += br * (0.58 + 1.15 * tint);
+            }
+        }
+
+        // Blazing compact central Wolf-Rayet star + crisp Roman 12-point spikes.
+        let core_disc = (-(r_ca * r_ca) / (r_wr * r_wr * 0.22)).exp();
+        let core_glare = (-(r_ca * r_ca) / 0.0085).exp();
+        out[0] += 8.5 * core_disc * 1.2 + 2.2 * core_glare * 0.75;
+        out[1] += 8.5 * core_disc * 1.5 + 2.2 * core_glare * 1.05;
+        out[2] += 8.5 * core_disc * 2.2 + 2.2 * core_glare * 1.65;
+
+        let sp = roman_psf_12_axis_sum(
+            f64::from(px) - wf * 0.5,
+            f64::from(py) - hf * 0.5,
+            (hf / 1_080.0).max(0.45) * 0.85,
+            0.0075 / (hf / 540.0).max(0.6),
+        );
+        let dx_c = (f64::from(px) - wf * 0.5) / hf;
+        let dy_c = (f64::from(py) - hf * 0.5) / hf;
+        let r_c2 = dx_c * dx_c + dy_c * dy_c;
+        let r_c = r_c2.sqrt();
+        let fd = (1.0 - r_c / 0.56).clamp(0.0, 1.0);
+        let fd3 = fd * fd * fd;
+        out[0] += 1.15 * fd3 * sp * 0.88;
+        out[1] += 1.15 * fd3 * sp * 0.96;
+        out[2] += 1.15 * fd3 * sp * 1.25;
+        return out;
+    }
+
     let mut out = if disc >= 0.0 && -b - disc.sqrt() > 0.0 {
         let t_hit = -b - disc.sqrt();
         let hp = [
@@ -467,11 +653,12 @@ pub fn eval_photosphere_pixel(
 
     // Subtle Roman 12-point PSF spikes on luminous hot stars (WR / Blue Supergiant).
     if wind > 0.7 && disc < 0.0 {
+        let psf_s = (hf / 1_080.0).max(0.5);
         let sp = roman_psf_12_axis_sum(
             f64::from(px) - wf * 0.5,
             f64::from(py) - hf * 0.5,
-            1.1,
-            0.011,
+            1.1 * psf_s,
+            0.011 / psf_s,
         );
         let gain = 0.032 * (wind - 0.6);
         out[0] += gain * sp * base[0];

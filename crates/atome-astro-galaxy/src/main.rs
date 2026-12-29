@@ -2107,106 +2107,172 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         Mode::Imax | Mode::MergerImax => opts.mode.label().to_owned(),
         _ => format!("{}_imax", opts.mode.label()),
     };
-    let out_name = format!("{stem}_18k.ppm");
     let red_bits = hdr_red_sum(&img)?.to_bits();
     let tele = if opts.sharpen > 0.0 {
         Some(TelescopeParams::telescope(opts.sharpen))
     } else {
         None
     };
-    let sha = write_hdr_ppm_p6_streaming_graded(
-        &out_dir.join(&out_name),
-        &img,
-        bloom_strength,
-        opts.tonemap,
-        tele,
-    )
-    .map_err(|e| format!("write PPM failed: {e}"))?;
-    out_line(&format!(
-        "{label} dims={}x{} n={n} steps={total_steps} virial={:.3} \
-         elapsed_s={:.2} red_bits=0x{red_bits:016x} sha256={sha}",
-        cam.width,
-        cam.height,
-        rep.virial_ratio,
-        t_total.elapsed().as_secs_f64()
-    ));
-    let mut entries = vec![ManifestEntry {
-        filename: out_name,
-        mode: opts.mode.label().to_owned(),
-        dims: (cam.width, cam.height),
-        spp: 1,
-        seed,
-        ppm_sha256: sha,
-        red_bits,
-    }];
-    if cam.width > 4_096 {
-        let prev_name = format!("{stem}_preview_4k.ppm");
-        let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
-            &out_dir.join(&prev_name),
+    let mut entries = Vec::new();
+    if opts.layers.regrade_all {
+        let all_modes = [
+            ToneMapMode::LuptonAsinh,
+            ToneMapMode::AcesFilmic,
+            ToneMapMode::JwstInfrared,
+            ToneMapMode::MonochromeBw,
+        ];
+        out_line(&format!(
+            "{label} dims={}x{} n={n} steps={total_steps} virial={:.3} \
+             elapsed_s={:.2} red_bits=0x{red_bits:016x} tonemap=all",
+            cam.width,
+            cam.height,
+            rep.virial_ratio,
+            t_total.elapsed().as_secs_f64()
+        ));
+        for tm in all_modes {
+            let tag = tonemap_tag(tm);
+            let tm_name = format!("{stem}_{tag}_18k.ppm");
+            let tm_sha = write_hdr_ppm_p6_streaming_graded(
+                &out_dir.join(&tm_name),
+                &img,
+                bloom_strength,
+                tm,
+                tele,
+            )
+            .map_err(|e| format!("write {tag} PPM failed: {e}"))?;
+            out_line(&format!(
+                "{label}_TONEMAP mode={tag} file={tm_name} sha256={tm_sha}"
+            ));
+            entries.push(ManifestEntry {
+                filename: tm_name,
+                mode: format!("{}-{tag}", opts.mode.label()),
+                dims: (cam.width, cam.height),
+                spp: 1,
+                seed,
+                ppm_sha256: tm_sha,
+                red_bits,
+            });
+            if cam.width > 4_096 {
+                let prev_name = format!("{stem}_{tag}_preview_4k.ppm");
+                let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
+                    &out_dir.join(&prev_name),
+                    &img,
+                    bloom_strength,
+                    4_096,
+                    tm,
+                    tele,
+                )
+                .map_err(|e| format!("write {tag} preview PPM failed: {e}"))?;
+                out_line(&format!(
+                    "{label}_PREVIEW mode={tag} dims={pw}x{ph} sha256={psha}"
+                ));
+                entries.push(ManifestEntry {
+                    filename: prev_name,
+                    mode: format!("{}-{tag}-preview", opts.mode.label()),
+                    dims: (pw, ph),
+                    spp: 1,
+                    seed,
+                    ppm_sha256: psha,
+                    red_bits,
+                });
+            }
+        }
+    } else {
+        let out_name = format!("{stem}_18k.ppm");
+        let sha = write_hdr_ppm_p6_streaming_graded(
+            &out_dir.join(&out_name),
             &img,
             bloom_strength,
-            4_096,
             opts.tonemap,
             tele,
         )
-        .map_err(|e| format!("write preview PPM failed: {e}"))?;
-        out_line(&format!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}"));
-        entries.push(ManifestEntry {
-            filename: prev_name,
-            mode: format!("{}-preview", opts.mode.label()),
-            dims: (pw, ph),
-            spp: 1,
-            seed,
-            ppm_sha256: psha,
-            red_bits,
-        });
-    }
-    if opts.layers.dual_tonemap {
-        let (alt_tm, alt_tag) = companion_tonemap(opts.tonemap);
-        let alt_out_name = format!("{stem}_{alt_tag}_18k.ppm");
-        let alt_sha = write_hdr_ppm_p6_streaming_graded(
-            &out_dir.join(&alt_out_name),
-            &img,
-            bloom_strength,
-            alt_tm,
-            tele,
-        )
-        .map_err(|e| format!("write alt PPM failed: {e}"))?;
+        .map_err(|e| format!("write PPM failed: {e}"))?;
         out_line(&format!(
-            "{label}_ALT_TONEMAP mode={alt_tag} file={alt_out_name} sha256={alt_sha}"
+            "{label} dims={}x{} n={n} steps={total_steps} virial={:.3} \
+             elapsed_s={:.2} red_bits=0x{red_bits:016x} sha256={sha}",
+            cam.width,
+            cam.height,
+            rep.virial_ratio,
+            t_total.elapsed().as_secs_f64()
         ));
         entries.push(ManifestEntry {
-            filename: alt_out_name,
-            mode: format!("{}-{alt_tag}", opts.mode.label()),
+            filename: out_name,
+            mode: opts.mode.label().to_owned(),
             dims: (cam.width, cam.height),
             spp: 1,
             seed,
-            ppm_sha256: alt_sha,
+            ppm_sha256: sha,
             red_bits,
         });
         if cam.width > 4_096 {
-            let alt_prev_name = format!("{stem}_{alt_tag}_preview_4k.ppm");
+            let prev_name = format!("{stem}_preview_4k.ppm");
             let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
-                &out_dir.join(&alt_prev_name),
+                &out_dir.join(&prev_name),
                 &img,
                 bloom_strength,
                 4_096,
-                alt_tm,
+                opts.tonemap,
                 tele,
             )
-            .map_err(|e| format!("write alt preview PPM failed: {e}"))?;
-            out_line(&format!(
-                "{label}_ALT_PREVIEW mode={alt_tag} dims={pw}x{ph} sha256={psha}"
-            ));
+            .map_err(|e| format!("write preview PPM failed: {e}"))?;
+            out_line(&format!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}"));
             entries.push(ManifestEntry {
-                filename: alt_prev_name,
-                mode: format!("{}-{alt_tag}-preview", opts.mode.label()),
+                filename: prev_name,
+                mode: format!("{}-preview", opts.mode.label()),
                 dims: (pw, ph),
                 spp: 1,
                 seed,
                 ppm_sha256: psha,
                 red_bits,
             });
+        }
+        if opts.layers.dual_tonemap {
+            let (alt_tm, alt_tag) = companion_tonemap(opts.tonemap);
+            let alt_out_name = format!("{stem}_{alt_tag}_18k.ppm");
+            let alt_sha = write_hdr_ppm_p6_streaming_graded(
+                &out_dir.join(&alt_out_name),
+                &img,
+                bloom_strength,
+                alt_tm,
+                tele,
+            )
+            .map_err(|e| format!("write alt PPM failed: {e}"))?;
+            out_line(&format!(
+                "{label}_ALT_TONEMAP mode={alt_tag} file={alt_out_name} sha256={alt_sha}"
+            ));
+            entries.push(ManifestEntry {
+                filename: alt_out_name,
+                mode: format!("{}-{alt_tag}", opts.mode.label()),
+                dims: (cam.width, cam.height),
+                spp: 1,
+                seed,
+                ppm_sha256: alt_sha,
+                red_bits,
+            });
+            if cam.width > 4_096 {
+                let alt_prev_name = format!("{stem}_{alt_tag}_preview_4k.ppm");
+                let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
+                    &out_dir.join(&alt_prev_name),
+                    &img,
+                    bloom_strength,
+                    4_096,
+                    alt_tm,
+                    tele,
+                )
+                .map_err(|e| format!("write alt preview PPM failed: {e}"))?;
+                out_line(&format!(
+                    "{label}_ALT_PREVIEW mode={alt_tag} dims={pw}x{ph} sha256={psha}"
+                ));
+                entries.push(ManifestEntry {
+                    filename: alt_prev_name,
+                    mode: format!("{}-{alt_tag}-preview", opts.mode.label()),
+                    dims: (pw, ph),
+                    spp: 1,
+                    seed,
+                    ppm_sha256: psha,
+                    red_bits,
+                });
+            }
         }
     }
     write_results_manifest(&out_dir.join("manifest.txt"), &entries)

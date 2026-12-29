@@ -79,12 +79,43 @@ uint64_t launch_and_sum(
         blockIdx = {bx, 0U, 0U};
         for (uint32_t tx = 0U; tx < 256U; ++tx) {
             threadIdx = {tx, 0U, 0U};
-            kernel(u, r.data(), g.data(), b.data(), w, h, seed);
+            kernel(u, r.data(), g.data(), b.data(), w, h, 0U, h, seed);
         }
     }
     double s = 0.0;
     for (uint32_t i = 0U; i < n; ++i) {
         s += r[i] + g[i] + b[i];
+    }
+    return f64_bits(s);
+}
+
+template <class Fn>
+uint64_t launch_tiled_and_sum(
+    Fn kernel,
+    const double u[24],
+    const uint32_t w,
+    const uint32_t h,
+    const uint32_t tile_h,
+    const uint64_t seed)
+{
+    double s = 0.0;
+    blockDim = {256U, 1U, 1U};
+    for (uint32_t y0 = 0U; y0 < h; y0 += tile_h) {
+        const uint32_t tr = std::min(tile_h, h - y0);
+        const uint32_t n = w * tr;
+        std::vector<double> r(n, 0.0), g(n, 0.0), b(n, 0.0);
+        const uint32_t grid = (n + 255U) / 256U;
+        gridDim = {grid, 1U, 1U};
+        for (uint32_t bx = 0U; bx < grid; ++bx) {
+            blockIdx = {bx, 0U, 0U};
+            for (uint32_t tx = 0U; tx < 256U; ++tx) {
+                threadIdx = {tx, 0U, 0U};
+                kernel(u, r.data(), g.data(), b.data(), w, h, y0, tr, seed);
+            }
+        }
+        for (uint32_t i = 0U; i < n; ++i) {
+            s += r[i] + g[i] + b[i];
+        }
     }
     return f64_bits(s);
 }
@@ -188,10 +219,22 @@ int main()
         u_pho[20] = 0.25; u_pho[21] = 0.48; u_pho[22] = 0.80; u_pho[23] = ph;
     }
 
+    // 3b. E3 JWST WR 124 Wolf-Rayet nebula uniforms (phase=0.35)
+    double u_wr[24] = {};
+    {
+        std::memcpy(u_wr, u_pho, sizeof(u_wr));
+        double base[3] = {};
+        star_tint(45000.0, base);
+        u_wr[13] = 45000.0;
+        u_wr[14] = base[0]; u_wr[15] = base[1]; u_wr[16] = base[2];
+        u_wr[17] = 18.0; u_wr[18] = 0.05; u_wr[19] = 1.65;
+        u_wr[20] = 1.35; u_wr[21] = 0.36; u_wr[22] = 0.58; u_wr[23] = 0.35;
+    }
+
     // 4. E4 Supernova uniforms (KilonovaGw170817, day=1.5)
     double u_sn[24] = {};
     {
-        const double day = 1.5, cam_d = 14.5, el = 0.24, az = 0.52 + day * 0.02;
+        const double day = 1.5, cam_d = 14.0, el = 0.24, az = 0.52 + day * 0.02;
         const double ox = cam_d * std::cos(el) * std::cos(az);
         const double oy = cam_d * std::cos(el) * std::sin(az);
         const double oz = cam_d * std::sin(el);
@@ -209,6 +252,51 @@ int main()
         u_sn[12] = 1.0; u_sn[13] = day; u_sn[14] = 3.6; u_sn[15] = 0.50;
     }
 
+    // 5. E4 Supernova uniforms (SnIaW7, day=18.0) and (SnIaRemnant, day=18.0)
+    double u_snw7[24] = {};
+    double u_snrem[24] = {};
+    {
+        const double day = 18.0, cam_d = 14.0, el = 0.34, az = 0.52 + day * 0.02;
+        const double ox = cam_d * std::cos(el) * std::cos(az);
+        const double oy = cam_d * std::cos(el) * std::sin(az);
+        const double oz = cam_d * std::sin(el);
+        double fwd[3] = {-ox, -oy, -oz};
+        norm3(fwd);
+        const double zu[3] = {0.0, 0.0, 1.0};
+        double right[3] = {}, up[3] = {};
+        cross3(fwd, zu, right);
+        norm3(right);
+        cross3(right, fwd, up);
+        u_snw7[0] = ox; u_snw7[1] = oy; u_snw7[2] = oz;
+        u_snw7[3] = fwd[0]; u_snw7[4] = fwd[1]; u_snw7[5] = fwd[2];
+        u_snw7[6] = right[0]; u_snw7[7] = right[1]; u_snw7[8] = right[2];
+        u_snw7[9] = up[0]; u_snw7[10] = up[1]; u_snw7[11] = up[2];
+        u_snw7[12] = 0.0; u_snw7[13] = day; u_snw7[14] = 3.6; u_snw7[15] = 0.50;
+        std::memcpy(u_snrem, u_snw7, sizeof(u_snrem));
+        u_snrem[12] = 2.0;
+    }
+
+    const uint64_t wr_full =
+        launch_and_sum(stars_photosphere_trace, u_wr, W, H, SEED);
+    const uint64_t wr_tiled =
+        launch_tiled_and_sum(stars_photosphere_trace, u_wr, W, H, 6U, SEED);
+    if (wr_full != wr_tiled) {
+        std::fprintf(stderr, "FAIL: WR tile-split mismatch 0x%016llx vs 0x%016llx\n",
+            static_cast<unsigned long long>(wr_full),
+            static_cast<unsigned long long>(wr_tiled));
+        return 1;
+    }
+    const uint64_t snrem_full =
+        launch_and_sum(stars_supernova_trace, u_snrem, W, H, SEED);
+    const uint64_t snrem_tiled =
+        launch_tiled_and_sum(stars_supernova_trace, u_snrem, W, H, 6U, SEED);
+    if (snrem_full != snrem_tiled) {
+        std::fprintf(stderr, "FAIL: SNREM tile-split mismatch 0x%016llx vs 0x%016llx\n",
+            static_cast<unsigned long long>(snrem_full),
+            static_cast<unsigned long long>(snrem_tiled));
+        return 1;
+    }
+
     std::printf("STARS_CUDA_TDE_BITS=0x%016llx\n",
         static_cast<unsigned long long>(
             launch_and_sum(stars_tde_trace, u_tde, W, H, SEED)));
@@ -218,8 +306,15 @@ int main()
     std::printf("STARS_CUDA_PHOTO_BITS=0x%016llx\n",
         static_cast<unsigned long long>(
             launch_and_sum(stars_photosphere_trace, u_pho, W, H, SEED)));
+    std::printf("STARS_CUDA_WR_BITS=0x%016llx\n",
+        static_cast<unsigned long long>(wr_full));
     std::printf("STARS_CUDA_SN_BITS=0x%016llx\n",
         static_cast<unsigned long long>(
             launch_and_sum(stars_supernova_trace, u_sn, W, H, SEED)));
+    std::printf("STARS_CUDA_SNW7_BITS=0x%016llx\n",
+        static_cast<unsigned long long>(
+            launch_and_sum(stars_supernova_trace, u_snw7, W, H, SEED)));
+    std::printf("STARS_CUDA_SNREM_BITS=0x%016llx\n",
+        static_cast<unsigned long long>(snrem_full));
     return 0;
 }

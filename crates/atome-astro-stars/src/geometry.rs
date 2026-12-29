@@ -359,21 +359,27 @@ pub fn stars_sky_and_roman_foreground(
     let hf = f64::from(height.max(1));
     let fx = f64::from(px) + 0.5;
     let fy = f64::from(py) + 0.5;
-    // Deep-space starfield from 8x8 deterministic hash cells.
-    let gx = px / 8;
-    let gy = py / 8;
+    // Deep-space starfield from resolution-scaled hash cells (cell=8 for h<=1080).
+    let cell = (height / 135).max(8);
+    let cell_f = f64::from(cell);
+    let gx = px / cell;
+    let gy = py / cell;
     let cell_h = seed
         ^ (u64::from(gx).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         ^ (u64::from(gy).wrapping_mul(0xBF58_476D_1CE4_E5B9));
     let mut out = [0.002_2, 0.002_8, 0.004_6];
     let pick = hash_u01(cell_h);
     if pick > 0.90 {
-        let sx = f64::from(gx * 8) + 1.5 + 5.0 * hash_u01(cell_h ^ 0x1111);
-        let sy = f64::from(gy * 8) + 1.5 + 5.0 * hash_u01(cell_h ^ 0x2222);
+        let sx =
+            f64::from(gx * cell) + cell_f * (0.187_5 + 0.625 * hash_u01(cell_h ^ 0x1111));
+        let sy =
+            f64::from(gy * cell) + cell_f * (0.187_5 + 0.625 * hash_u01(cell_h ^ 0x2222));
         let d2 = (fx - sx) * (fx - sx) + (fy - sy) * (fy - sy);
-        if d2 < 6.0 {
+        let r_st = (cell_f * 0.125).sqrt() * 0.55 + (cell_f * 0.125) * 0.45;
+        let d2_n = d2 / (r_st * r_st);
+        if d2_n < 6.0 {
             let br = (pick - 0.90) * 9.5;
-            let val = br * (-d2 * 1.85).exp();
+            let val = br * (-d2_n * 1.85).exp();
             let tint = hash_u01(cell_h ^ 0x3333);
             out[0] += val * (0.72 + 0.36 * tint);
             out[1] += val * (0.86 + 0.06 * tint);
@@ -381,7 +387,7 @@ pub fn stars_sky_and_roman_foreground(
         }
     }
     // 2 subtle corner foreground stars with Roman 12-point spikes.
-    let scale = ((hf / 1_080.0).ln() * 0.85).exp().clamp(0.24, 3.5);
+    let scale = ((hf / 1_080.0).ln() * 0.85).exp().clamp(0.24, 9.5);
     let corner_pal: [[f64; 3]; 2] = [[0.86, 0.93, 1.00], [1.00, 0.92, 0.78]];
     let corner_uv: [[f64; 2]; 2] = [[0.11, 0.14], [0.89, 0.84]];
     for si in 0..2_usize {

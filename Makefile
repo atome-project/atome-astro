@@ -287,7 +287,7 @@ opgraph:
 	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-stars/kernels \
 		opgraph/cpp/stars_emulation_test.cpp \
 		-o opgraph/build/stars_emulation_test
-	@echo "==> Verifying 0-ULP Track E stars_rt parity (4/4 kernels)"
+	@echo "==> Verifying 0-ULP Track E stars_rt parity (7/7 keys)"
 	@set -euo pipefail; \
 		cu_out="$$(opgraph/build/stars_emulation_test)"; \
 		echo "$$cu_out"; \
@@ -296,13 +296,16 @@ opgraph:
 		for pair in "STARS_CUDA_TDE_BITS:STARS_CPU_TDE_BITS" \
 		            "STARS_CUDA_PULSAR_BITS:STARS_CPU_PULSAR_BITS" \
 		            "STARS_CUDA_PHOTO_BITS:STARS_CPU_PHOTO_BITS" \
-		            "STARS_CUDA_SN_BITS:STARS_CPU_SN_BITS"; do \
+		            "STARS_CUDA_WR_BITS:STARS_CPU_WR_BITS" \
+		            "STARS_CUDA_SN_BITS:STARS_CPU_SN_BITS" \
+		            "STARS_CUDA_SNW7_BITS:STARS_CPU_SNW7_BITS" \
+		            "STARS_CUDA_SNREM_BITS:STARS_CPU_SNREM_BITS"; do \
 			ck="$${pair%%:*}"; rk="$${pair##*:}"; \
 			cv="$$(printf '%s\n' "$$cu_out" | awk -F= -v k="$$ck" '$$1==k{print $$2}')"; \
 			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
 			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
 		done; \
-		echo "PASS: 0-ULP Track E stars_rt parity (4/4 keys bit-identical)"
+		echo "PASS: 0-ULP Track E stars_rt parity (7/7 keys bit-identical)"
 	@echo "==> Running symbolic ExprDag + 100% mutation-kill crate"
 	cargo test --manifest-path opgraph/Cargo.toml
 

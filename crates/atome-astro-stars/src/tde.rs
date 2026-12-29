@@ -728,11 +728,12 @@ pub fn eval_tde_pixel(
         stars_sky_and_roman_foreground(px, py, width, height, seed)
     };
     if !captured {
+        let psf_s = (hf / 1_080.0).max(0.5);
         let sp = roman_psf_12_axis_sum(
             f64::from(px) - wf * 0.5,
             f64::from(py) - hf * 0.5,
-            1.15,
-            0.016,
+            1.15 * psf_s,
+            0.016 / psf_s,
         );
         out[0] += 0.015 * sp;
         out[1] += 0.013 * sp;

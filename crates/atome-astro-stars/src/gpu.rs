@@ -23,7 +23,7 @@ pub const STARS_TDE_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U64],
+    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
 };
 
 /// Static [`KernelDescriptor`] matching `stars_pulsar_trace`.
@@ -34,7 +34,7 @@ pub const STARS_PULSAR_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U64],
+    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
 };
 
 /// Static [`KernelDescriptor`] matching `stars_photosphere_trace`.
@@ -45,7 +45,7 @@ pub const STARS_PHOTO_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U64],
+    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
 };
 
 /// Static [`KernelDescriptor`] matching `stars_supernova_trace`.
@@ -56,7 +56,7 @@ pub const STARS_SN_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U64],
+    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
 };
 
 /// All descriptors in `kernels/stars_rt.cu` in declaration order.
@@ -103,24 +103,35 @@ mod live {
             Ok(Self { rt, stream, module })
         }
 
-        /// Launches one of the 4 `stars_rt.cu` kernels and returns an [`HdrImage`].
+        /// Launches a row-strip tile (`row_start..row_start+tile_rows`) of one of
+        /// the 4 `stars_rt.cu` kernels and returns a `(width, tile_rows)` [`HdrImage`].
         ///
         /// # Errors
         ///
         /// Returns [`McError`] on allocation, launch, or download failure.
-        pub fn render_kernel(
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "tile geometry mirrors CUDA kernel launch parameters directly"
+        )]
+        pub fn render_tile(
             &self,
             desc: &KernelDescriptor,
             uniforms: &[f64; 24],
             width: usize,
             height: usize,
+            row_start: usize,
+            tile_rows: usize,
             seed: u64,
         ) -> Result<HdrImage, McError> {
-            let n_px = width.saturating_mul(height);
+            let n_px = width.saturating_mul(tile_rows);
             let w_u32 = u32::try_from(width)
                 .map_err(|_| McError::Geometry("width overflows u32".into()))?;
             let h_u32 = u32::try_from(height)
                 .map_err(|_| McError::Geometry("height overflows u32".into()))?;
+            let rs_u32 = u32::try_from(row_start)
+                .map_err(|_| McError::Geometry("row_start overflows u32".into()))?;
+            let tr_u32 = u32::try_from(tile_rows)
+                .map_err(|_| McError::Geometry("tile_rows overflows u32".into()))?;
             let n_u32 = u32::try_from(n_px)
                 .map_err(|_| McError::Geometry("n_px overflows u32".into()))?;
             let s = &self.stream;
@@ -138,6 +149,8 @@ mod live {
                 .mut_f64(&mut d_b, n_px)
                 .u32(&w_u32)
                 .u32(&h_u32)
+                .u32(&rs_u32)
+                .u32(&tr_u32)
                 .u64(&seed)
                 .launch_1d(grid, 256)?;
             CudaRuntime::sync(s)?;
@@ -149,7 +162,7 @@ mod live {
             self.rt.dtoh_into(s, &d_g, &mut hg)?;
             self.rt.dtoh_into(s, &d_b, &mut hb)?;
 
-            let mut img = HdrImage::zeros(width, height);
+            let mut img = HdrImage::zeros(width, tile_rows);
             for i in 0..n_px {
                 if let (Some(slot), Some(&r), Some(&g), Some(&b)) =
                     (img.rgb_f32.get_mut(i), hr.get(i), hg.get(i), hb.get(i))
@@ -158,6 +171,22 @@ mod live {
                 }
             }
             Ok(img)
+        }
+
+        /// Launches one of the 4 `stars_rt.cu` kernels over the full frame.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on allocation, launch, or download failure.
+        pub fn render_kernel(
+            &self,
+            desc: &KernelDescriptor,
+            uniforms: &[f64; 24],
+            width: usize,
+            height: usize,
+            seed: u64,
+        ) -> Result<HdrImage, McError> {
+            self.render_tile(desc, uniforms, width, height, 0, height, seed)
         }
     }
 }
@@ -356,6 +385,45 @@ mod tests {
                 desc.name
             );
         }
+        // Verify 2-tile row-strip split invariance on GPU.
+        verify_gpu_tile_split(&renderer, w, h, seed)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn verify_gpu_tile_split(
+        renderer: &GpuStarsRenderer,
+        w: usize,
+        h: usize,
+        seed: u64,
+    ) -> Result<(), McError> {
+        let sn_u = crate::supernova::pack_supernova_uniforms(
+            crate::supernova::SupernovaPreset::TypeIiCoreCollapse,
+            18.0,
+        );
+        let full =
+            renderer.render_kernel(&STARS_SN_TRACE_DESCRIPTOR, &sn_u, w, h, seed)?;
+        let half = h / 2;
+        let top = renderer.render_tile(
+            &STARS_SN_TRACE_DESCRIPTOR,
+            &sn_u,
+            w,
+            h,
+            0,
+            half,
+            seed,
+        )?;
+        let bot = renderer.render_tile(
+            &STARS_SN_TRACE_DESCRIPTOR,
+            &sn_u,
+            w,
+            h,
+            half,
+            h - half,
+            seed,
+        )?;
+        assert_eq!(full.rgb_f32.get(..w * half), Some(top.rgb_f32.as_slice()));
+        assert_eq!(full.rgb_f32.get(w * half..), Some(bot.rgb_f32.as_slice()));
         Ok(())
     }
 }

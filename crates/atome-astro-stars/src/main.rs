@@ -8,12 +8,15 @@
 //! full `stars-verify` physics validation suite, and emits repeatable
 //! `STARS_BENCH` rows.
 
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use atome_astro_rt::ppm::{HdrImage, ToneMapMode, write_hdr_ppm_p6_streaming_mode};
+use atome_astro_rt::ppm::{
+    HdrImage, ToneMapMode, f64_to_f32, write_hdr_downsampled_preview_ppm_mode,
+    write_hdr_ppm_p6_streaming_mode,
+};
 use atome_astro_stars::cram::{bateman_ni56_exact, solve_ni56_decay_cram16};
 use atome_astro_stars::neutron_star::{
     NuclearEos, PulsarConfig, compute_mass_radius_curve, eval_pulsar_pixel,
@@ -31,11 +34,21 @@ use atome_astro_stars::tde::{
     TdeConfig, compute_tde_fallback_diagnostics, eval_tde_pixel,
     generate_tde_polytrope_ic, pack_tde_uniforms, render_tde_cpu, step_tde_sph,
 };
-use atome_mc_kernel::error::McError;
 
 // - cli options section                                                              - //
 
+const IMAX_DEFAULT_WIDTH: usize = 18_000;
+const IMAX_DEFAULT_HEIGHT: usize = 12_588;
+const DEFAULT_TILE_HEIGHT: usize = 512;
+const TILE_MAGIC: &[u8; 8] = b"ATOMGF33";
+const TILE_HEADER_BYTES: usize = 36;
+const TILE_AUTO_PIXELS: usize = 8_388_608;
+
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI toggles for bloom, GPU, IMAX preset, and resume"
+)]
 struct CliOpts {
     mode: String,
     star_type: StarPreset,
@@ -50,6 +63,11 @@ struct CliOpts {
     steps: usize,
     width: usize,
     height: usize,
+    width_set: bool,
+    height_set: bool,
+    imax: bool,
+    tile_height: usize,
+    resume: bool,
     tonemaps: Vec<ToneMapMode>,
     bloom: bool,
     gpu: bool,
@@ -73,6 +91,11 @@ impl Default for CliOpts {
             steps: 12,
             width: 640,
             height: 360,
+            width_set: false,
+            height_set: false,
+            imax: false,
+            tile_height: DEFAULT_TILE_HEIGHT,
+            resume: false,
             tonemaps: vec![ToneMapMode::LuptonAsinh],
             bloom: true,
             gpu: false,
@@ -160,6 +183,7 @@ fn parse_args() -> Result<CliOpts, String> {
             "--sn-type" => {
                 opts.sn_type = match next(i)? {
                     "snia-w7" => SupernovaPreset::SnIaW7,
+                    "type-ii" | "snia-remnant" => SupernovaPreset::TypeIiCoreCollapse,
                     "kilonova" => SupernovaPreset::KilonovaGw170817,
                     v => return Err(format!("unknown --sn-type '{v}'")),
                 };
@@ -205,12 +229,20 @@ fn parse_args() -> Result<CliOpts, String> {
             }
             "--width" => {
                 opts.width = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.width_set = true;
                 i += 1;
             }
             "--height" => {
                 opts.height = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.height_set = true;
                 i += 1;
             }
+            "--imax" => opts.imax = true,
+            "--tile-height" => {
+                opts.tile_height = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                i += 1;
+            }
+            "--resume" => opts.resume = true,
             "--tonemap" => {
                 opts.tonemaps = parse_tonemaps(next(i)?)?;
                 i += 1;
@@ -230,12 +262,119 @@ fn parse_args() -> Result<CliOpts, String> {
         }
         i += 1;
     }
+    if opts.imax {
+        if !opts.width_set {
+            opts.width = IMAX_DEFAULT_WIDTH;
+        }
+        if !opts.height_set {
+            opts.height = IMAX_DEFAULT_HEIGHT;
+        }
+        opts.bloom = true;
+    }
+    if opts.tile_height == 0 {
+        return Err("--tile-height must be positive".to_owned());
+    }
     Ok(opts)
 }
 
 fn write_line(msg: &str) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{msg}");
+}
+
+fn encode_tile_header(
+    width: usize,
+    height: usize,
+    row_start: usize,
+    tile_h: usize,
+    seed: u64,
+) -> [u8; TILE_HEADER_BYTES] {
+    let mut hdr = [0_u8; TILE_HEADER_BYTES];
+    if let Some(dst) = hdr.get_mut(0..8) {
+        dst.copy_from_slice(TILE_MAGIC);
+    }
+    let fields = [
+        u32::try_from(width).unwrap_or(0).to_le_bytes(),
+        u32::try_from(height).unwrap_or(0).to_le_bytes(),
+        u32::try_from(row_start).unwrap_or(0).to_le_bytes(),
+        u32::try_from(tile_h).unwrap_or(0).to_le_bytes(),
+        0_u32.to_le_bytes(),
+    ];
+    for (idx, bytes) in fields.iter().enumerate() {
+        let off = 8 + idx * 4;
+        if let Some(dst) = hdr.get_mut(off..off + 4) {
+            dst.copy_from_slice(bytes);
+        }
+    }
+    if let Some(dst) = hdr.get_mut(28..36) {
+        dst.copy_from_slice(&seed.to_le_bytes());
+    }
+    hdr
+}
+
+fn load_tile_checkpoint(
+    path: &Path,
+    expected_hdr: &[u8; TILE_HEADER_BYTES],
+    dst_slice: &mut [[f32; 3]],
+) -> bool {
+    let expected_payload = dst_slice.len().saturating_mul(12);
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let expected_len = u64::try_from(TILE_HEADER_BYTES + expected_payload).unwrap_or(0);
+    if meta.len() != expected_len {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut hdr = [0_u8; TILE_HEADER_BYTES];
+    if reader.read_exact(&mut hdr).is_err() || &hdr != expected_hdr {
+        return false;
+    }
+    let mut buf = [0_u8; 12];
+    for px in dst_slice.iter_mut() {
+        if reader.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        *px = [
+            f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        ];
+    }
+    true
+}
+
+fn save_tile_checkpoint(
+    path: &Path,
+    hdr: &[u8; TILE_HEADER_BYTES],
+    src_slice: &[[f32; 3]],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("hdrf32.tmp");
+    let file = File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+    writer.write_all(hdr).map_err(|e| e.to_string())?;
+    for px in src_slice {
+        writer
+            .write_all(&px[0].to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(&px[1].to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(&px[2].to_le_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    drop(writer);
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn save_hdr_tonemaps(
@@ -248,15 +387,31 @@ fn save_hdr_tonemaps(
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let bloom_s = if bloom { 0.16 } else { 0.0 };
     for &m in modes {
-        let name = if modes.len() == 1 {
-            format!("{stem}.ppm")
+        let tag = tonemap_tag(m);
+        if img.width > 4_096 {
+            let full_name = format!("{stem}_18k_{tag}.ppm");
+            let full_path = out_dir.join(full_name);
+            let _ = write_hdr_ppm_p6_streaming_mode(&full_path, img, bloom_s, m)
+                .map_err(|e| format!("write ppm failed: {e}"))?;
+            write_line(&format!("SAVED {}", full_path.display()));
+            let prev_name = format!("{stem}_preview_4k_{tag}.ppm");
+            let prev_path = out_dir.join(prev_name);
+            let _ = write_hdr_downsampled_preview_ppm_mode(
+                &prev_path, img, bloom_s, 4_096, m,
+            )
+            .map_err(|e| format!("write preview ppm failed: {e}"))?;
+            write_line(&format!("SAVED {}", prev_path.display()));
         } else {
-            format!("{stem}_{}.ppm", tonemap_tag(m))
-        };
-        let path = out_dir.join(name);
-        let _ = write_hdr_ppm_p6_streaming_mode(&path, img, bloom_s, m)
-            .map_err(|e| format!("write ppm failed: {e}"))?;
-        write_line(&format!("SAVED {}", path.display()));
+            let name = if modes.len() == 1 {
+                format!("{stem}.ppm")
+            } else {
+                format!("{stem}_{tag}.ppm")
+            };
+            let path = out_dir.join(name);
+            let _ = write_hdr_ppm_p6_streaming_mode(&path, img, bloom_s, m)
+                .map_err(|e| format!("write ppm failed: {e}"))?;
+            write_line(&format!("SAVED {}", path.display()));
+        }
     }
     Ok(())
 }
@@ -282,7 +437,10 @@ fn run_parity_mode() {
     let u_tde = pack_tde_uniforms(&TdeConfig::default(), 0.2);
     let u_pul = pack_pulsar_uniforms(&PulsarConfig::default(), 11.8);
     let u_pho = pack_star_uniforms(StarPreset::Solar, 0.35);
+    let u_wr = pack_star_uniforms(StarPreset::WolfRayet, 0.35);
     let u_sn = pack_supernova_uniforms(SupernovaPreset::KilonovaGw170817, 1.5);
+    let u_snw7 = pack_supernova_uniforms(SupernovaPreset::SnIaW7, 18.0);
+    let u_snrem = pack_supernova_uniforms(SupernovaPreset::TypeIiCoreCollapse, 18.0);
     write_line(&format!(
         "STARS_CPU_TDE_BITS=0x{:016x}",
         sum_fn(&u_tde, eval_tde_pixel)
@@ -296,8 +454,20 @@ fn run_parity_mode() {
         sum_fn(&u_pho, eval_photosphere_pixel)
     ));
     write_line(&format!(
+        "STARS_CPU_WR_BITS=0x{:016x}",
+        sum_fn(&u_wr, eval_photosphere_pixel)
+    ));
+    write_line(&format!(
         "STARS_CPU_SN_BITS=0x{:016x}",
         sum_fn(&u_sn, eval_supernova_pixel)
+    ));
+    write_line(&format!(
+        "STARS_CPU_SNW7_BITS=0x{:016x}",
+        sum_fn(&u_snw7, eval_supernova_pixel)
+    ));
+    write_line(&format!(
+        "STARS_CPU_SNREM_BITS=0x{:016x}",
+        sum_fn(&u_snrem, eval_supernova_pixel)
     ));
 }
 
@@ -489,26 +659,133 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
 
 // - main dispatch section                                                            - //
 
-#[allow(clippy::too_many_lines, reason = "top-level CLI mode dispatch")]
-fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
-    let run_gpu = |desc: &atome_mc_cuda::launch::KernelDescriptor,
-                   u: &[f64; 24]|
-     -> Result<Option<HdrImage>, McError> {
+#[allow(clippy::too_many_lines, reason = "resumable row-strip tiled renderer")]
+fn render_hdr_tiled_or_full(
+    opts: &CliOpts,
+    stem: &str,
+    desc: &atome_mc_cuda::launch::KernelDescriptor,
+    u: &[f64; 24],
+    cpu_eval: PixelEvalFn,
+    cpu_fallback_full: impl FnOnce() -> Result<HdrImage, String>,
+) -> Result<HdrImage, String> {
+    let n_px = opts.width.saturating_mul(opts.height);
+    let use_tiles = opts.imax || opts.resume || n_px > TILE_AUTO_PIXELS;
+    if !use_tiles {
         #[cfg(feature = "cuda")]
         if opts.gpu {
-            let r = atome_astro_stars::gpu::GpuStarsRenderer::new()?;
-            return Ok(Some(r.render_kernel(
-                desc,
-                u,
-                opts.width,
-                opts.height,
-                opts.seed,
-            )?));
+            let r = atome_astro_stars::gpu::GpuStarsRenderer::new()
+                .map_err(|e| format!("{e}"))?;
+            return r
+                .render_kernel(desc, u, opts.width, opts.height, opts.seed)
+                .map_err(|e| format!("{e}"));
         }
-        let _ = (desc, u);
-        Ok(None)
+        let _ = (desc, u, cpu_eval);
+        return cpu_fallback_full();
+    }
+
+    let tile_h = opts.tile_height.min(opts.height).max(1);
+    let n_tiles = opts.height.div_ceil(tile_h);
+    let mut img = HdrImage::zeros(opts.width, opts.height);
+    let tiles_dir = opts.out_dir.join("tiles");
+    fs::create_dir_all(&tiles_dir).map_err(|e| format!("mkdir tiles failed: {e}"))?;
+
+    #[cfg(feature = "cuda")]
+    let gpu_renderer = if opts.gpu {
+        Some(
+            atome_astro_stars::gpu::GpuStarsRenderer::new()
+                .map_err(|e| format!("{e}"))?,
+        )
+    } else {
+        None
     };
 
+    for t_idx in 0..n_tiles {
+        let row_start = t_idx * tile_h;
+        let th = tile_h.min(opts.height - row_start);
+        let row_end = row_start + th;
+        let px_start = row_start * opts.width;
+        let px_end = row_end * opts.width;
+        let hdr = encode_tile_header(opts.width, opts.height, row_start, th, opts.seed);
+        let ckpt =
+            tiles_dir.join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"));
+
+        if opts.resume
+            && let Some(dst) = img.rgb_f32.get_mut(px_start..px_end)
+            && load_tile_checkpoint(&ckpt, &hdr, dst)
+        {
+            write_line(&format!(
+                "STARS_IMAX stem={stem} tile={:02}/{n_tiles:02} \
+                 rows={row_start}..{row_end} SKIP(resume)",
+                t_idx + 1
+            ));
+            continue;
+        }
+
+        let t0 = Instant::now();
+        let tile = {
+            #[cfg(feature = "cuda")]
+            {
+                if let Some(ref r) = gpu_renderer {
+                    r.render_tile(
+                        desc,
+                        u,
+                        opts.width,
+                        opts.height,
+                        row_start,
+                        th,
+                        opts.seed,
+                    )
+                    .map_err(|e| format!("{e}"))?
+                } else {
+                    render_cpu_tile(cpu_eval, u, opts, row_start, th)
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = desc;
+                render_cpu_tile(cpu_eval, u, opts, row_start, th)
+            }
+        };
+        if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
+            dst.copy_from_slice(&tile.rgb_f32);
+            save_tile_checkpoint(&ckpt, &hdr, dst)?;
+        }
+        write_line(&format!(
+            "STARS_IMAX stem={stem} tile={:02}/{n_tiles:02} \
+             rows={row_start}..{row_end} dt={:.2}s",
+            t_idx + 1,
+            t0.elapsed().as_secs_f64()
+        ));
+    }
+    Ok(img)
+}
+
+fn render_cpu_tile(
+    cpu_eval: PixelEvalFn,
+    u: &[f64; 24],
+    opts: &CliOpts,
+    row_start: usize,
+    tile_rows: usize,
+) -> HdrImage {
+    let width = opts.width;
+    let w_u32 = u32::try_from(opts.width).unwrap_or(1);
+    let h_u32 = u32::try_from(opts.height).unwrap_or(1);
+    let mut tile = HdrImage::zeros(width, tile_rows);
+    for ly in 0..tile_rows {
+        let py_u = u32::try_from(row_start + ly).unwrap_or(0);
+        for px in 0..width {
+            let px_u = u32::try_from(px).unwrap_or(0);
+            let rgb = cpu_eval(u, px_u, py_u, w_u32, h_u32, opts.seed);
+            if let Some(slot) = tile.rgb_f32.get_mut(ly * width + px) {
+                *slot = [f64_to_f32(rgb[0]), f64_to_f32(rgb[1]), f64_to_f32(rgb[2])];
+            }
+        }
+    }
+    tile
+}
+
+#[allow(clippy::too_many_lines, reason = "top-level CLI mode dispatch")]
+fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
     match opts.mode.as_str() {
         "tde" => {
             let cfg = TdeConfig {
@@ -522,28 +799,25 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 &cfg,
                 f64::from(u32::try_from(opts.steps).unwrap_or(0)) * 0.004,
             );
-            let img = if let Some(g) =
-                run_gpu(&atome_astro_stars::gpu::STARS_TDE_TRACE_DESCRIPTOR, &u)
-                    .map_err(|e| format!("{e}"))?
-            {
-                g
-            } else {
-                let (cpu_img, d) =
-                    render_tde_cpu(&cfg, opts.steps, opts.width, opts.height)
-                        .map_err(|e| format!("{e}"))?;
-                write_line(&format!(
-                    "TDE_DIAG xi1={:.4} bound={:.3} slope={:.4}",
-                    d.lane_emden_xi1, d.bound_fraction, d.fallback_slope
-                ));
-                cpu_img
-            };
-            save_hdr_tonemaps(
-                &img,
-                &opts.out_dir,
-                "tde_disruption",
-                &opts.tonemaps,
-                opts.bloom,
-            )
+            let stem = "tde_disruption";
+            let img = render_hdr_tiled_or_full(
+                opts,
+                stem,
+                &atome_astro_stars::gpu::STARS_TDE_TRACE_DESCRIPTOR,
+                &u,
+                eval_tde_pixel,
+                || {
+                    let (cpu_img, d) =
+                        render_tde_cpu(&cfg, opts.steps, opts.width, opts.height)
+                            .map_err(|e| format!("{e}"))?;
+                    write_line(&format!(
+                        "TDE_DIAG xi1={:.4} bound={:.3} slope={:.4}",
+                        d.lane_emden_xi1, d.bound_fraction, d.fallback_slope
+                    ));
+                    Ok(cpu_img)
+                },
+            )?;
+            save_hdr_tonemaps(&img, &opts.out_dir, stem, &opts.tonemaps, opts.bloom)
         }
         "pulsar" => {
             let cfg = PulsarConfig {
@@ -554,77 +828,88 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 ..PulsarConfig::default()
             };
             let u = pack_pulsar_uniforms(&cfg, 11.8);
-            let img = if let Some(g) =
-                run_gpu(&atome_astro_stars::gpu::STARS_PULSAR_TRACE_DESCRIPTOR, &u)
-                    .map_err(|e| format!("{e}"))?
-            {
-                g
-            } else {
-                let (cpu_img, sol) = render_pulsar_cpu(&cfg, opts.width, opts.height);
-                write_line(&format!(
-                    "PULSAR_DIAG eos={} r_km={:.2} comp={:.4} z={:.4}",
-                    cfg.eos.name(),
-                    sol.radius_km,
-                    sol.compactness,
-                    sol.redshift_z
-                ));
-                cpu_img
-            };
             let stem = format!("pulsar_{}", cfg.eos.name());
+            let img = render_hdr_tiled_or_full(
+                opts,
+                &stem,
+                &atome_astro_stars::gpu::STARS_PULSAR_TRACE_DESCRIPTOR,
+                &u,
+                eval_pulsar_pixel,
+                || {
+                    let (cpu_img, sol) = render_pulsar_cpu(&cfg, opts.width, opts.height);
+                    write_line(&format!(
+                        "PULSAR_DIAG eos={} r_km={:.2} comp={:.4} z={:.4}",
+                        cfg.eos.name(),
+                        sol.radius_km,
+                        sol.compactness,
+                        sol.redshift_z
+                    ));
+                    Ok(cpu_img)
+                },
+            )?;
             save_hdr_tonemaps(&img, &opts.out_dir, &stem, &opts.tonemaps, opts.bloom)
         }
         "star" => {
             let u = pack_star_uniforms(opts.star_type, 0.35);
-            let img = if let Some(g) =
-                run_gpu(&atome_astro_stars::gpu::STARS_PHOTO_TRACE_DESCRIPTOR, &u)
-                    .map_err(|e| format!("{e}"))?
-            {
-                g
-            } else {
-                let (cpu_img, m) =
-                    render_star_cpu(opts.star_type, opts.width, opts.height, opts.seed)
-                        .map_err(|e| format!("{e}"))?;
-                write_line(&format!(
-                    "STAR_DIAG type={} teff={:.0}K tc={:.3e}K eps={:.2}",
-                    opts.star_type.name(),
-                    m.t_eff_k,
-                    m.t_core_k,
-                    m.eps_core_erg_g_s
-                ));
-                cpu_img
-            };
             let stem = format!("star_{}", opts.star_type.name().replace('-', "_"));
+            let img = render_hdr_tiled_or_full(
+                opts,
+                &stem,
+                &atome_astro_stars::gpu::STARS_PHOTO_TRACE_DESCRIPTOR,
+                &u,
+                eval_photosphere_pixel,
+                || {
+                    let (cpu_img, m) = render_star_cpu(
+                        opts.star_type,
+                        opts.width,
+                        opts.height,
+                        opts.seed,
+                    )
+                    .map_err(|e| format!("{e}"))?;
+                    write_line(&format!(
+                        "STAR_DIAG type={} teff={:.0}K tc={:.3e}K eps={:.2}",
+                        opts.star_type.name(),
+                        m.t_eff_k,
+                        m.t_core_k,
+                        m.eps_core_erg_g_s
+                    ));
+                    Ok(cpu_img)
+                },
+            )?;
             save_hdr_tonemaps(&img, &opts.out_dir, &stem, &opts.tonemaps, opts.bloom)
         }
         "supernova" => {
             let u = pack_supernova_uniforms(opts.sn_type, opts.day);
-            let img = if let Some(g) =
-                run_gpu(&atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR, &u)
-                    .map_err(|e| format!("{e}"))?
-            {
-                g
-            } else {
-                let (cpu_img, lc) = render_supernova_cpu(
-                    opts.sn_type,
-                    opts.day,
-                    opts.width,
-                    opts.height,
-                    opts.seed,
-                )
-                .map_err(|e| format!("{e}"))?;
-                write_line(&format!(
-                    "SN_DIAG type={} tpeak={:.2}d lpeak={:.3e} arnett={:.3}",
-                    opts.sn_type.name(),
-                    lc.t_peak_days,
-                    lc.l_peak_erg_s,
-                    lc.arnett_ratio
-                ));
-                cpu_img
-            };
             let stem = match opts.sn_type {
                 SupernovaPreset::SnIaW7 => "snia_w7",
                 SupernovaPreset::KilonovaGw170817 => "kilonova_gw170817",
+                SupernovaPreset::TypeIiCoreCollapse => "type_ii_supernova",
             };
+            let img = render_hdr_tiled_or_full(
+                opts,
+                stem,
+                &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
+                &u,
+                eval_supernova_pixel,
+                || {
+                    let (cpu_img, lc) = render_supernova_cpu(
+                        opts.sn_type,
+                        opts.day,
+                        opts.width,
+                        opts.height,
+                        opts.seed,
+                    )
+                    .map_err(|e| format!("{e}"))?;
+                    write_line(&format!(
+                        "SN_DIAG type={} tpeak={:.2}d lpeak={:.3e} arnett={:.3}",
+                        opts.sn_type.name(),
+                        lc.t_peak_days,
+                        lc.l_peak_erg_s,
+                        lc.arnett_ratio
+                    ));
+                    Ok(cpu_img)
+                },
+            )?;
             save_hdr_tonemaps(&img, &opts.out_dir, stem, &opts.tonemaps, opts.bloom)
         }
         "stars-parity" => {
