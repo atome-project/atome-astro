@@ -252,7 +252,12 @@ __device__ __forceinline__ void s_cross3(
            * (1.0 / 16777216.0);
 }
 
-[[nodiscard]] __device__ __forceinline__ f64 s_vnoise3(
+#ifdef __CUDACC__
+[[nodiscard]] __device__ __noinline__ f64
+#else
+[[nodiscard]] inline f64
+#endif
+s_vnoise3(
     const f64 x,
     const f64 y,
     const f64 z)
@@ -286,7 +291,12 @@ __device__ __forceinline__ void s_cross3(
     return y0 + (y1 - y0) * uz;
 }
 
-[[nodiscard]] __device__ __forceinline__ f64 s_fbm_vnoise3(
+#ifdef __CUDACC__
+[[nodiscard]] __device__ __noinline__ f64
+#else
+[[nodiscard]] inline f64
+#endif
+s_fbm_vnoise3(
     const f64 x,
     const f64 y,
     const f64 z)
@@ -365,7 +375,12 @@ __device__ __forceinline__ void s_blackbody_tint(
     return sp;
 }
 
-__device__ __forceinline__ void s_sky_and_roman(
+#ifdef __CUDACC__
+__device__ __noinline__ void
+#else
+inline void
+#endif
+s_sky_and_roman(
     const uint32_t px,
     const uint32_t py,
     const uint32_t width,
