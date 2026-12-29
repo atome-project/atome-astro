@@ -1567,11 +1567,171 @@ extern "C" __global__ __launch_bounds__(256, 2) void grrt_kerr_init_rays(
     ray_err[idx]                    = err;
 }
 
+#ifdef __CUDACC__
+__device__ __noinline__ void
+#else
+static inline void
+#endif
+kerr_rk4_step_noinline(const atome_astro::f64 x,
+                       const atome_astro::f64 y,
+                       const atome_astro::f64 z,
+                       const atome_astro::f64 px,
+                       const atome_astro::f64 py,
+                       const atome_astro::f64 pz,
+                       const atome_astro::f64 mass,
+                       const atome_astro::f64 a,
+                       const atome_astro::f64 ds,
+                       atome_astro::f64&      nx,
+                       atome_astro::f64&      ny,
+                       atome_astro::f64&      nz,
+                       atome_astro::f64&      npx,
+                       atome_astro::f64&      npy,
+                       atome_astro::f64&      npz)
+{
+    atome_astro::kerr_rk4_step(x, y, z, px, py, pz, mass, a, ds,
+                               nx, ny, nz, npx, npy, npz);
+}
+
+#ifdef __CUDACC__
+__device__ __noinline__ atome_astro::KerrSceneParams
+#else
+static inline atome_astro::KerrSceneParams
+#endif
+kerr_load_scene(const atome_astro::f64* __restrict__ scene_f64)
+{
+    return atome_astro::KerrSceneParams{
+        atome_astro::ro_load(scene_f64 + 0),
+        atome_astro::ro_load(scene_f64 + 1),
+        atome_astro::ro_load(scene_f64 + 2),
+        atome_astro::ro_load(scene_f64 + 3),
+        atome_astro::ro_load(scene_f64 + 4),
+        atome_astro::ro_load(scene_f64 + 5),
+        atome_astro::ro_load(scene_f64 + 6),
+        atome_astro::ro_load(scene_f64 + 7),
+        atome_astro::ro_load(scene_f64 + 8),
+        atome_astro::ro_load(scene_f64 + 9),
+        atome_astro::ro_load(scene_f64 + 10),
+        atome_astro::ro_load(scene_f64 + 11)};
+}
+
+#ifdef __CUDACC__
+__device__ __noinline__ atome_astro::f64
+#else
+static inline atome_astro::f64
+#endif
+kerr_seg_maj_noinline(const atome_astro::f64 px,
+                      const atome_astro::f64 py,
+                      const atome_astro::f64 pz,
+                      const atome_astro::f64 seg_len,
+                      const atome_astro::f64* __restrict__ scene_f64)
+{
+    const atome_astro::KerrSceneParams sc = kerr_load_scene(scene_f64);
+    return atome_astro::kerr_segment_majorant(px, py, pz, seg_len, sc);
+}
+
+#ifdef __CUDACC__
+__device__ __noinline__ void
+#else
+static inline void
+#endif
+kerr_ext_eval_noinline(const atome_astro::f64 px,
+                       const atome_astro::f64 py,
+                       const atome_astro::f64 pz,
+                       const atome_astro::f64* __restrict__ scene_f64,
+                       atome_astro::f64&      out_disk,
+                       atome_astro::f64&      out_corona,
+                       atome_astro::f64&      out_emit_tex,
+                       atome_astro::f64&      out_fbm)
+{
+    const atome_astro::KerrSceneParams sc = kerr_load_scene(scene_f64);
+    atome_astro::kerr_extinction_components(px, py, pz, sc, out_disk,
+                                            out_corona, out_emit_tex, out_fbm);
+}
+
+#ifdef __CUDACC__
+__device__ __noinline__ atome_astro::uint8_t
+#else
+static inline atome_astro::uint8_t
+#endif
+kerr_real_collision_noinline(
+    const atome_astro::uint32_t idx,
+    const atome_astro::f64      px,
+    const atome_astro::f64      py,
+    const atome_astro::f64      pz,
+    atome_astro::f64&           mx,
+    atome_astro::f64&           my,
+    atome_astro::f64&           mz,
+    atome_astro::f64* __restrict__ th_r,
+    atome_astro::f64* __restrict__ th_g,
+    atome_astro::f64* __restrict__ th_b,
+    atome_astro::f64* __restrict__ rad_r,
+    atome_astro::f64* __restrict__ rad_g,
+    atome_astro::f64* __restrict__ rad_b,
+    const atome_astro::uint64_t origin,
+    atome_astro::uint64_t&      cnt,
+    const atome_astro::uint64_t rng_limit,
+    atome_astro::uint32_t&      err,
+    const atome_astro::f64* __restrict__ scene_f64,
+    const atome_astro::f64      sd,
+    const atome_astro::f64      scc,
+    const atome_astro::f64      em_t,
+    const atome_astro::f64      fbm_v)
+{
+    const atome_astro::KerrSceneParams sc = kerr_load_scene(scene_f64);
+    const atome_astro::f64 a = sc.spin * sc.mass;
+    atome_astro::f64 tr = th_r[idx];
+    atome_astro::f64 tg = th_g[idx];
+    atome_astro::f64 tb = th_b[idx];
+    atome_astro::f64 rr = rad_r[idx];
+    atome_astro::f64 rg = rad_g[idx];
+    atome_astro::f64 rb = rad_b[idx];
+    atome_astro::f64 er = 0.0, eg = 0.0, eb = 0.0;
+    atome_astro::kerr_local_emission(px, py, pz, mx, mz, sc, sd, scc,
+                                     em_t, fbm_v, er, eg, eb);
+    const atome_astro::f64 em_w = 1.0 - sc.albedo;
+    rr = rr + tr * em_w * er;
+    rg = rg + tg * em_w * eg;
+    rb = rb + tb * em_w * eb;
+    tr = tr * sc.albedo;
+    tg = tg * sc.albedo;
+    tb = tb * sc.albedo;
+    th_r[idx]  = tr;
+    th_g[idx]  = tg;
+    th_b[idx]  = tb;
+    rad_r[idx] = rr;
+    rad_g[idx] = rg;
+    rad_b[idx] = rb;
+    const atome_astro::f64 xi1 =
+        atome_astro::astro_rng_next_f64(origin, cnt, rng_limit, err);
+    const atome_astro::f64 xi2 =
+        atome_astro::astro_rng_next_f64(origin, cnt, rng_limit, err);
+    if (err != atome_astro::k_ok) {
+        return 0U;
+    }
+    atome_astro::f64 vx = 0.0, vy = 0.0, vz = 0.0;
+    atome_astro::f64 fx = 0.0, fy = 0.0, fz = 0.0;
+    atome_astro::kerr_derivs(px, py, pz, mx, my, mz, sc.mass, a,
+                             vx, vy, vz, fx, fy, fz);
+    atome_astro::astro_normalize_dir(vx, vy, vz);
+    atome_astro::astro_sample_hg(vx, vy, vz, sc.hg_asymmetry, xi1, xi2);
+    atome_astro::kerr_init_null_momentum(px, py, pz, vx, vy, vz, sc.mass, a,
+                                         mx, my, mz);
+    if (!atome_astro::astro_isfinite(mx)
+        || !atome_astro::astro_isfinite(my)
+        || !atome_astro::astro_isfinite(mz)) {
+        return 0U;
+    }
+    atome_astro::f64 mth = (tr > tg) ? tr : tg;
+    mth = (tb > mth) ? tb : mth;
+    return (mth < 1.0e-3) ? 0U : 1U;
+}
+
 /*@
   context_everywhere n_active > 0 && blockDim.x == 256;
   requires \pointer(active_ids, n_active, read)
         && \pointer(keep_flags, n_active, write)
-        && \pointer(escaped_flags, chunk_rays, write);
+        && \pointer(escaped_flags, chunk_rays, write)
+        && \pointer(scene_f64, 12, read);
   ensures each thread gid updates strictly unique compacted ray slot
           idx = active_ids[gid] with zero races;
 @*/
@@ -1595,18 +1755,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
     atome_astro::uint8_t* __restrict__ keep_flags,
     atome_astro::uint8_t* __restrict__ escaped_flags,
     atome_astro::uint32_t* __restrict__ ray_err,
-    const atome_astro::f64                    mass,
-    const atome_astro::f64                    spin,
-    const atome_astro::f64                    r_outer,
-    const atome_astro::f64                    rho_in,
-    const atome_astro::f64                    rho_out,
-    const atome_astro::f64                    disk_sigma0,
-    const atome_astro::f64                    corona_sigma0,
-    const atome_astro::f64                    albedo,
-    const atome_astro::f64                    hg_asymmetry,
-    const atome_astro::f64                    t_peak_k,
-    const atome_astro::f64                    r_cam,
-    const atome_astro::f64                    disk_time,
+    const atome_astro::f64* __restrict__ scene_f64,
     const atome_astro::uint32_t               steps_per_launch,
     const atome_astro::uint32_t               n_active)
 {
@@ -1614,10 +1763,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
     if (gid >= n_active) {
         return;
     }
-    const atome_astro::f64 a      = spin * mass;
-    const atome_astro::f64 d_hor  = mass * mass - a * a;
-    const atome_astro::f64 r_plus = mass + atome_astro::astro_sqrt(
-                                               (d_hor > 0.0) ? d_hor : 0.0);
+    const atome_astro::f64 mass    = atome_astro::ro_load(scene_f64 + 0);
+    const atome_astro::f64 a       = atome_astro::ro_load(scene_f64 + 1)
+                                     * mass;
+    const atome_astro::f64 r_outer = atome_astro::ro_load(scene_f64 + 2);
+    const atome_astro::f64 d_hor   = mass * mass - a * a;
+    const atome_astro::f64 r_plus  = mass + atome_astro::astro_sqrt(
+                                                (d_hor > 0.0) ? d_hor : 0.0);
     const atome_astro::uint32_t idx    = atome_astro::ro_load(active_ids
                                                               + gid);
     atome_astro::f64            px     = pos_x[idx];
@@ -1657,8 +1809,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
                 r_ks, r_plus, mass);
             atome_astro::f64 nx = 0.0, ny = 0.0, nz = 0.0;
             atome_astro::f64 nmx = 0.0, nmy = 0.0, nmz = 0.0;
-            atome_astro::kerr_rk4_step(px, py, pz, mx, my, mz, mass, a, ds,
-                                       nx, ny, nz, nmx, nmy, nmz);
+            kerr_rk4_step_noinline(px, py, pz, mx, my, mz, mass, a, ds,
+                                   nx, ny, nz, nmx, nmy, nmz);
             const atome_astro::f64 cx    = nx - px;
             const atome_astro::f64 cy    = ny - py;
             const atome_astro::f64 cz    = nz - pz;
@@ -1672,12 +1824,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
                 my = nmy;
                 mz = nmz;
             } else {
-                const atome_astro::KerrSceneParams sc{
-                    mass, spin, r_outer, rho_in, rho_out, disk_sigma0,
-                    corona_sigma0, albedo, hg_asymmetry, t_peak_k, r_cam,
-                    disk_time};
                 const atome_astro::f64 sigma_maj =
-                    atome_astro::kerr_segment_majorant(px, py, pz, chord, sc);
+                    kerr_seg_maj_noinline(px, py, pz, chord, scene_f64);
                 const atome_astro::f64 draw = atome_astro::astro_rng_next_f64(
                     origin, cnt, rng_limit, err);
                 if (err != atome_astro::k_ok) {
@@ -1699,8 +1847,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
                         const atome_astro::f64 cand_z = pz + frac * cz;
                         atome_astro::f64 sd = 0.0, scc = 0.0;
                         atome_astro::f64 em_t = 0.0, fbm_v = 0.0;
-                        atome_astro::kerr_extinction_components(
-                            cand_x, cand_y, cand_z, sc, sd, scc, em_t, fbm_v);
+                        kerr_ext_eval_noinline(cand_x, cand_y, cand_z,
+                                               scene_f64, sd, scc, em_t,
+                                               fbm_v);
                         const atome_astro::f64 sig_t = sd + scc;
                         if (!atome_astro::astro_isfinite(sig_t) || sig_t < 0.0
                             || sig_t > sigma_maj) {
@@ -1716,7 +1865,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
                                 atome_astro::f64 tx = 0.0, ty = 0.0, tz = 0.0;
                                 atome_astro::f64 cmx = 0.0, cmy = 0.0;
                                 atome_astro::f64 cmz = 0.0;
-                                atome_astro::kerr_rk4_step(
+                                kerr_rk4_step_noinline(
                                     px, py, pz, mx, my, mz, mass, a, ds * frac,
                                     tx, ty, tz, cmx, cmy, cmz);
                                 px = cand_x;
@@ -1726,67 +1875,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
                                 my = cmy;
                                 mz = cmz;
                                 if (u_acc < sig_t / sigma_maj) {
-                                    atome_astro::f64 tr = th_r[idx];
-                                    atome_astro::f64 tg = th_g[idx];
-                                    atome_astro::f64 tb = th_b[idx];
-                                    atome_astro::f64 rr = rad_r[idx];
-                                    atome_astro::f64 rg = rad_g[idx];
-                                    atome_astro::f64 rb = rad_b[idx];
-                                    atome_astro::f64 er = 0.0, eg = 0.0;
-                                    atome_astro::f64 eb = 0.0;
-                                    atome_astro::kerr_local_emission(
-                                        px, py, pz, mx, mz, sc, sd, scc,
-                                        em_t, fbm_v, er, eg, eb);
-                                    const atome_astro::f64 em_w =
-                                        1.0 - albedo;
-                                    rr = rr + tr * em_w * er;
-                                    rg = rg + tg * em_w * eg;
-                                    rb = rb + tb * em_w * eb;
-                                    tr = tr * albedo;
-                                    tg = tg * albedo;
-                                    tb = tb * albedo;
-                                    th_r[idx]  = tr;
-                                    th_g[idx]  = tg;
-                                    th_b[idx]  = tb;
-                                    rad_r[idx] = rr;
-                                    rad_g[idx] = rg;
-                                    rad_b[idx] = rb;
-                                    const atome_astro::f64 xi1 =
-                                        atome_astro::astro_rng_next_f64(
-                                            origin, cnt, rng_limit, err);
-                                    const atome_astro::f64 xi2 =
-                                        atome_astro::astro_rng_next_f64(
-                                            origin, cnt, rng_limit, err);
-                                    if (err == atome_astro::k_ok) {
-                                        atome_astro::f64 vx = 0.0, vy = 0.0;
-                                        atome_astro::f64 vz = 0.0, fx = 0.0;
-                                        atome_astro::f64 fy = 0.0, fz = 0.0;
-                                        atome_astro::kerr_derivs(
-                                            px, py, pz, mx, my, mz, mass, a,
-                                            vx, vy, vz, fx, fy, fz);
-                                        atome_astro::astro_normalize_dir(
-                                            vx, vy, vz);
-                                        atome_astro::astro_sample_hg(
-                                            vx, vy, vz, hg_asymmetry,
-                                            xi1, xi2);
-                                        atome_astro::kerr_init_null_momentum(
-                                            px, py, pz, vx, vy, vz, mass, a,
-                                            mx, my, mz);
-                                        if (!atome_astro::astro_isfinite(mx)
-                                            || !atome_astro::astro_isfinite(my)
-                                            || !atome_astro::astro_isfinite(
-                                                mz)) {
-                                            alive = 0U;
-                                        }
-                                        atome_astro::f64 mth =
-                                            (tr > tg) ? tr : tg;
-                                        mth = (tb > mth) ? tb : mth;
-                                        if (mth < 1.0e-3) {
-                                            alive = 0U;
-                                        }
-                                    } else {
-                                        alive = 0U;
-                                    }
+                                    alive = kerr_real_collision_noinline(
+                                        idx, px, py, pz, mx, my, mz,
+                                        th_r, th_g, th_b, rad_r, rad_g, rad_b,
+                                        origin, cnt, rng_limit, err,
+                                        scene_f64, sd, scc, em_t, fbm_v);
                                 }
                             }
                         }

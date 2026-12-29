@@ -281,11 +281,56 @@ impl GasState {
     }
 }
 
+/// Pluggable equation of state shared across Tracks A/C (galaxies),
+/// D3 (rocky planetary giant impacts), and E1 (polytropic TDE stars).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SphEos {
+    /// Ideal monatomic/diatomic gas: `P = (gamma - 1) * rho * u`.
+    IdealGas,
+    /// Barotropic polytrope: `P = K * rho^gamma_poly`.
+    Polytrope {
+        /// Polytropic constant `K > 0`.
+        k_poly: f64,
+        /// Polytropic exponent `gamma_poly > 1`.
+        gamma_poly: f64,
+    },
+    /// Condensed-phase Tillotson EOS for solid/rocky/icy impacts.
+    Tillotson {
+        /// Reference bulk density `rho_0 > 0`.
+        rho0: f64,
+        /// Linear bulk modulus `A >= 0`.
+        a_bulk: f64,
+        /// Quadratic bulk modulus `B`.
+        b_bulk: f64,
+        /// Asymptotic Gruneisen parameter `a >= 0`.
+        a_lin: f64,
+        /// Low-energy Gruneisen correction `b >= 0`.
+        b_lin: f64,
+        /// Reference specific energy `E_0 > 0`.
+        e0: f64,
+    },
+}
+
+impl SphEos {
+    /// Returns a compact integer code for CUDA kernel dispatch.
+    #[inline]
+    #[must_use]
+    pub const fn eos_code(self) -> u32 {
+        match self {
+            Self::IdealGas => 0,
+            Self::Polytrope { .. } => 1,
+            Self::Tillotson { .. } => 2,
+        }
+    }
+}
+
 /// SPH hydrodynamics parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SphParams {
     /// Adiabatic index `gamma` (5/3 for monatomic gas, 1.4 for diatomic Sod).
     pub gamma: f64,
+    /// Equation of state (`IdealGas` default preserves 0-ULP SPH hashes).
+    pub eos: SphEos,
     /// Target neighbor count for adaptive smoothing length.
     pub n_ngb_target: f64,
     /// CFL coefficient for the hydro timestep.
@@ -314,6 +359,7 @@ impl Default for SphParams {
     fn default() -> Self {
         Self {
             gamma: 5.0 / 3.0,
+            eos: SphEos::IdealGas,
             n_ngb_target: 32.0,
             c_cfl: 0.3,
             alpha_visc: 1.0,
@@ -393,6 +439,45 @@ impl SphParams {
             return Err(McError::Geometry(
                 "eps_sf must be finite and non-negative".into(),
             ));
+        }
+        match self.eos {
+            SphEos::IdealGas => {}
+            SphEos::Polytrope { k_poly, gamma_poly } => {
+                if !k_poly.is_finite() || k_poly <= 0.0 {
+                    return Err(McError::Geometry(
+                        "polytrope k_poly must be finite and > 0".into(),
+                    ));
+                }
+                if !gamma_poly.is_finite() || gamma_poly <= 1.0 {
+                    return Err(McError::Geometry(
+                        "polytrope gamma_poly must be finite and > 1".into(),
+                    ));
+                }
+            }
+            SphEos::Tillotson {
+                rho0,
+                a_bulk,
+                b_bulk,
+                a_lin,
+                b_lin,
+                e0,
+            } => {
+                if !rho0.is_finite() || rho0 <= 0.0 || !e0.is_finite() || e0 <= 0.0 {
+                    return Err(McError::Geometry(
+                        "tillotson rho0 and e0 must be finite and > 0".into(),
+                    ));
+                }
+                if !a_bulk.is_finite()
+                    || a_bulk < 0.0
+                    || !b_bulk.is_finite()
+                    || !a_lin.is_finite()
+                    || !b_lin.is_finite()
+                {
+                    return Err(McError::Geometry(
+                        "tillotson moduli must be finite and a_bulk >= 0".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }

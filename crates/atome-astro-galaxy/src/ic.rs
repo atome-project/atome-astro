@@ -36,6 +36,77 @@ pub enum GalaxyPreset {
     /// Cartwheel collisional ring: bull's-eye perpendicular compact intruder
     /// (`M_int = 0.35 M_disk`) punching through disk center.
     CartwheelRing,
+    /// Barred spiral (`NGC 1300`): stellar bar + inner ring + 2 arms + dust.
+    BarredSpiral,
+    /// Gas-poor triaxial elliptical (`M87`, `E0..E7`) with Jeans dispersion.
+    Elliptical,
+    /// Lenticular (`S0`, `NGC 5866`): oblate bulge + smooth armless disk.
+    Lenticular,
+    /// Gas-rich clumpy dwarf irregular (`LMC`, `NGC 4449`).
+    IrregularDwarf,
+    /// Compact edge-on starburst (`M82`) with dusty clumps and superwind.
+    StarburstIrregular,
+    /// Polar-ring galaxy (`NGC 4650A`): S0 host + orthogonal blue gas ring.
+    PolarRing,
+    /// `Centaurus A` (`NGC 5128`): elliptical + warped equatorial dust lane.
+    CentaurusA,
+    /// Unobscured face-on Type 1 Seyfert spiral host (`NGC 4151`).
+    Seyfert1,
+    /// Obscured edge-on Type 2 Seyfert host (`NGC 1068` / `Circinus`).
+    Seyfert2,
+    /// Super-Eddington Quasar host (`3C 273` / `Cygnus A`).
+    Quasar,
+    /// Galaxy cluster BCG + 4 member subhalos for strong lensing arcs.
+    LensedCluster,
+}
+
+/// Optional morphology tuning overrides for Track C catalog galaxies.
+#[derive(Debug, Clone, Copy)]
+pub struct MorphologyOpts {
+    /// Ellipticity parameter `e = 1 - b/a` in `[0.0, 0.7]` for `Elliptical`.
+    pub ellipticity: f64,
+    /// Include equatorial dark dust lane in `Lenticular` / `CentaurusA`.
+    pub dust_lane: bool,
+    /// Toggle radio-loud relativistic jets on `Quasar` hosts.
+    pub radio_loud: bool,
+}
+
+impl Default for MorphologyOpts {
+    fn default() -> Self {
+        Self {
+            ellipticity: 0.35,
+            dust_lane: true,
+            radio_loud: true,
+        }
+    }
+}
+
+/// Tensor-virial triaxial Jeans 1D velocity dispersions `[sigma_x, sigma_y, sigma_z]`
+/// for a Hernquist spheroid with axis ratios `(1, axis_q, axis_s)`.
+///
+/// Satisfies `sigma_x^2 + sigma_y^2 + sigma_z^2 == 3 * sigma_iso^2` for finite
+/// positive inputs and keeps every component strictly bounded and finite.
+#[must_use]
+pub fn triaxial_jeans_sigma(
+    r: f64,
+    a_scale: f64,
+    m_tot: f64,
+    g_const: f64,
+    axis_q: f64,
+    axis_s: f64,
+) -> [f64; 3] {
+    let a = a_scale.max(1.0e-4);
+    let r_pos = r.max(0.0);
+    let m = m_tot.max(0.0);
+    let g = g_const.max(0.0);
+    let q = axis_q.clamp(0.25, 1.0);
+    let s = axis_s.clamp(0.25, 1.0);
+    let sig_iso2 = (g * m) / (12.0 * a + 4.5 * r_pos);
+    let norm = 3.0 / (1.0 + q * q + s * s);
+    let sx = (sig_iso2 * norm).max(0.0).sqrt();
+    let sy = (sig_iso2 * norm * q * q).max(0.0).sqrt();
+    let sz = (sig_iso2 * norm * s * s).max(0.0).sqrt();
+    [sx, sy, sz]
 }
 
 /// Configuration passed to [`generate_galaxy`].
@@ -966,7 +1037,1036 @@ fn append_cartwheel_companion(
     Ok(())
 }
 
-/// Generates a deterministic galaxy initial condition for the requested preset.
+/// Generates a deterministic galaxy initial condition for the requested preset
+/// using default [`MorphologyOpts`].
+///
+/// # Errors
+///
+/// Returns [`McError::Rng`] when `n_particles == 0`, exceeds `u32::MAX`, or
+/// counter-space allocation fails.
+pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
+    generate_galaxy_opts(cfg, &MorphologyOpts::default())
+}
+
+/// Appends a barred spiral (`NGC 1300`-like): exponential bar + inner ring +
+/// 2 logarithmic spiral arms springing from bar ends + straight dust lanes.
+#[allow(
+    clippy::too_many_lines,
+    reason = "constructs SMBH, bulge, bar, inner ring, arms, dust, and halo"
+)]
+fn generate_barred_spiral(n: usize, seed: u64) -> Result<GalaxyState, McError> {
+    let mut s = empty_state(n);
+    let model = SpiralModel::grand_design();
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let (n_smbh, n_bulge, n_disk, n_gas, n_halo) = if n < 16 {
+        split_spiral_counts(n)
+    } else {
+        let r = n - 1;
+        let nb = r * 12 / 100;
+        let ng = r * 18 / 100;
+        let nh = r * 24 / 100;
+        (1, nb, r - nb - ng - nh, ng, nh)
+    };
+    let mut idx = 0_u64;
+    if n_smbh > 0 {
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                mass: model.m_smbh,
+                kind: ParticleKind::Smbh,
+                temp_k: 50_000.0,
+                lum: 10.0,
+            },
+        );
+        idx += 1;
+    }
+    let frame = GalaxyFrame {
+        model: &model,
+        alloc: &alloc,
+        seed,
+        batch: 2,
+        v_scale: 1.0,
+        incl_x: 0.0,
+        incl_z: 0.0,
+        offset: [0.0; 3],
+        vel_off: [0.0; 3],
+    };
+    let mb = if n_bulge > 0 {
+        model.m_bulge / usize_to_f64(n_bulge)?
+    } else {
+        0.0
+    };
+    let md = if n_disk > 0 {
+        model.m_disk / usize_to_f64(n_disk)?
+    } else {
+        0.0
+    };
+    let mg = if n_gas > 0 {
+        model.m_gas / usize_to_f64(n_gas)?
+    } else {
+        0.0
+    };
+    let mh = if n_halo > 0 {
+        model.m_halo / usize_to_f64(n_halo)?
+    } else {
+        0.0
+    };
+    append_bulge(&mut s, &frame, n_bulge, mb, &mut idx)?;
+    let bar_len = 3.9_f64;
+    let bar_ang = 0.28_f64;
+    let (sba, cba) = bar_ang.sin_cos();
+    for k in 0..n_disk {
+        let range = alloc.allocate(2, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let u = rng.next_f64()?;
+        let (x, y, z, tk, lm) = if u < 0.34 {
+            // Elongated warm stellar bar (b/a ~ 0.26).
+            let xb = (2.0 * rng.next_f64()? - 1.0) * bar_len;
+            let taper = (1.0 - (xb.abs() / (bar_len * 1.15)).powi(2)).max(0.18);
+            let yb = 0.42 * taper * sample_normal(&mut rng)?;
+            let zb = 0.14 * taper * sample_normal(&mut rng)?;
+            let rx = xb * cba - yb * sba;
+            let ry = xb * sba + yb * cba;
+            (
+                rx,
+                ry,
+                zb,
+                3_800.0 + 1_300.0 * rng.next_f64()?,
+                1.0 + 1.1 * taper,
+            )
+        } else if u < 0.46 {
+            // Inner resonance starburst ring around bar ends.
+            let phi = TAU * rng.next_f64()?;
+            let r = bar_len * 0.96 + 0.24 * sample_normal(&mut rng)?;
+            let (sp, cp) = phi.sin_cos();
+            let z = 0.05 * sample_normal(&mut rng)?;
+            let u_s = rng.next_f64()?;
+            (
+                r * cp,
+                r * sp,
+                z,
+                if u_s < 0.48 {
+                    12_500.0 + 11_000.0 * u_s
+                } else {
+                    5_600.0 + 2_500.0 * u_s
+                },
+                1.1 + 1.2 * u_s,
+            )
+        } else {
+            // Two open grand-design arms starting smoothly from both bar ends.
+            let side = if k % 2 == 0 { 0.0 } else { PI };
+            let t = rng.next_f64()?;
+            let r = bar_len + 6.4 * t.sqrt();
+            let spread = if rng.next_f64()? < 0.78 { 0.19 } else { 0.95 };
+            let phi = bar_ang
+                + side
+                + 1.95 * (r / bar_len).ln()
+                + spread * sample_normal(&mut rng)?;
+            let (sp, cp) = phi.sin_cos();
+            let z = 0.06 * sample_normal(&mut rng)?;
+            let (t_s, l_s) = sample_stellar_spectrum(rng.next_f64()?, spread < 0.3, t);
+            (r * cp, r * sp, z, t_s, l_s)
+        };
+        let r_xy = x.hypot(y).max(0.15);
+        let vc = model.v_circ(r_xy.hypot(z));
+        let (cp, sp) = (x / r_xy, y / r_xy);
+        let sig = if u < 0.34 { 0.28 * vc } else { 0.08 * vc };
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [x, y, z],
+                vel: [
+                    -vc * sp + sig * sample_normal(&mut rng)?,
+                    vc * cp + sig * sample_normal(&mut rng)?,
+                    0.06 * vc * sample_normal(&mut rng)?,
+                ],
+                mass: md,
+                kind: ParticleKind::DiskStar,
+                temp_k: tk,
+                lum: lm,
+            },
+        );
+        idx += 1;
+    }
+    for k in 0..n_gas {
+        let range = alloc.allocate(2, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let u = rng.next_f64()?;
+        let (x, y, z) = if u < 0.30 {
+            // Classic offset straight dust lanes along leading edges of bar.
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let xb = sign * (0.55 + 3.25 * rng.next_f64()?);
+            let yb = -sign * (0.34 + 0.08 * sample_normal(&mut rng)?);
+            let zb = 0.03 * sample_normal(&mut rng)?;
+            (xb * cba - yb * sba, xb * sba + yb * cba, zb)
+        } else if u < 0.44 {
+            // Nuclear starburst ring knots.
+            let phi = TAU * rng.next_f64()?;
+            let r = 0.85 + 0.12 * sample_normal(&mut rng)?;
+            let (sp, cp) = phi.sin_cos();
+            (r * cp, r * sp, 0.025 * sample_normal(&mut rng)?)
+        } else {
+            let side = if k % 2 == 0 { 0.0 } else { PI };
+            let t = rng.next_f64()?;
+            let r = bar_len + 6.3 * t.sqrt();
+            let phi = bar_ang + side + 1.95 * (r / bar_len).ln() - 0.10
+                + 0.08 * sample_normal(&mut rng)?;
+            let (sp, cp) = phi.sin_cos();
+            (r * cp, r * sp, 0.02 * sample_normal(&mut rng)?)
+        };
+        let r_xy = x.hypot(y).max(0.15);
+        let vc = model.v_circ(r_xy);
+        let (cp, sp) = (x / r_xy, y / r_xy);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [x, y, z],
+                vel: [-vc * sp, vc * cp, 0.01 * vc * sample_normal(&mut rng)?],
+                mass: mg,
+                kind: ParticleKind::GasNebula,
+                temp_k: 13_000.0 + 14_000.0 * rng.next_f64()?,
+                lum: 1.8 + 2.0 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    append_halo(&mut s, &frame, n_halo, mh, &mut idx)?;
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Appends a gas-poor triaxial elliptical spheroid (`E0..E7`, `M87`-like)
+/// initialized with tensor-virial [`triaxial_jeans_sigma`].
+fn generate_elliptical(
+    n: usize,
+    seed: u64,
+    ellipticity: f64,
+) -> Result<GalaxyState, McError> {
+    let mut s = empty_state(n);
+    let e = ellipticity.clamp(0.0, 0.68);
+    let q_y = (1.0 - 0.45 * e).clamp(0.55, 1.0);
+    let s_z = (1.0 - e).clamp(0.32, 1.0);
+    let a = 1.65_f64;
+    let m_tot = 2.4_f64;
+    let m_smbh = 0.06_f64;
+    let n_smbh = usize::from(n >= 16);
+    let n_halo = n * 24 / 100;
+    let n_stars = n.saturating_sub(n_smbh + n_halo).max(1);
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let m_star = (m_tot * 0.48) / usize_to_f64(n_stars)?;
+    let m_halo = if n_halo > 0 {
+        (m_tot * 0.52) / usize_to_f64(n_halo)?
+    } else {
+        0.0
+    };
+    let mut idx = 0_u64;
+    if n_smbh > 0 {
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                mass: m_smbh,
+                kind: ParticleKind::Smbh,
+                temp_k: 45_000.0,
+                lum: 6.0,
+            },
+        );
+        idx += 1;
+    }
+    for _ in 0..n_stars {
+        let range = alloc.allocate(3, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let u_r = rng.next_f64()?.clamp(1.0e-5, 0.999);
+        let sr = (u_r * 0.78).sqrt();
+        let r = (a * sr / (1.0 - sr)).min(11.5);
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        let pos = [r * dir[0], q_y * r * dir[1], s_z * r * dir[2]];
+        let sig = triaxial_jeans_sigma(r, a, m_tot, 1.0, q_y, s_z);
+        let vx = 1.27 * sig[0] * sample_normal(&mut rng)?;
+        let vy = 1.27 * sig[1] * sample_normal(&mut rng)?;
+        let vz = 1.27 * sig[2] * sample_normal(&mut rng)?;
+        // Mild figure rotation (< 10% sigma) keeps v/sigma < 0.25.
+        let r_xy = pos[0].hypot(pos[1]).max(0.2);
+        let v_rot = 0.05 * sig[0] * (r_xy / (r_xy + 1.5));
+        let u_t = rng.next_f64()?;
+        let taper = (1.0 - ((r - 6.0) / 6.0).clamp(0.0, 1.0)).powi(2);
+        let (temp_k, lum) = if r > 2.8 && rng.next_f64()? < 0.025 {
+            (4_700.0 + 500.0 * u_t, 2.2 + 1.4 * u_t)
+        } else {
+            (
+                3_350.0 + 1_350.0 * u_t,
+                (0.95 + 1.15 * u_t) * taper.max(0.08),
+            )
+        };
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos,
+                vel: [
+                    vx - v_rot * (pos[1] / r_xy),
+                    vy + v_rot * (pos[0] / r_xy),
+                    vz,
+                ],
+                mass: m_star,
+                kind: ParticleKind::Bulge,
+                temp_k,
+                lum,
+            },
+        );
+        idx += 1;
+    }
+    for _ in 0..n_halo {
+        let range = alloc.allocate(3, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = sample_halo_radius(rng.next_f64()?, 2.4, 15.0);
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        let sig = triaxial_jeans_sigma(r, 2.4, m_tot, 1.0, q_y, s_z);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [r * dir[0], q_y * r * dir[1], s_z * r * dir[2]],
+                vel: [
+                    sig[0] * sample_normal(&mut rng)?,
+                    sig[1] * sample_normal(&mut rng)?,
+                    sig[2] * sample_normal(&mut rng)?,
+                ],
+                mass: m_halo,
+                kind: ParticleKind::DarkMatter,
+                temp_k: 0.0,
+                lum: 0.0,
+            },
+        );
+        idx += 1;
+    }
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Appends a lenticular (`S0`, `NGC 5866` Spindle) galaxy: prominent oblate
+/// bulge + smooth featureless warm stellar disk + optional thin equatorial dust.
+#[allow(
+    clippy::too_many_lines,
+    reason = "constructs SMBH, bulge, smooth disk, optional dust lane, and halo"
+)]
+fn generate_lenticular(
+    n: usize,
+    seed: u64,
+    dust_lane: bool,
+) -> Result<GalaxyState, McError> {
+    let mut s = empty_state(n);
+    let model = SpiralModel::sombrero();
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let n_smbh = usize::from(n >= 16);
+    let rem = n - n_smbh;
+    let n_bulge = rem * 40 / 100;
+    let n_gas = if dust_lane { rem * 7 / 100 } else { 0 };
+    let n_halo = rem * 22 / 100;
+    let n_disk = rem.saturating_sub(n_bulge + n_gas + n_halo);
+    let mb = if n_bulge > 0 {
+        model.m_bulge / usize_to_f64(n_bulge)?
+    } else {
+        0.0
+    };
+    let md = if n_disk > 0 {
+        model.m_disk / usize_to_f64(n_disk)?
+    } else {
+        0.0
+    };
+    let mg = if n_gas > 0 {
+        (model.m_gas * 0.55) / usize_to_f64(n_gas)?
+    } else {
+        0.0
+    };
+    let mh = if n_halo > 0 {
+        model.m_halo / usize_to_f64(n_halo)?
+    } else {
+        0.0
+    };
+    let frame = GalaxyFrame {
+        model: &model,
+        alloc: &alloc,
+        seed,
+        batch: 4,
+        v_scale: 1.0,
+        incl_x: 0.0,
+        incl_z: 0.0,
+        offset: [0.0; 3],
+        vel_off: [0.0; 3],
+    };
+    let mut idx = 0_u64;
+    if n_smbh > 0 {
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                mass: model.m_smbh,
+                kind: ParticleKind::Smbh,
+                temp_k: 45_000.0,
+                lum: 6.0,
+            },
+        );
+        idx += 1;
+    }
+    append_bulge(&mut s, &frame, n_bulge, mb, &mut idx)?;
+    // Purely axisymmetric smooth stellar disk (zero spiral arms).
+    for _ in 0..n_disk {
+        let range = alloc.allocate(4, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = sample_exp_disk_radius(rng.next_f64()?, model.r_disk * 0.92)
+            .clamp(0.25, 10.0);
+        let phi = TAU * rng.next_f64()?;
+        let z = (0.14 + 0.015 * r) * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let vc = model.v_circ(r.hypot(z));
+        let sig = 0.14 * vc;
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [r * cp, r * sp, z],
+                vel: [
+                    -vc * sp + sig * sample_normal(&mut rng)?,
+                    vc * cp + sig * sample_normal(&mut rng)?,
+                    0.08 * vc * sample_normal(&mut rng)?,
+                ],
+                mass: md,
+                kind: ParticleKind::DiskStar,
+                temp_k: 3_900.0 + 1_650.0 * rng.next_f64()?,
+                lum: 0.8 + 0.9 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    for _ in 0..n_gas {
+        let range = alloc.allocate(4, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = 1.6 + 6.4 * rng.next_f64()?;
+        let phi = TAU * rng.next_f64()?;
+        let z = 0.03 * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let vc = model.v_circ(r);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [r * cp, r * sp, z],
+                vel: [-vc * sp, vc * cp, 0.0],
+                mass: mg,
+                kind: ParticleKind::GasNebula,
+                temp_k: 4_500.0 + 1_800.0 * rng.next_f64()?,
+                lum: 0.35 + 0.35 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    append_halo(&mut s, &frame, n_halo, mh, &mut idx)?;
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Appends a gas-rich clumpy dwarf irregular (`LMC` / `NGC 4449`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "constructs clump centers, bar, OB stars, gas, and halo"
+)]
+fn generate_irregular_dwarf(n: usize, seed: u64) -> Result<GalaxyState, McError> {
+    let mut s = empty_state(n);
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(24, n_u64)?;
+    let n_halo = n * 24 / 100;
+    let n_vis = n.saturating_sub(n_halo).max(1);
+    let n_gas = (n_vis * 52 / 100).max(1);
+    let n_stars = n_vis.saturating_sub(n_gas);
+    let mg = 0.60 / usize_to_f64(n_gas)?;
+    let ms = if n_stars > 0 {
+        0.55 / usize_to_f64(n_stars)?
+    } else {
+        0.0
+    };
+    let mh = if n_halo > 0 {
+        1.10 / usize_to_f64(n_halo)?
+    } else {
+        0.0
+    };
+    // 14 deterministic stochastic star-forming clump centers (LMC 30 Doradus-like).
+    let mut clump_pos = [[0.0_f64; 3]; 14];
+    let mut crng = SplitMix64::from_state(seed ^ 0x1A66_0142);
+    for (ci, cp) in clump_pos.iter_mut().enumerate() {
+        let u = f64::from(u32::try_from(ci).unwrap_or(0)) / 14.0;
+        let rr = 0.6 + 5.0 * u.sqrt();
+        let ang = TAU * crng.next_f64()?;
+        let ox = if ci < 4 { 0.85 } else { -0.55 };
+        *cp = [
+            ox + rr * ang.cos(),
+            0.35 + 0.82 * rr * ang.sin(),
+            0.48 * (crng.next_f64()? - 0.5),
+        ];
+    }
+    let mut idx = 0_u64;
+    for _ in 0..n_stars {
+        let range = alloc.allocate(5, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let u = rng.next_f64()?;
+        let (pos, tk, lm) = if u < 0.28 {
+            // Off-center tilted stubby LMC bar.
+            let xb = (2.0 * rng.next_f64()? - 1.0) * 3.1;
+            let yb = 0.65 * sample_normal(&mut rng)?;
+            let zb = 0.35 * sample_normal(&mut rng)?;
+            (
+                [xb + 0.7, yb - 0.25, zb],
+                5_400.0 + 3_400.0 * rng.next_f64()?,
+                1.0 + 0.9 * rng.next_f64()?,
+            )
+        } else if u < 0.70 {
+            let ci = uniform_index(rng.next_f64()?, clump_pos.len());
+            let c = clump_pos.get(ci).copied().unwrap_or([0.0; 3]);
+            let spread = 0.42 + 0.55 * rng.next_f64()?;
+            (
+                [
+                    c[0] + spread * sample_normal(&mut rng)?,
+                    c[1] + spread * sample_normal(&mut rng)?,
+                    c[2] + 0.45 * spread * sample_normal(&mut rng)?,
+                ],
+                12_000.0 + 16_000.0 * rng.next_f64()?,
+                1.6 + 2.2 * rng.next_f64()?,
+            )
+        } else {
+            let r = sample_exp_disk_radius(rng.next_f64()?, 2.4).min(7.5);
+            let phi = TAU * rng.next_f64()?;
+            (
+                [
+                    r * phi.cos(),
+                    0.78 * r * phi.sin(),
+                    0.6 * sample_normal(&mut rng)?,
+                ],
+                6_200.0 + 6_500.0 * rng.next_f64()?,
+                0.7 + 0.9 * rng.next_f64()?,
+            )
+        };
+        let sig = 0.30;
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos,
+                vel: [
+                    sig * sample_normal(&mut rng)?,
+                    sig * sample_normal(&mut rng)?,
+                    sig * sample_normal(&mut rng)?,
+                ],
+                mass: ms,
+                kind: ParticleKind::DiskStar,
+                temp_k: tk,
+                lum: lm,
+            },
+        );
+        idx += 1;
+    }
+    for _ in 0..n_gas {
+        let range = alloc.allocate(5, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let ci = uniform_index(rng.next_f64()?, clump_pos.len());
+        let c = clump_pos.get(ci).copied().unwrap_or([0.0; 3]);
+        let spread = 0.34 + 0.85 * rng.next_f64()?;
+        let pos = [
+            c[0] + spread * sample_normal(&mut rng)?,
+            c[1] + spread * sample_normal(&mut rng)?,
+            c[2] + 0.40 * spread * sample_normal(&mut rng)?,
+        ];
+        let sig = 0.24;
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos,
+                vel: [
+                    sig * sample_normal(&mut rng)?,
+                    sig * sample_normal(&mut rng)?,
+                    sig * sample_normal(&mut rng)?,
+                ],
+                mass: mg,
+                kind: ParticleKind::GasNebula,
+                temp_k: 14_000.0 + 16_000.0 * rng.next_f64()?,
+                lum: 1.8 + 2.4 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    for _ in 0..n_halo {
+        let range = alloc.allocate(5, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = sample_halo_radius(rng.next_f64()?, 1.5, 10.0);
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [r * dir[0], r * dir[1], r * dir[2]],
+                vel: [
+                    0.34 * sample_normal(&mut rng)?,
+                    0.34 * sample_normal(&mut rng)?,
+                    0.34 * sample_normal(&mut rng)?,
+                ],
+                mass: mh,
+                kind: ParticleKind::DarkMatter,
+                temp_k: 0.0,
+                lum: 0.0,
+            },
+        );
+        idx += 1;
+    }
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Appends a compact edge-on starburst disk (`M82` Cigar galaxy) with dense
+/// nuclear starburst clumps and vertical outflow dust tendrils.
+#[allow(
+    clippy::too_many_lines,
+    reason = "constructs starburst bulge, disk, superwind gas, and halo"
+)]
+fn generate_starburst(n: usize, seed: u64) -> Result<GalaxyState, McError> {
+    let mut s = empty_state(n);
+    let model = SpiralModel::standard();
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let n_smbh = usize::from(n >= 16);
+    let rem = n - n_smbh;
+    let n_bulge = rem * 20 / 100;
+    let n_gas = rem * 30 / 100;
+    let n_halo = rem * 18 / 100;
+    let n_disk = rem.saturating_sub(n_bulge + n_gas + n_halo);
+    let mb = if n_bulge > 0 {
+        0.35 / usize_to_f64(n_bulge)?
+    } else {
+        0.0
+    };
+    let md = if n_disk > 0 {
+        0.48 / usize_to_f64(n_disk)?
+    } else {
+        0.0
+    };
+    let mg = if n_gas > 0 {
+        0.32 / usize_to_f64(n_gas)?
+    } else {
+        0.0
+    };
+    let mh = if n_halo > 0 {
+        1.10 / usize_to_f64(n_halo)?
+    } else {
+        0.0
+    };
+    let frame = GalaxyFrame {
+        model: &model,
+        alloc: &alloc,
+        seed,
+        batch: 6,
+        v_scale: 1.0,
+        incl_x: 0.0,
+        incl_z: 0.0,
+        offset: [0.0; 3],
+        vel_off: [0.0; 3],
+    };
+    let mut idx = 0_u64;
+    if n_smbh > 0 {
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                mass: 0.03,
+                kind: ParticleKind::Smbh,
+                temp_k: 45_000.0,
+                lum: 8.0,
+            },
+        );
+        idx += 1;
+    }
+    append_bulge(&mut s, &frame, n_bulge, mb, &mut idx)?;
+    for _ in 0..n_disk {
+        let range = alloc.allocate(6, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = sample_exp_disk_radius(rng.next_f64()?, 2.3).clamp(0.15, 8.8);
+        let phi = TAU * rng.next_f64()?;
+        let z = (0.14 + 0.035 * r) * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let vc = model.v_circ(r.hypot(z));
+        let u_s = rng.next_f64()?;
+        let (tk, lm) = if r < 2.2 {
+            (11_000.0 + 16_000.0 * u_s, 1.8 + 2.4 * u_s)
+        } else {
+            (4_200.0 + 4_500.0 * u_s, 0.75 + 0.85 * u_s)
+        };
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [r * cp, r * sp, z],
+                vel: [-vc * sp, vc * cp, 0.06 * vc * sample_normal(&mut rng)?],
+                mass: md,
+                kind: ParticleKind::DiskStar,
+                temp_k: tk,
+                lum: lm,
+            },
+        );
+        idx += 1;
+    }
+    for _ in 0..n_gas {
+        let range = alloc.allocate(6, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let u = rng.next_f64()?;
+        let (pos, vel, tk, lm) = if u < 0.45 {
+            // Vertical dusty/H-alpha superwind filaments launched from the core.
+            let sign = if rng.next_f64()? < 0.5 { 1.0 } else { -1.0 };
+            let z = sign * (0.25 + 6.2 * rng.next_f64()?.powf(1.3));
+            let rw = 0.45 + 0.36 * z.abs() + 0.25 * sample_normal(&mut rng)?;
+            let phi = TAU * rng.next_f64()?;
+            let (sp, cp) = phi.sin_cos();
+            (
+                [rw * cp, rw * sp, z],
+                [0.10 * cp, 0.10 * sp, sign * 0.48],
+                18_000.0 + 12_000.0 * rng.next_f64()?,
+                1.8 + 2.2 * rng.next_f64()?,
+            )
+        } else {
+            let r = 0.25 + 5.8 * rng.next_f64()?;
+            let phi = TAU * rng.next_f64()?;
+            let z = 0.10 * sample_normal(&mut rng)?;
+            let (sp, cp) = phi.sin_cos();
+            let vc = model.v_circ(r);
+            (
+                [r * cp, r * sp, z],
+                [-vc * sp, vc * cp, 0.0],
+                15_000.0 + 12_000.0 * rng.next_f64()?,
+                2.0 + 2.2 * rng.next_f64()?,
+            )
+        };
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos,
+                vel,
+                mass: mg,
+                kind: ParticleKind::GasNebula,
+                temp_k: tk,
+                lum: lm,
+            },
+        );
+        idx += 1;
+    }
+    append_halo(&mut s, &frame, n_halo, mh, &mut idx)?;
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Appends a polar-ring galaxy (`NGC 4650A`): warm inner S0 host in XY plane +
+/// orthogonal young blue star-forming polar ring in XZ plane.
+#[allow(
+    clippy::too_many_lines,
+    reason = "constructs S0 host, orthogonal polar ring stars/gas, and halo"
+)]
+fn generate_polar_ring(n: usize, seed: u64) -> Result<GalaxyState, McError> {
+    let mut s = empty_state(n);
+    let model = SpiralModel::standard();
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let n_smbh = usize::from(n >= 16);
+    let rem = n - n_smbh;
+    let n_bulge = rem * 26 / 100;
+    let n_polar_gas = rem * 22 / 100;
+    let n_halo = rem * 20 / 100;
+    let n_polar_star = rem * 18 / 100;
+    let n_host_disk = rem.saturating_sub(n_bulge + n_polar_gas + n_halo + n_polar_star);
+    let frame = GalaxyFrame {
+        model: &model,
+        alloc: &alloc,
+        seed,
+        batch: 7,
+        v_scale: 1.0,
+        incl_x: 0.0,
+        incl_z: 0.0,
+        offset: [0.0; 3],
+        vel_off: [0.0; 3],
+    };
+    let mut idx = 0_u64;
+    if n_smbh > 0 {
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                mass: model.m_smbh,
+                kind: ParticleKind::Smbh,
+                temp_k: 45_000.0,
+                lum: 6.0,
+            },
+        );
+        idx += 1;
+    }
+    let mb = if n_bulge > 0 {
+        0.40 / usize_to_f64(n_bulge)?
+    } else {
+        0.0
+    };
+    let md_h = if n_host_disk > 0 {
+        0.24 / usize_to_f64(n_host_disk)?
+    } else {
+        0.0
+    };
+    let mp_s = if n_polar_star > 0 {
+        0.20 / usize_to_f64(n_polar_star)?
+    } else {
+        0.0
+    };
+    let mp_g = if n_polar_gas > 0 {
+        0.16 / usize_to_f64(n_polar_gas)?
+    } else {
+        0.0
+    };
+    let mh = if n_halo > 0 {
+        1.40 / usize_to_f64(n_halo)?
+    } else {
+        0.0
+    };
+    append_bulge(&mut s, &frame, n_bulge, mb, &mut idx)?;
+    // Warm horizontal S0 host disk in XY plane.
+    for _ in 0..n_host_disk {
+        let range = alloc.allocate(7, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = sample_exp_disk_radius(rng.next_f64()?, 1.25).clamp(0.18, 3.8);
+        let phi = TAU * rng.next_f64()?;
+        let z = 0.09 * sample_normal(&mut rng)?;
+        let (sp, cp) = phi.sin_cos();
+        let vc = model.v_circ(r);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [r * cp, r * sp, z],
+                vel: [-vc * sp, vc * cp, 0.05 * vc * sample_normal(&mut rng)?],
+                mass: md_h,
+                kind: ParticleKind::DiskStar,
+                temp_k: 3_800.0 + 1_300.0 * rng.next_f64()?,
+                lum: 1.0 + 0.9 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    // Orthogonal blue polar ring tilted ~87° around X (mostly in XZ plane).
+    let ring_tilt = 1.52_f64;
+    for _ in 0..n_polar_star {
+        let range = alloc.allocate(7, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = (4.6 + 2.8 * rng.next_f64()? + 0.25 * sample_normal(&mut rng)?).max(3.6);
+        let phi = TAU * rng.next_f64()?;
+        let (sp, cp) = phi.sin_cos();
+        let pl = rotate_xz(
+            [r * cp, r * sp, 0.14 * sample_normal(&mut rng)?],
+            ring_tilt,
+            0.12,
+        );
+        let vc = model.v_circ(r);
+        let vl = rotate_xz([-vc * sp, vc * cp, 0.0], ring_tilt, 0.12);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: pl,
+                vel: vl,
+                mass: mp_s,
+                kind: ParticleKind::DiskStar,
+                temp_k: 12_500.0 + 15_500.0 * rng.next_f64()?,
+                lum: 1.4 + 1.8 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    for _ in 0..n_polar_gas {
+        let range = alloc.allocate(7, idx)?;
+        let mut rng = SplitMix64::from_range(seed, &range)?;
+        let r = (4.3 + 3.2 * rng.next_f64()? + 0.20 * sample_normal(&mut rng)?).max(3.5);
+        let phi = TAU * rng.next_f64()?;
+        let (sp, cp) = phi.sin_cos();
+        let pl = rotate_xz(
+            [r * cp, r * sp, 0.08 * sample_normal(&mut rng)?],
+            ring_tilt,
+            0.12,
+        );
+        let vc = model.v_circ(r);
+        let vl = rotate_xz([-vc * sp, vc * cp, 0.0], ring_tilt, 0.12);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: pl,
+                vel: vl,
+                mass: mp_g,
+                kind: ParticleKind::GasNebula,
+                temp_k: 14_000.0 + 15_000.0 * rng.next_f64()?,
+                lum: 1.7 + 2.1 * rng.next_f64()?,
+            },
+        );
+        idx += 1;
+    }
+    append_halo(&mut s, &frame, n_halo, mh, &mut idx)?;
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Appends `Centaurus A` (`NGC 5128`): giant luminous elliptical spheroid +
+/// warped dark equatorial dust belt slicing diagonally across the bulge.
+fn generate_centaurus_a(
+    n: usize,
+    seed: u64,
+    dust_lane: bool,
+) -> Result<GalaxyState, McError> {
+    let n_ell = (n * 74 / 100).max(1);
+    let n_dust = if dust_lane {
+        n.saturating_sub(n_ell)
+    } else {
+        0
+    };
+    let mut s = generate_elliptical(
+        n_ell + usize::from(!dust_lane) * n.saturating_sub(n_ell),
+        seed,
+        0.20,
+    )?;
+    if n_dust == 0 {
+        return Ok(s);
+    }
+    let n_u64 = u64::try_from(n_dust)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    let mg = 0.26 / usize_to_f64(n_dust)?;
+    let model = SpiralModel::sombrero();
+    for i in 0..n_dust {
+        let range = alloc.allocate(8, u64::try_from(i).unwrap_or(0))?;
+        let mut rng = SplitMix64::from_range(seed ^ 0xCE4A_0128, &range)?;
+        let r = 1.1 + 7.2 * rng.next_f64()?;
+        let phi = TAU * rng.next_f64()?;
+        let (sp, cp) = phi.sin_cos();
+        // S-shaped warped equatorial dust belt tilted ~20° across the galaxy.
+        let warp = 0.78 * (r / 7.5).powi(2) * (phi + 0.35).sin();
+        let z = warp + 0.22 * sample_normal(&mut rng)?;
+        let pl = rotate_xz([r * cp, r * sp, z], 0.34, 0.20);
+        let vc = model.v_circ(r);
+        let vl = rotate_xz([-vc * sp, vc * cp, 0.0], 0.34, 0.20);
+        let is_knot = rng.next_f64()? < 0.38;
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: pl,
+                vel: vl,
+                mass: mg * 0.75,
+                kind: ParticleKind::GasNebula,
+                temp_k: if is_knot {
+                    15_000.0 + 12_000.0 * rng.next_f64()?
+                } else {
+                    4_500.0 + 1_600.0 * rng.next_f64()?
+                },
+                lum: if is_knot { 2.2 } else { 0.48 },
+            },
+        );
+    }
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Appends a galaxy-cluster BCG + 4 subhalo member ellipticals aligned with
+/// `eval_strong_lens_arcs` plus faint diffuse intracluster light.
+fn generate_lensed_cluster(n: usize, seed: u64) -> Result<GalaxyState, McError> {
+    let mut s = empty_state(n);
+    let n_u64 = u64::try_from(n)
+        .map_err(|_| McError::Rng("particle count exceeds u64".into()))?;
+    let alloc = StreamAllocator::new(16, n_u64)?;
+    // Positions match subhalo potentials in agn::eval_strong_lens_arcs.
+    let members: [([f64; 3], f64, usize, f64); 5] = [
+        ([0.0, 0.0, 0.0], 1.15, 44, 0.44),
+        ([3.6, 2.4, -0.4], 0.52, 15, 0.15),
+        ([-4.2, -1.8, 0.3], 0.48, 14, 0.14),
+        ([1.8, -4.6, 0.2], 0.42, 13, 0.13),
+        ([-2.9, 3.9, -0.3], 0.46, 14, 0.14),
+    ];
+    let n_halo = n * 20 / 100;
+    let n_vis = n.saturating_sub(n_halo).max(1);
+    let sub_sum: usize = (n_vis * 15 / 100).max(1)
+        + (n_vis * 14 / 100).max(1)
+        + (n_vis * 13 / 100).max(1)
+        + (n_vis * 14 / 100).max(1);
+    let mut idx = 0_u64;
+    for (mi, &(center, a_s, pct, frac)) in members.iter().enumerate() {
+        let count = if mi == 0 {
+            n_vis.saturating_sub(sub_sum).max(1)
+        } else {
+            (n_vis * pct / 100).max(1)
+        };
+        let m_i = (frac * 3.0) / usize_to_f64(count.max(1))?;
+        for _ in 0..count {
+            let range = alloc.allocate(9, idx)?;
+            let mut rng = SplitMix64::from_range(seed ^ 0xC105_7E41, &range)?;
+            let sr = (rng.next_f64()? * 0.76).sqrt();
+            let r = (a_s * sr / (1.0 - sr)).min(a_s * 3.8);
+            let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+            let sig = triaxial_jeans_sigma(r, a_s, frac * 3.0, 1.0, 0.88, 0.78);
+            push_particle(
+                &mut s,
+                ParticleInit {
+                    pos: [
+                        center[0] + r * dir[0],
+                        center[1] + 0.88 * r * dir[1],
+                        center[2] + 0.78 * r * dir[2],
+                    ],
+                    vel: [
+                        sig[0] * sample_normal(&mut rng)?,
+                        sig[1] * sample_normal(&mut rng)?,
+                        sig[2] * sample_normal(&mut rng)?,
+                    ],
+                    mass: m_i,
+                    kind: ParticleKind::Bulge,
+                    temp_k: 3_500.0 + 1_300.0 * rng.next_f64()?,
+                    lum: if mi == 0 { 1.35 } else { 1.10 },
+                },
+            );
+            idx += 1;
+        }
+    }
+    let mh = if n_halo > 0 {
+        6.0 / usize_to_f64(n_halo)?
+    } else {
+        0.0
+    };
+    for _ in 0..n_halo {
+        let range = alloc.allocate(9, idx)?;
+        let mut rng = SplitMix64::from_range(seed ^ 0xC105_7E41, &range)?;
+        let r = sample_halo_radius(rng.next_f64()?, 2.5, 16.0);
+        let dir = sample_unit_sphere(rng.next_f64()?, rng.next_f64()?);
+        push_particle(
+            &mut s,
+            ParticleInit {
+                pos: [r * dir[0], r * dir[1], r * dir[2]],
+                vel: [
+                    0.5 * sample_normal(&mut rng)?,
+                    0.5 * sample_normal(&mut rng)?,
+                    0.5 * sample_normal(&mut rng)?,
+                ],
+                mass: mh,
+                kind: ParticleKind::DarkMatter,
+                temp_k: 0.0,
+                lum: 0.0,
+            },
+        );
+        idx += 1;
+    }
+    recenter_com(&mut s);
+    Ok(s)
+}
+
+/// Generates a deterministic galaxy initial condition for the requested preset
+/// with explicit [`MorphologyOpts`].
 ///
 /// # Errors
 ///
@@ -975,9 +2075,12 @@ fn append_cartwheel_companion(
 #[expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
-    reason = "match dispatches to 7 preset generators with inline placement configs"
+    reason = "match dispatches across all 18 presets with inline placement configs"
 )]
-pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
+pub fn generate_galaxy_opts(
+    cfg: &GalaxyIcConfig,
+    opts: &MorphologyOpts,
+) -> Result<GalaxyState, McError> {
     if cfg.n_particles == 0 {
         return Err(McError::Rng("n_particles must be strictly positive".into()));
     }
@@ -1492,6 +2595,51 @@ pub fn generate_galaxy(cfg: &GalaxyIcConfig) -> Result<GalaxyState, McError> {
             )?;
             recenter_com(&mut s);
             s
+        }
+        GalaxyPreset::BarredSpiral | GalaxyPreset::Seyfert1 => {
+            generate_barred_spiral(cfg.n_particles, cfg.seed)?
+        }
+        GalaxyPreset::Elliptical => {
+            generate_elliptical(cfg.n_particles, cfg.seed, opts.ellipticity)?
+        }
+        GalaxyPreset::Lenticular => {
+            generate_lenticular(cfg.n_particles, cfg.seed, opts.dust_lane)?
+        }
+        GalaxyPreset::IrregularDwarf => {
+            generate_irregular_dwarf(cfg.n_particles, cfg.seed)?
+        }
+        GalaxyPreset::StarburstIrregular => {
+            generate_starburst(cfg.n_particles, cfg.seed)?
+        }
+        GalaxyPreset::PolarRing => generate_polar_ring(cfg.n_particles, cfg.seed)?,
+        GalaxyPreset::CentaurusA => {
+            generate_centaurus_a(cfg.n_particles, cfg.seed, opts.dust_lane)?
+        }
+        GalaxyPreset::Seyfert2 => {
+            let mut s = empty_state(cfg.n_particles);
+            append_spiral_with_model(
+                &mut s,
+                SpiralPlacement {
+                    n_total: cfg.n_particles,
+                    seed: cfg.seed,
+                    batch: 10,
+                    mass_scale: 1.0,
+                    incl_x: 0.0,
+                    incl_z: 0.0,
+                    offset: [0.0; 3],
+                    vel_off: [0.0; 3],
+                },
+                &SpiralModel::grand_design(),
+                split_spiral_counts(cfg.n_particles),
+                false,
+                true,
+            )?;
+            recenter_com(&mut s);
+            s
+        }
+        GalaxyPreset::Quasar => generate_elliptical(cfg.n_particles, cfg.seed, 0.16)?,
+        GalaxyPreset::LensedCluster => {
+            generate_lensed_cluster(cfg.n_particles, cfg.seed)?
         }
     };
     state.time = 0.0;

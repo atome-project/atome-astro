@@ -219,7 +219,7 @@ FlatTree build_tree(const std::vector<f64>& x, const std::vector<f64>& y,
 }
 
 struct VolrtBits {
-    uint64_t kappa, jr, sigma, tr0, nested;
+    uint64_t kappa, jr, sigma, tr0, nested, agn;
 };
 
 VolrtBits run_parity(const bool reversed_cta)
@@ -391,7 +391,10 @@ VolrtBits run_parity(const bool reversed_cta)
         ex, ey, ez, fwdx, fwdy, fwdz, rx, ry, rz, ux, uy, uz,
         half_w, half_h, max_dist, 1.0
     };
-    const f64 grid_f64[9] = {0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0};
+    const f64 grid_f64[15] = {
+        0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0,
+        1.0, 1.0, 1.0, 0.68, 1.00, 1.44
+    };
     const uint32_t grid_u32[6] = {gx, gy, gz, gx, gy, gz};
     std::vector<f64> or_(rpx, 0.0), og(rpx, 0.0), ob(rpx, 0.0);
     std::vector<f64> otr(rpx, 0.0), otg(rpx, 0.0), otb(rpx, 0.0);
@@ -439,6 +442,27 @@ VolrtBits run_parity(const bool reversed_cta)
         nested_sum += or_[i] + og[i] + ob[i];
     }
 
+    // Verify galaxy_volrt_agn_pass (Seyfert 2 cone + core + lensing arcs).
+    const f64 agn_f64[24] = {
+        1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 16.0,
+        14.0, 0.62, 8.5, 11.5, 0.58,
+        0.16, 0.95, 0.90, 1.00, 0.16, 0.28,
+        5.5, 0.7, 2.6, 18.0, 4.2
+    };
+    const f64 lens_f64[8] = {1.0, 5.4, 0.42, 0.24, 0.06, 0.0, 0.0, 0.0};
+    std::vector<f64> ar(rpx, 0.0), ag(rpx, 0.0), ab(rpx, 0.0);
+    atome_astro_shim::launch_permuted_1d(sched1, 1U, 256U, [&] {
+        galaxy_volrt_agn_pass(
+            cam_f64, agn_f64, lens_f64,
+            otr.data(), otg.data(), otb.data(),
+            ar.data(), ag.data(), ab.data(),
+            rw, rh, 0U, rh);
+    });
+    f64 agn_sum = 0.0;
+    for (uint32_t i = 0U; i < rpx; ++i) {
+        agn_sum += ar[i] + ag[i] + ab[i];
+    }
+
     f64 k_sum = 0.0, jr_sum = 0.0, sm_sum = 0.0;
     for (uint32_t i = 0U; i < nv; ++i) {
         k_sum  += static_cast<f64>(bits_to_f32_local(kappa[i]));
@@ -448,7 +472,7 @@ VolrtBits run_parity(const bool reversed_cta)
         sm_sum += s;
     }
     return {f64_to_bits(k_sum), f64_to_bits(jr_sum), f64_to_bits(sm_sum),
-            f64_to_bits(tr0), f64_to_bits(nested_sum)};
+            f64_to_bits(tr0), f64_to_bits(nested_sum), f64_to_bits(agn_sum)};
 }
 
 }  // namespace
@@ -458,7 +482,8 @@ int main()
     const VolrtBits asc = run_parity(false);
     const VolrtBits rev = run_parity(true);
     if (asc.kappa != rev.kappa || asc.jr != rev.jr || asc.sigma != rev.sigma
-        || asc.tr0 != rev.tr0 || asc.nested != rev.nested) {
+        || asc.tr0 != rev.tr0 || asc.nested != rev.nested
+        || asc.agn != rev.agn) {
         std::fprintf(stderr, "FAIL: VolRT CTA permutation mismatch\n");
         return 1;
     }
@@ -472,5 +497,7 @@ int main()
                 static_cast<unsigned long long>(asc.tr0));
     std::printf("GALAXY_VOLRT_CUDA_NESTED_BITS=0x%016llx\n",
                 static_cast<unsigned long long>(asc.nested));
+    std::printf("GALAXY_VOLRT_CUDA_AGN_BITS=0x%016llx\n",
+                static_cast<unsigned long long>(asc.agn));
     return 0;
 }

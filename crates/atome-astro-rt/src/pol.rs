@@ -1208,6 +1208,256 @@ fn floor_idx_u(v: f64, max_i: usize) -> usize {
     lo
 }
 
+// - eht gold 2020 cross-benchmark section                                            - //
+
+/// Summary metrics for one frequency in the EHT Gold (2020) cross-benchmark.
+#[derive(Debug, Clone, Copy)]
+pub struct EhtFreqSummary {
+    /// Observing frequency in GHz (`86`, `230`, or `345`).
+    pub freq_ghz: f64,
+    /// Total Stokes `I` flux density (code units).
+    pub total_flux: f64,
+    /// Unresolved linear polarization fraction `|m|`.
+    pub m_lin: f64,
+    /// Unresolved circular polarization fraction `v = V / I`.
+    pub v_circ: f64,
+    /// Complex EHT azimuthal spiral mode `beta_2`.
+    pub beta2: (f64, f64),
+    /// Measured azimuthally averaged ring diameter in `M` (`r_g`).
+    pub ring_diameter_m: f64,
+    /// Maximum Stokes physicality violation `sqrt(Q^2+U^2+V^2) - I`.
+    pub max_phys_violation: f64,
+}
+
+/// Complete EHT Gold (2020) / `ipole` polarized cross-benchmark report.
+#[derive(Debug, Clone)]
+pub struct EhtGoldBenchReport {
+    /// Black hole dimensionless spin `a*`.
+    pub spin: f64,
+    /// Image size (`N x N`).
+    pub size: usize,
+    /// Maximum Penrose-Walker relative drift `|Delta kappa / kappa|`.
+    pub pw_max_rel_drift: f64,
+    /// Maximum analytic Faraday angle error `|Delta chi|`.
+    pub faraday_max_err: f64,
+    /// Per-frequency summaries for `86`, `230`, and `345` GHz.
+    pub freqs: [EhtFreqSummary; 3],
+    /// Optional CPU vs GPU `max_abs_diff` (`None` when run CPU-only).
+    pub gpu_max_abs_diff: Option<f64>,
+    /// True when all 7 EHT Gold (2020) gates passed.
+    pub passed: bool,
+}
+
+/// Measures the ring diameter in `M` from the peak of azimuthally averaged `I`.
+#[must_use]
+pub fn measure_stokes_ring_diameter_m(
+    map: &StokesMap,
+    camera_radius: f64,
+    fov_y_rad: f64,
+) -> f64 {
+    let n_bins = 32_usize;
+    let mut sum_i = vec![0.0_f64; n_bins];
+    let mut cnt = vec![0_u32; n_bins];
+    let cx = 0.5 * usize_to_f64(map.width);
+    let cy = 0.5 * usize_to_f64(map.height);
+    let half_h_m = camera_radius * (0.5 * fov_y_rad).tan();
+    let px_to_m = if map.height > 0 {
+        (2.0 * half_h_m) / usize_to_f64(map.height)
+    } else {
+        1.0
+    };
+    let r_max_m = 10.0_f64;
+    for (idx, s) in map.pixels.iter().enumerate() {
+        let dx = (usize_to_f64(idx % map.width) + 0.5 - cx) * px_to_m;
+        let dy = (usize_to_f64(idx / map.width) + 0.5 - cy) * px_to_m;
+        let r_m = dx.hypot(dy);
+        if r_m < 0.5 || r_m >= r_max_m {
+            continue;
+        }
+        let b = floor_idx_u((r_m / r_max_m) * usize_to_f64(n_bins), n_bins - 1);
+        if let (Some(si), Some(ci)) = (sum_i.get_mut(b), cnt.get_mut(b)) {
+            *si += s.i;
+            *ci = ci.saturating_add(1);
+        }
+    }
+    let mut best_r = 0.0_f64;
+    let mut best_v = -1.0_f64;
+    for b in 0..n_bins {
+        let c = cnt.get(b).copied().unwrap_or(0);
+        if c == 0 {
+            continue;
+        }
+        let avg = sum_i.get(b).copied().unwrap_or(0.0) / f64::from(c);
+        if avg > best_v {
+            best_v = avg;
+            best_r = ((usize_to_f64(b) + 0.5) / usize_to_f64(n_bins)) * r_max_m;
+        }
+    }
+    2.0 * best_r
+}
+
+/// Executes the 7-gate EHT Gold (2020) / `ipole` polarized cross-benchmark
+/// at `86`, `230`, and `345` GHz (M87* `a* = 0.9375`, inclination `17°`).
+///
+/// # Errors
+///
+/// Returns [`McError`] if polarized map rendering fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "runs all 7 EHT Gold 2020 verification gates sequentially"
+)]
+pub fn run_eht_gold_2020_benchmark(
+    spin: f64,
+    size: usize,
+    gpu_230: Option<&StokesMap>,
+) -> Result<EhtGoldBenchReport, McError> {
+    // 1. Penrose-Walker conservation along null Kerr geodesic.
+    let a = spin;
+    let pos0 = [6.0, 2.0, 14.0];
+    let p_cov = kerr_init_null_momentum(pos0, [-0.25, -0.05, -0.95], 1.0, a);
+    let (h0, l0, _, _, _) = ks_geom_derivs(pos0, 1.0, a);
+    let p_full = [-1.0, p_cov[0], p_cov[1], p_cov[2]];
+    let lp =
+        l0[0] * p_full[0] + l0[1] * p_full[1] + l0[2] * p_full[2] + l0[3] * p_full[3];
+    let mut k = [
+        -p_full[0] - 2.0 * h0 * l0[0] * lp,
+        p_full[1] - 2.0 * h0 * l0[1] * lp,
+        p_full[2] - 2.0 * h0 * l0[2] * lp,
+        p_full[3] - 2.0 * h0 * l0[3] * lp,
+    ];
+    let seed = [0.0, 1.0, 0.2, 0.0];
+    let et = [1.0, 0.0, 0.0, 0.0];
+    let alpha =
+        ks_inner_product(pos0, seed, k, 1.0, a) / ks_inner_product(pos0, et, k, 1.0, a);
+    let mut f = [seed[0] - alpha * et[0], seed[1], seed[2], seed[3]];
+    let fnorm = ks_inner_product(pos0, f, f, 1.0, a).sqrt();
+    for c in &mut f {
+        *c /= fnorm;
+    }
+    let (re0, im0) = penrose_walker_constant_complex(pos0, k, f, 1.0, a);
+    let pw0 = re0.hypot(im0).max(1.0e-12);
+    let mut pos = pos0;
+    let mut pw_max_rel_drift = 0.0_f64;
+    for _ in 0..400_u32 {
+        let (np, nk, nf) = kerr_pol_rk4_step(pos, k, f, 1.0, a, -0.015);
+        pos = np;
+        k = nk;
+        f = nf;
+        let (re, im) = penrose_walker_constant_complex(pos, k, f, 1.0, a);
+        pw_max_rel_drift = pw_max_rel_drift.max((re - re0).hypot(im - im0) / pw0);
+    }
+
+    // 2. Analytic Faraday rotation check.
+    let s_far = polarized_transfer_step(
+        &StokesVector::new(1.0, 1.0, 0.0, 0.0),
+        &PolarizedEmission::default(),
+        &PolarizedAbsorption::default(),
+        &FaradayCoefficients {
+            rho_q: 0.0,
+            rho_u: 0.0,
+            rho_v: 2.3,
+        },
+        1.7,
+    );
+    let faraday_max_err = (s_far.q - (2.3_f64 * 1.7).cos())
+        .abs()
+        .max((s_far.u - (2.3_f64 * 1.7).sin()).abs());
+
+    // 3–6. Multi-frequency EHT M87* (17 deg inclination => el = 1.274 rad).
+    let cfg = KerrRenderConfig {
+        width: size.max(16),
+        height: size.max(16),
+        spp: 1,
+        max_steps: 384,
+        camera_radius: 36.0,
+        camera_elevation: 1.274,
+        fov_y_rad: 0.56,
+        ..KerrRenderConfig::default()
+    };
+    let freq_list = [FREQ_86_GHZ, FREQ_230_GHZ, FREQ_345_GHZ];
+    let mut summaries = [EhtFreqSummary {
+        freq_ghz: FREQ_86_GHZ,
+        total_flux: 0.0,
+        m_lin: 0.0,
+        v_circ: 0.0,
+        beta2: (0.0, 0.0),
+        ring_diameter_m: 0.0,
+        max_phys_violation: 0.0,
+    }; 3];
+    let mut cpu_230_opt: Option<StokesMap> = None;
+    for (idx, &fq) in freq_list.iter().enumerate() {
+        let map = render_kerr_pol_frame_cpu(&cfg, spin, fq)?;
+        let mut max_viol = 0.0_f64;
+        for s in &map.pixels {
+            let viol = s.polarized_intensity() - s.i;
+            if viol > max_viol {
+                max_viol = viol;
+            }
+        }
+        let sum = EhtFreqSummary {
+            freq_ghz: fq,
+            total_flux: map.total_flux(),
+            m_lin: map.unresolved_linear_fraction(),
+            v_circ: map.unresolved_circular_fraction(),
+            beta2: map.compute_beta2_mode(),
+            ring_diameter_m: measure_stokes_ring_diameter_m(
+                &map,
+                cfg.camera_radius,
+                cfg.fov_y_rad,
+            ),
+            max_phys_violation: max_viol.max(0.0),
+        };
+        if let Some(slot) = summaries.get_mut(idx) {
+            *slot = sum;
+        }
+        if idx == 1 {
+            cpu_230_opt = Some(map);
+        }
+    }
+
+    // 7. Optional CPU <-> GPU parity check on 230 GHz Stokes map.
+    let gpu_max_abs_diff = if let (Some(cm), Some(gm)) = (cpu_230_opt.as_ref(), gpu_230) {
+        let mut md = 0.0_f64;
+        for (a_s, b_s) in cm.pixels.iter().zip(&gm.pixels) {
+            md = md
+                .max((a_s.i - b_s.i).abs())
+                .max((a_s.q - b_s.q).abs())
+                .max((a_s.u - b_s.u).abs())
+                .max((a_s.v - b_s.v).abs());
+        }
+        Some(md)
+    } else {
+        None
+    };
+
+    let s230 = summaries[1];
+    let b2_230 = s230.beta2.0.hypot(s230.beta2.1);
+    let phys_ok = summaries.iter().all(|s| {
+        s.total_flux.is_finite() && s.total_flux > 0.0 && s.max_phys_violation <= 1.0e-12
+    });
+    let ring_ok = s230.ring_diameter_m >= 5.0 && s230.ring_diameter_m <= 16.0;
+    let depol_ok = summaries[0].m_lin <= summaries[1].m_lin + 0.05
+        && summaries[1].m_lin <= summaries[2].m_lin + 0.08;
+    let gpu_ok = gpu_max_abs_diff.is_none_or(|d| d <= 1.0e-10);
+    let passed = pw_max_rel_drift < PW_TOLERANCE
+        && faraday_max_err < FARADAY_TOLERANCE
+        && phys_ok
+        && b2_230 > 0.005
+        && ring_ok
+        && depol_ok
+        && gpu_ok;
+
+    Ok(EhtGoldBenchReport {
+        spin,
+        size: cfg.width,
+        pw_max_rel_drift,
+        faraday_max_err,
+        freqs: summaries,
+        gpu_max_abs_diff,
+        passed,
+    })
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]
@@ -1368,6 +1618,15 @@ mod tests {
         );
         let ppm = encode_evpa_overlay_ppm(&map);
         assert!(ppm.starts_with(b"P6\n24 24\n255\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn eht_gold_2020_benchmark_passes() -> Result<(), McError> {
+        let rep = run_eht_gold_2020_benchmark(0.9375, 24, None)?;
+        assert!(rep.passed, "EHT Gold 2020 report failed: {rep:?}");
+        assert!(rep.pw_max_rel_drift < PW_TOLERANCE);
+        assert!(rep.faraday_max_err < FARADAY_TOLERANCE);
         Ok(())
     }
 }

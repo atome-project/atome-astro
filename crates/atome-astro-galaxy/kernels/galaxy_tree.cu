@@ -134,6 +134,33 @@ astro_f64_to_bits(const f64 x)
 #endif
 
 
+#ifndef ATOME_ASTRO_CUDA_F32_BITS_DEFINED
+#define ATOME_ASTRO_CUDA_F32_BITS_DEFINED
+namespace atome_astro {
+
+[[nodiscard]] __device__ __forceinline__ f32
+astro_bits_to_f32(const uint32_t bits)
+{
+#ifdef __CUDACC__
+    return __uint_as_float(bits);
+#else
+    return __builtin_bit_cast(f32, bits);
+#endif
+}
+
+[[nodiscard]] __device__ __forceinline__ uint32_t
+astro_f32_to_bits(const f32 x)
+{
+#ifdef __CUDACC__
+    return __float_as_uint(x);
+#else
+    return __builtin_bit_cast(uint32_t, x);
+#endif
+}
+
+}  // namespace atome_astro
+#endif
+
 // - constants section                                                     - //
 
 #ifndef ATOME_ASTRO_CUDA_CONSTANTS_DEFINED
@@ -314,5 +341,188 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_tree_accel(
     ax[i]  = axi;
     ay[i]  = ayi;
     az[i]  = azi;
+    pot[i] = poti;
+}
+
+/*@
+  context_everywhere n > 0 && blockDim.x == 256;
+  requires \pointer(x_f32, n, read)
+        && \pointer(y_f32, n, read)
+        && \pointer(z_f32, n, read)
+        && \pointer(m_f32, n, read)
+        && \pointer(ax, n, write)
+        && \pointer(ay, n, write)
+        && \pointer(az, n, write)
+        && \pointer(pot, n, write)
+        && \pointer(node_left, 2*n-1, read)
+        && \pointer(node_skip, 2*n-1, read)
+        && \pointer(node_leaf_start, 2*n-1, read)
+        && \pointer(node_leaf_count, 2*n-1, read)
+        && \pointer(sorted_indices, n, read)
+        && \pointer(n_min_x, 2*n-1, read)
+        && \pointer(n_min_y, 2*n-1, read)
+        && \pointer(n_min_z, 2*n-1, read)
+        && \pointer(n_max_x, 2*n-1, read)
+        && \pointer(n_max_y, 2*n-1, read)
+        && \pointer(n_max_z, 2*n-1, read)
+        && \pointer(n_com_x, 2*n-1, read)
+        && \pointer(n_com_y, 2*n-1, read)
+        && \pointer(n_com_z, 2*n-1, read)
+        && \pointer(n_mass, 2*n-1, read)
+        && \pointer(q_xx, 2*n-1, read)
+        && \pointer(q_yy, 2*n-1, read)
+        && \pointer(q_xy, 2*n-1, read)
+        && \pointer(q_xz, 2*n-1, read)
+        && \pointer(q_yz, 2*n-1, read);
+  ensures mixed-precision f32-storage/f64-accum quadrupole Barnes-Hut gravity
+          writing disjoint slot i with zero races and zero stack frames;
+@*/
+extern "C" __global__
+__launch_bounds__(256, 2) void galaxy_tree_accel_quad_f32(
+    const atome_astro::uint32_t* __restrict__ x_f32,
+    const atome_astro::uint32_t* __restrict__ y_f32,
+    const atome_astro::uint32_t* __restrict__ z_f32,
+    const atome_astro::uint32_t* __restrict__ m_f32,
+    atome_astro::f64* __restrict__ ax,
+    atome_astro::f64* __restrict__ ay,
+    atome_astro::f64* __restrict__ az,
+    atome_astro::f64* __restrict__ pot,
+    const atome_astro::uint32_t* __restrict__ node_left,
+    const atome_astro::uint32_t* __restrict__ node_skip,
+    const atome_astro::uint32_t* __restrict__ node_leaf_start,
+    const atome_astro::uint32_t* __restrict__ node_leaf_count,
+    const atome_astro::uint32_t* __restrict__ sorted_indices,
+    const atome_astro::uint32_t* __restrict__ n_min_x,
+    const atome_astro::uint32_t* __restrict__ n_min_y,
+    const atome_astro::uint32_t* __restrict__ n_min_z,
+    const atome_astro::uint32_t* __restrict__ n_max_x,
+    const atome_astro::uint32_t* __restrict__ n_max_y,
+    const atome_astro::uint32_t* __restrict__ n_max_z,
+    const atome_astro::uint32_t* __restrict__ n_com_x,
+    const atome_astro::uint32_t* __restrict__ n_com_y,
+    const atome_astro::uint32_t* __restrict__ n_com_z,
+    const atome_astro::uint32_t* __restrict__ n_mass,
+    const atome_astro::uint32_t* __restrict__ q_xx,
+    const atome_astro::uint32_t* __restrict__ q_yy,
+    const atome_astro::uint32_t* __restrict__ q_xy,
+    const atome_astro::uint32_t* __restrict__ q_xz,
+    const atome_astro::uint32_t* __restrict__ q_yz,
+    const atome_astro::f64      g_const,
+    const atome_astro::f64      eps2,
+    const atome_astro::f64      theta,
+    const atome_astro::uint32_t n)
+{
+    using atome_astro::f64;
+    using atome_astro::uint32_t;
+    const uint32_t i = blockIdx.x * 256U + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const f64 xi = static_cast<f64>(
+        atome_astro::astro_bits_to_f32(atome_astro::ro_load(x_f32 + i)));
+    const f64 yi = static_cast<f64>(
+        atome_astro::astro_bits_to_f32(atome_astro::ro_load(y_f32 + i)));
+    const f64 zi = static_cast<f64>(
+        atome_astro::astro_bits_to_f32(atome_astro::ro_load(z_f32 + i)));
+    const f64 theta2 = theta * theta;
+    const bool force_exact = theta <= 0.0;
+
+    f64 axi = 0.0, ayi = 0.0, azi = 0.0, poti = 0.0;
+    uint32_t cur = 0U;
+    const uint32_t nn = 2U * n - 1U;
+
+    while (cur != atome_astro::kEmptyNode && cur < nn) {
+        const uint32_t lc = atome_astro::ro_load(node_leaf_count + cur);
+        const uint32_t skip = atome_astro::ro_load(node_skip + cur);
+        if (lc > 0U) {
+            const uint32_t st = atome_astro::ro_load(node_leaf_start + cur);
+            for (uint32_t k = 0U; k < lc; ++k) {
+                const uint32_t j =
+                    atome_astro::ro_load(sorted_indices + st + k);
+                if (j == i) {
+                    continue;
+                }
+                const f64 dx = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                    atome_astro::ro_load(x_f32 + j))) - xi;
+                const f64 dy = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                    atome_astro::ro_load(y_f32 + j))) - yi;
+                const f64 dz = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                    atome_astro::ro_load(z_f32 + j))) - zi;
+                const f64 mj = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                    atome_astro::ro_load(m_f32 + j)));
+                const f64 r2 = dx * dx + dy * dy + dz * dz + eps2;
+                const f64 inv_r = 1.0 / atome_astro::astro_sqrt(r2);
+                const f64 inv_r3 = inv_r * inv_r * inv_r;
+                const f64 gm = g_const * mj;
+                const f64 s = gm * inv_r3;
+                axi += s * dx;
+                ayi += s * dy;
+                azi += s * dz;
+                poti -= gm * inv_r;
+            }
+            cur = skip;
+            continue;
+        }
+        const f64 dx = static_cast<f64>(atome_astro::astro_bits_to_f32(
+            atome_astro::ro_load(n_com_x + cur))) - xi;
+        const f64 dy = static_cast<f64>(atome_astro::astro_bits_to_f32(
+            atome_astro::ro_load(n_com_y + cur))) - yi;
+        const f64 dz = static_cast<f64>(atome_astro::astro_bits_to_f32(
+            atome_astro::ro_load(n_com_z + cur))) - zi;
+        const f64 m = static_cast<f64>(atome_astro::astro_bits_to_f32(
+            atome_astro::ro_load(n_mass + cur)));
+        const f64 dist2 = dx * dx + dy * dy + dz * dz;
+        const f64 sx = static_cast<f64>(atome_astro::astro_bits_to_f32(
+            atome_astro::ro_load(n_max_x + cur)))
+            - static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(n_min_x + cur)));
+        const f64 sy = static_cast<f64>(atome_astro::astro_bits_to_f32(
+            atome_astro::ro_load(n_max_y + cur)))
+            - static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(n_min_y + cur)));
+        const f64 sz = static_cast<f64>(atome_astro::astro_bits_to_f32(
+            atome_astro::ro_load(n_max_z + cur)))
+            - static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(n_min_z + cur)));
+        const f64 size =
+            (sx > sy) ? ((sx > sz) ? sx : sz) : ((sy > sz) ? sy : sz);
+        const bool accept = !force_exact && dist2 > 0.0
+                            && size * size <= theta2 * dist2;
+        if (accept) {
+            const f64 qxx = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(q_xx + cur)));
+            const f64 qyy = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(q_yy + cur)));
+            const f64 qxy = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(q_xy + cur)));
+            const f64 qxz = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(q_xz + cur)));
+            const f64 qyz = static_cast<f64>(atome_astro::astro_bits_to_f32(
+                atome_astro::ro_load(q_yz + cur)));
+            const f64 qzz = -(qxx + qyy);
+            const f64 qx = qxx * dx + qxy * dy + qxz * dz;
+            const f64 qy = qxy * dx + qyy * dy + qyz * dz;
+            const f64 qz = qxz * dx + qyz * dy + qzz * dz;
+            const f64 sq = dx * qx + dy * qy + dz * qz;
+            const f64 r2 = dist2 + eps2;
+            const f64 inv_r = 1.0 / atome_astro::astro_sqrt(r2);
+            const f64 inv_r2 = inv_r * inv_r;
+            const f64 inv_r3 = inv_r2 * inv_r;
+            const f64 inv_r5 = inv_r3 * inv_r2;
+            const f64 inv_r7 = inv_r5 * inv_r2;
+            const f64 s = g_const * (m * inv_r3 + 2.5 * sq * inv_r7);
+            const f64 gq5 = g_const * inv_r5;
+            axi += s * dx - gq5 * qx;
+            ayi += s * dy - gq5 * qy;
+            azi += s * dz - gq5 * qz;
+            poti -= g_const * (m * inv_r + 0.5 * sq * inv_r5);
+            cur = skip;
+        } else {
+            cur = atome_astro::ro_load(node_left + cur);
+        }
+    }
+    ax[i] = axi;
+    ay[i] = ayi;
+    az[i] = azi;
     pot[i] = poti;
 }

@@ -279,7 +279,7 @@ f64 canonical_reduce(const std::vector<f64>& v)
 }
 
 struct ParityBits {
-    uint64_t ax, rho, h, fx, du, u;
+    uint64_t ax, q_ax, rho, h, fx, du, u;
 };
 
 ParityBits run_parity(const bool reversed_cta)
@@ -335,6 +335,63 @@ ParityBits run_parity(const bool reversed_cta)
             tree.leaf_start.data(), tree.leaf_count.data(),
             tree.sorted_indices.data(), 1.0, 0.01, 0.5, n);
     });
+
+    // Mixed-precision f32-storage/f64-accum quadrupole gravity check.
+    auto to_f32_bits = [](const std::vector<f64>& v) {
+        std::vector<uint32_t> o(v.size());
+        for (std::size_t k = 0U; k < v.size(); ++k) {
+            o[k] = atome_astro::astro_f32_to_bits(static_cast<float>(v[k]));
+        }
+        return o;
+    };
+    const uint32_t nn = tree.n_nodes;
+    std::vector<f64> qxx_d(nn, 0.0), qyy_d(nn, 0.0);
+    std::vector<f64> qxy_d(nn, 0.0), qxz_d(nn, 0.0), qyz_d(nn, 0.0);
+    for (int u = static_cast<int>(nn) - 1; u >= 0; --u) {
+        const auto ui = static_cast<uint32_t>(u);
+        if (tree.leaf_count[ui] > 0U) { continue; }
+        const uint32_t ch[2] = {tree.left[ui], tree.right[ui]};
+        for (int ci = 0; ci < 2; ++ci) {
+            const uint32_t c = ch[ci];
+            const f64 cm = tree.mass[c];
+            const f64 dx = tree.com_x[c] - tree.com_x[ui];
+            const f64 dy = tree.com_y[c] - tree.com_y[ui];
+            const f64 dz = tree.com_z[c] - tree.com_z[ui];
+            const f64 d2 = dx * dx + dy * dy + dz * dz;
+            qxx_d[ui] += qxx_d[c] + cm * (3.0 * dx * dx - d2);
+            qyy_d[ui] += qyy_d[c] + cm * (3.0 * dy * dy - d2);
+            qxy_d[ui] += qxy_d[c] + 3.0 * cm * dx * dy;
+            qxz_d[ui] += qxz_d[c] + 3.0 * cm * dx * dz;
+            qyz_d[ui] += qyz_d[c] + 3.0 * cm * dy * dz;
+        }
+    }
+    const auto x32 = to_f32_bits(x), y32 = to_f32_bits(y);
+    const auto z32 = to_f32_bits(z), m32 = to_f32_bits(mass);
+    const auto mn32x = to_f32_bits(tree.min_x), mn32y = to_f32_bits(tree.min_y);
+    const auto mn32z = to_f32_bits(tree.min_z);
+    const auto mx32x = to_f32_bits(tree.max_x), mx32y = to_f32_bits(tree.max_y);
+    const auto mx32z = to_f32_bits(tree.max_z);
+    const auto cm32x = to_f32_bits(tree.com_x), cm32y = to_f32_bits(tree.com_y);
+    const auto cm32z = to_f32_bits(tree.com_z), nm32 = to_f32_bits(tree.mass);
+    const auto qxx32 = to_f32_bits(qxx_d), qyy32 = to_f32_bits(qyy_d);
+    const auto qxy32 = to_f32_bits(qxy_d), qxz32 = to_f32_bits(qxz_d);
+    const auto qyz32 = to_f32_bits(qyz_d);
+    std::vector<f64> qax(n, 0.0), qay(n, 0.0), qaz(n, 0.0), qpot(n, 0.0);
+    atome_astro_shim::launch_permuted_1d(sched, n_blks, 256U, [&] {
+        galaxy_tree_accel_quad_f32(
+            x32.data(), y32.data(), z32.data(), m32.data(),
+            qax.data(), qay.data(), qaz.data(), qpot.data(),
+            tree.left.data(), tree.skip_index.data(),
+            tree.leaf_start.data(), tree.leaf_count.data(),
+            tree.sorted_indices.data(),
+            mn32x.data(), mn32y.data(), mn32z.data(),
+            mx32x.data(), mx32y.data(), mx32z.data(),
+            cm32x.data(), cm32y.data(), cm32z.data(), nm32.data(),
+            qxx32.data(), qyy32.data(), qxy32.data(),
+            qxz32.data(), qyz32.data(),
+            1.0, 0.01, 0.65, n);
+    });
+    const uint64_t qax_b = f64_to_bits(canonical_reduce(qax));
 
     std::vector<uint32_t> gas_idx(n), p2g(n);
     std::iota(gas_idx.begin(), gas_idx.end(), 0U);
@@ -415,7 +472,7 @@ ParityBits run_parity(const bool reversed_cta)
             p2g.data(), u_int.data(), du.data(), 0.005, n, n);
     });
 
-    return {ax_b, rho_b, h_b, fx_b, du_b, u_b};
+    return {ax_b, qax_b, rho_b, h_b, fx_b, du_b, u_b};
 }
 
 }  // namespace
@@ -424,13 +481,16 @@ int main()
 {
     const ParityBits asc = run_parity(false);
     const ParityBits rev = run_parity(true);
-    if (asc.ax != rev.ax || asc.rho != rev.rho || asc.h != rev.h
-        || asc.fx != rev.fx || asc.du != rev.du || asc.u != rev.u) {
+    if (asc.ax != rev.ax || asc.q_ax != rev.q_ax || asc.rho != rev.rho
+        || asc.h != rev.h || asc.fx != rev.fx || asc.du != rev.du
+        || asc.u != rev.u) {
         std::fprintf(stderr, "FAIL: LBVH+SPH CTA permutation mismatch\n");
         return 1;
     }
     std::printf("GALAXY_TREE_CUDA_AX_BITS=0x%016llx\n",
                 static_cast<unsigned long long>(asc.ax));
+    std::printf("GALAXY_TREE_CUDA_QUAD_AX_BITS=0x%016llx\n",
+                static_cast<unsigned long long>(asc.q_ax));
     std::printf("GALAXY_SPH_CUDA_RHO_BITS=0x%016llx\n",
                 static_cast<unsigned long long>(asc.rho));
     std::printf("GALAXY_SPH_CUDA_H_BITS=0x%016llx\n",

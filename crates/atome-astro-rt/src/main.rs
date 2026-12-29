@@ -90,6 +90,7 @@ enum Mode {
     KerrGrmhd,
     KerrPol,
     KerrPolParity,
+    KerrPolEhtBench,
     Bench,
 }
 
@@ -230,6 +231,7 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "kerr-grmhd" => Mode::KerrGrmhd,
                 "kerr-pol" => Mode::KerrPol,
                 "kerr-pol-parity" => Mode::KerrPolParity,
+                "kerr-pol-eht-bench" => Mode::KerrPolEhtBench,
                 "bench" => Mode::Bench,
                 _ => return Err(format!("unknown mode '{val}'")),
             };
@@ -539,6 +541,7 @@ fn print_usage() {
 struct GpuCtx {
     rt: atome_mc_cuda::driver::CudaRuntime,
     renderer: atome_astro_rt::gpu::GpuRenderer,
+    postproc: atome_astro_rt::gpu::GpuPostProc,
 }
 
 #[cfg(feature = "cuda")]
@@ -555,12 +558,18 @@ fn init_gpu_ctx(enabled: bool) -> Result<Option<GpuCtx>, String> {
     let cache = atome_mc_cuda::driver::PtxDiskCache::from_env_or_temp("atome_astro_cli");
     let renderer = atome_astro_rt::gpu::GpuRenderer::new(&rt, &cache)
         .map_err(|e| format!("failed to build GPU renderer: {e}"))?;
+    let postproc = atome_astro_rt::gpu::GpuPostProc::new(&rt, &cache)
+        .map_err(|e| format!("failed to build GPU postproc: {e}"))?;
     println!(
         "ASTRO_GPU_DEVICE={} ({})",
         rt.info.name,
         rt.info.arch.sm_tag()
     );
-    Ok(Some(GpuCtx { rt, renderer }))
+    Ok(Some(GpuCtx {
+        rt,
+        renderer,
+        postproc,
+    }))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -917,6 +926,7 @@ fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
         | Mode::KerrConvergence
         | Mode::KerrParity
         | Mode::KerrPolParity
+        | Mode::KerrPolEhtBench
         | Mode::Bench => ToneMapMode::AcesFilmic,
     })
 }
@@ -924,6 +934,35 @@ fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
 fn encode_display_ppm(frame: &FrameBuffer, bloom: bool, mode: ToneMapMode) -> Vec<u8> {
     let strength = if bloom { DEFAULT_BLOOM_STRENGTH } else { 0.0 };
     encode_ppm_p6_with_mode(frame, strength, mode)
+}
+
+fn encode_display_ppm_with_backend(
+    frame: &FrameBuffer,
+    bloom: bool,
+    mode: ToneMapMode,
+    gpu_ctx: Option<&GpuCtx>,
+) -> Vec<u8> {
+    #[cfg(feature = "cuda")]
+    if let Some(ctx) = gpu_ctx
+        && frame.width.saturating_mul(frame.height) <= 25_000_000
+    {
+        let strength = if bloom { DEFAULT_BLOOM_STRENGTH } else { 0.0 };
+        let mut hdr = HdrImage::zeros(frame.width, frame.height);
+        for (dst, src) in hdr.rgb_f32.iter_mut().zip(&frame.rgb) {
+            *dst = [f64_to_f32(src[0]), f64_to_f32(src[1]), f64_to_f32(src[2])];
+        }
+        if let Ok(rgb_u8) = ctx
+            .postproc
+            .encode_hdr_rgb_u8(&ctx.rt, &hdr, strength, mode)
+        {
+            let mut out =
+                format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+            out.extend_from_slice(&rgb_u8);
+            return out;
+        }
+    }
+    let _ = gpu_ctx;
+    encode_display_ppm(frame, bloom, mode)
 }
 
 fn make_render_cfg(opts: &CliOptions, spp: u32, frame_index: u64) -> RenderConfig {
@@ -1068,7 +1107,12 @@ fn run_hero(
     let cfg = make_render_cfg(opts, opts.spp, 0);
     let has_gpu = gpu_ctx.is_some();
     let t0 = Instant::now();
-    let frame = render_with_backend(&cfg, medium, opts, gpu_ctx)?;
+    #[cfg_attr(
+        not(feature = "cuda"),
+        allow(unused_mut, reason = "mutably borrowed only under cuda feature")
+    )]
+    let mut gpu_ctx = gpu_ctx;
+    let frame = render_with_backend(&cfg, medium, opts, gpu_ctx.as_deref_mut())?;
     let elapsed_s = t0.elapsed().as_secs_f64();
     let rays = f64::from(u32::try_from(cfg.width).unwrap_or(1))
         * f64::from(u32::try_from(cfg.height).unwrap_or(1))
@@ -1078,7 +1122,12 @@ fn run_hero(
     } else {
         0.0
     };
-    let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
+    let ppm = encode_display_ppm_with_backend(
+        &frame,
+        opts.bloom,
+        active_tonemap(opts),
+        gpu_ctx.as_deref(),
+    );
     let sha = sha256_hex(&ppm);
     let red_bits = frame.red_channel_sum.to_bits();
     println!(
@@ -1334,6 +1383,7 @@ fn render_kerr_tile_with_backend(
     tile_height: usize,
 ) -> Result<FrameBuffer, String> {
     #[cfg(feature = "cuda")]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut gpu_ctx = gpu_ctx;
     #[cfg(feature = "cuda")]
     if let Some(ctx) = gpu_ctx.as_deref_mut() {
@@ -1745,7 +1795,12 @@ fn run_kerr_live(
         let red_bits = frame.red_channel_sum.to_bits();
         let mut primary_sha = String::new();
         for (ti, &tm) in tonemaps.iter().enumerate() {
-            let ppm = encode_display_ppm(&frame, opts.bloom, tm);
+            let ppm = encode_display_ppm_with_backend(
+                &frame,
+                opts.bloom,
+                tm,
+                gpu_ctx.as_deref(),
+            );
             let sha = sha256_hex(&ppm);
             if ti == 0 {
                 primary_sha.clone_from(&sha);
@@ -2130,8 +2185,13 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
     let max_steps = opts.max_steps.max(512);
     let cfg = make_kerr_cfg(opts, max_steps);
     let t0 = Instant::now();
+    #[cfg_attr(
+        not(feature = "cuda"),
+        allow(unused_mut, reason = "mutably borrowed only under cuda feature")
+    )]
+    let mut gpu_ctx = gpu_ctx;
     #[cfg(feature = "cuda")]
-    let frame = if let Some(ctx) = gpu_ctx {
+    let frame = if let Some(ctx) = gpu_ctx.as_deref_mut() {
         ctx.renderer
             .render_kerr_grmhd_frame(&cfg, &grid, &ctx.rt)
             .map_err(|e| e.to_string())?
@@ -2139,13 +2199,10 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
         render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?
     };
     #[cfg(not(feature = "cuda"))]
-    let frame = {
-        let _ = gpu_ctx;
-        render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?
-    };
+    let frame = { render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())? };
     let dt = t0.elapsed().as_secs_f64();
     let tm = active_tonemap(opts);
-    let ppm = encode_display_ppm(&frame, opts.bloom, tm);
+    let ppm = encode_display_ppm_with_backend(&frame, opts.bloom, tm, gpu_ctx.as_deref());
     let sha = sha256_hex(&ppm);
     let red_bits = frame.red_channel_sum.to_bits();
     let src_tag = if opts.grmhd_grid.is_some() {
@@ -2268,6 +2325,125 @@ fn run_kerr_pol(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), S
         }];
         write_results_manifest(&dir.join("manifest.txt"), &entries)
             .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::too_many_lines,
+    clippy::needless_pass_by_value,
+    reason = "CLI prints EHT Gold 2020 polarized cross-benchmark report"
+)]
+fn run_kerr_pol_eht_bench(
+    opts: &CliOptions,
+    gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), String> {
+    let size = if opts.width_set {
+        opts.width.max(16)
+    } else {
+        48
+    };
+    let spin = if (opts.spin - 0.998).abs() < 1.0e-6 {
+        0.9375
+    } else {
+        opts.spin
+    };
+    #[cfg(feature = "cuda")]
+    let gpu_map = if let Some(ctx) = gpu_ctx {
+        let cache = atome_mc_cuda::driver::PtxDiskCache::from_env_or_temp(
+            "atome_astro_eht_bench",
+        );
+        let pol = atome_astro_rt::gpu::GpuKerrPolSolver::new(&ctx.rt, &cache)
+            .map_err(|e| e.to_string())?;
+        let cfg = KerrRenderConfig {
+            width: size,
+            height: size,
+            spp: 1,
+            max_steps: 384,
+            camera_radius: 36.0,
+            camera_elevation: 1.274,
+            fov_y_rad: 0.56,
+            ..KerrRenderConfig::default()
+        };
+        Some(
+            pol.render_kerr_pol_frame(&ctx.rt, &cfg, spin, FREQ_230_GHZ)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let gpu_map: Option<atome_astro_rt::pol::StokesMap> = {
+        let _ = gpu_ctx;
+        None
+    };
+
+    let rep =
+        atome_astro_rt::pol::run_eht_gold_2020_benchmark(spin, size, gpu_map.as_ref())
+            .map_err(|e| e.to_string())?;
+    for f in &rep.freqs {
+        println!(
+            "EHT_GOLD freq={:.0}GHz flux={:.4e} m_lin={:.5} v_circ={:.5} \
+             beta2=({:.4},{:.4}) d_ring={:.2}M max_viol={:.2e}",
+            f.freq_ghz,
+            f.total_flux,
+            f.m_lin,
+            f.v_circ,
+            f.beta2.0,
+            f.beta2.1,
+            f.ring_diameter_m,
+            f.max_phys_violation
+        );
+    }
+    println!(
+        "EHT_GOLD_SUMMARY spin={:.4} size={} pw_drift={:.3e} faraday_err={:.3e} \
+         gpu_diff={:?} status={}",
+        rep.spin,
+        rep.size,
+        rep.pw_max_rel_drift,
+        rep.faraday_max_err,
+        rep.gpu_max_abs_diff,
+        if rep.passed { "PASS" } else { "FAIL" }
+    );
+    if let Some(dir) = &opts.out_dir {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let gpu_json = rep
+            .gpu_max_abs_diff
+            .map_or_else(|| "null".to_owned(), |d| format!("{d:.6e}"));
+        let json = format!(
+            "{{\n  \"spin\": {:.4},\n  \"size\": {},\n  \"pw_max_rel_drift\": {:.6e},\n  \
+             \"faraday_max_err\": {:.6e},\n  \"gpu_max_abs_diff\": {gpu_json},\n  \
+             \"passed\": {},\n  \"freqs\": [\n    \
+             {{\"freq_ghz\":86,\"flux\":{:.6e},\"m_lin\":{:.6},\"v_circ\":{:.6},\
+             \"d_ring_m\":{:.3}}},\n    \
+             {{\"freq_ghz\":230,\"flux\":{:.6e},\"m_lin\":{:.6},\"v_circ\":{:.6},\
+             \"d_ring_m\":{:.3}}},\n    \
+             {{\"freq_ghz\":345,\"flux\":{:.6e},\"m_lin\":{:.6},\"v_circ\":{:.6},\
+             \"d_ring_m\":{:.3}}}\n  ]\n}}\n",
+            rep.spin,
+            rep.size,
+            rep.pw_max_rel_drift,
+            rep.faraday_max_err,
+            rep.passed,
+            rep.freqs[0].total_flux,
+            rep.freqs[0].m_lin,
+            rep.freqs[0].v_circ,
+            rep.freqs[0].ring_diameter_m,
+            rep.freqs[1].total_flux,
+            rep.freqs[1].m_lin,
+            rep.freqs[1].v_circ,
+            rep.freqs[1].ring_diameter_m,
+            rep.freqs[2].total_flux,
+            rep.freqs[2].m_lin,
+            rep.freqs[2].v_circ,
+            rep.freqs[2].ring_diameter_m,
+        );
+        fs::write(dir.join("eht_gold_2020_bench.json"), json)
+            .map_err(|e| e.to_string())?;
+    }
+    if !rep.passed {
+        return Err("EHT Gold (2020) polarized cross-benchmark failed".into());
     }
     Ok(())
 }
@@ -2895,6 +3071,7 @@ fn main() -> ExitCode {
             run_kerr_pol_parity();
             Ok(())
         }
+        Mode::KerrPolEhtBench => run_kerr_pol_eht_bench(&opts, gpu_ctx.as_mut()),
         Mode::Bench => run_bh_bench(&opts, &medium, gpu_ctx.as_mut()),
     };
     match res {

@@ -14,7 +14,53 @@ use atome_mc_kernel::error::McError;
 use atome_mc_kernel::rng::{CounterRng, SplitMix64};
 
 use crate::lbvh::{EMPTY, FlatLbvH};
-use crate::types::{GalaxyState, GasState, ParticleKind, SphParams};
+use crate::types::{GalaxyState, GasState, ParticleKind, SphEos, SphParams};
+
+/// Evaluates pressure and sound speed for any pluggable [`SphEos`].
+///
+/// The [`SphEos::IdealGas`] arm reproduces the original `galaxy_sph.cu`
+/// arithmetic exactly (`0`-ULP preserved across all 6 SPH parity digests).
+#[inline]
+#[must_use]
+pub fn eval_eos_pressure_cs(eos: SphEos, gamma: f64, rho: f64, u_int: f64) -> (f64, f64) {
+    let r = rho.max(0.0);
+    let u = u_int.max(0.0);
+    match eos {
+        SphEos::IdealGas => {
+            let gm1 = gamma - 1.0;
+            let p = gm1 * r * u;
+            let cs = (gamma * gm1 * u).max(0.0).sqrt();
+            (p, cs)
+        }
+        SphEos::Polytrope { k_poly, gamma_poly } => {
+            let p = (k_poly * r.powf(gamma_poly)).max(0.0);
+            let cs = if r > 0.0 {
+                (gamma_poly * p / r).max(0.0).sqrt()
+            } else {
+                0.0
+            };
+            (p, cs)
+        }
+        SphEos::Tillotson {
+            rho0,
+            a_bulk,
+            b_bulk,
+            a_lin,
+            b_lin,
+            e0,
+        } => {
+            let eta = r / rho0.max(1.0e-30);
+            let mu = eta - 1.0;
+            let e_scale = (e0 * eta * eta).max(1.0e-30);
+            let g_eff = a_lin + b_lin / (u / e_scale + 1.0);
+            let p = (g_eff * r * u + a_bulk * mu + b_bulk * mu * mu).max(0.0);
+            let cs = (a_bulk / rho0.max(1.0e-30) + (gamma - 1.0) * u)
+                .max(0.0)
+                .sqrt();
+            (p, cs)
+        }
+    }
+}
 
 // - constants section                                                                - //
 
@@ -373,9 +419,9 @@ pub fn compute_sph_density_h(
         let inv_rho = if rho > 0.0 { 1.0 / rho } else { 0.0 };
         let div_v = div_v_sum * inv_rho;
         let curl_mag = (cx * cx + cy * cy + cz * cz).sqrt() * inv_rho;
-        let cs = (gamma * gamma_m1 * u_i).sqrt();
+        let (p_i, cs) = eval_eos_pressure_cs(params.eos, gamma, rho, u_i);
+        let _ = gamma_m1;
         let f_i = balsara_factor(div_v, curl_mag, cs, h);
-        let p_i = gamma_m1 * rho * u_i;
         (rho, h, div_v, curl_mag, f_i, p_i, cs)
     };
 

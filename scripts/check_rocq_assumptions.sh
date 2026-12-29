@@ -50,6 +50,13 @@ REAL_THEOREMS=(
   "L1_Astro_KerrPol ks_null_vector_self_orthogonal"
   "L1_Astro_KerrPol faraday_rotation_preserves_linear_pol"
   "L1_Astro_KerrPol faraday_rotation_preserves_stokes_physical"
+  "L1_Astro_V032 quadrupole_symmetric_and_traceless"
+  "L1_Astro_V032 quadrupole_sum_traceless"
+  "L1_Astro_V032 doppler_factor_positive"
+  "L1_Astro_V032 doppler_approaching_exceeds_receding"
+  "L1_Astro_V032 periodic_min_image_norm_bound"
+  "L1_Astro_V032 sph_ideal_pressure_nonneg"
+  "L1_Astro_V032 sph_polytrope_pressure_nonneg"
 )
 
 TMP_V="$(mktemp /tmp/astro_assumptions_XXXXXX.v)"

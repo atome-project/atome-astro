@@ -187,6 +187,7 @@ opgraph:
 		rs_out="$$(cargo run -q -p atome-astro-galaxy --bin atome-galaxy -- --mode lbvh-sph-parity)"; \
 		echo "$$rs_out"; \
 		for pair in "GALAXY_TREE_CUDA_AX_BITS:GALAXY_TREE_CPU_AX_BITS" \
+		            "GALAXY_TREE_CUDA_QUAD_AX_BITS:GALAXY_TREE_CPU_QUAD_AX_BITS" \
 		            "GALAXY_SPH_CUDA_RHO_BITS:GALAXY_SPH_CPU_RHO_BITS" \
 		            "GALAXY_SPH_CUDA_H_BITS:GALAXY_SPH_CPU_H_BITS" \
 		            "GALAXY_SPH_CUDA_FX_BITS:GALAXY_SPH_CPU_FX_BITS" \
@@ -197,7 +198,7 @@ opgraph:
 			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
 			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
 		done; \
-		echo "PASS: 0-ULP LBVH+SPH parity (6/6 keys bit-identical)"
+		echo "PASS: 0-ULP LBVH+SPH parity (7/7 keys bit-identical)"
 	@echo "==> Compiling C++20 GPU LBVH build host-emulation parity binary"
 	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-galaxy/kernels \
 		opgraph/cpp/galaxy_lbvh_build_emulation_test.cpp \
@@ -232,13 +233,14 @@ opgraph:
 		            "GALAXY_VOLRT_CUDA_JR_BITS:GALAXY_VOLRT_CPU_JR_BITS" \
 		            "GALAXY_VOLRT_CUDA_SIGMA_BITS:GALAXY_VOLRT_CPU_SIGMA_BITS" \
 		            "GALAXY_VOLRT_CUDA_TR0_BITS:GALAXY_VOLRT_CPU_TR0_BITS" \
-		            "GALAXY_VOLRT_CUDA_NESTED_BITS:GALAXY_VOLRT_CPU_NESTED_BITS"; do \
+		            "GALAXY_VOLRT_CUDA_NESTED_BITS:GALAXY_VOLRT_CPU_NESTED_BITS" \
+		            "GALAXY_VOLRT_CUDA_AGN_BITS:GALAXY_VOLRT_CPU_AGN_BITS"; do \
 			ck="$${pair%%:*}"; rk="$${pair##*:}"; \
 			cv="$$(printf '%s\n' "$$cu_out" | awk -F= -v k="$$ck" '$$1==k{print $$2}')"; \
 			rv="$$(printf '%s\n' "$$rs_out" | awk -F= -v k="$$rk" '$$1==k{print $$2}')"; \
 			test -n "$$cv" && test "$$cv" = "$$rv" || { echo "FAIL: $$ck=$$cv != $$rk=$$rv" >&2; exit 1; }; \
 		done; \
-		echo "PASS: 0-ULP VolRT parity (5/5 keys bit-identical)"
+		echo "PASS: 0-ULP VolRT parity (6/6 keys bit-identical)"
 	@echo "==> Compiling C++20 Kerr-Schild RK4 host-emulation parity binary"
 	$(CXX) $(CXXFLAGS_STRICT) -Iopgraph/cpp -Icrates/atome-astro-rt/kernels \
 		-I../atome-mc/crates/atome-mc-cuda/kernels \

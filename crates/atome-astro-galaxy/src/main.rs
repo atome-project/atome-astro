@@ -17,10 +17,13 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
+use atome_astro_galaxy::agn::{AgnParams, StrongLensParams};
+use atome_astro_galaxy::diagnostics::compute_morphology_diagnostics;
 use atome_astro_galaxy::gravity::compute_conservation;
 use atome_astro_galaxy::hubble::{render_galaxy_hubble_hdr, render_galaxy_hubble_tile};
 use atome_astro_galaxy::ic::{
-    GalaxyIcConfig, GalaxyPreset, generate_galaxy, generate_parity_cluster,
+    GalaxyIcConfig, GalaxyPreset, MorphologyOpts, generate_galaxy, generate_galaxy_opts,
+    generate_parity_cluster,
 };
 use atome_astro_galaxy::integrator::{
     advance_steps_with_gas, init_gas_state, initialize_accel, simulate_steps,
@@ -30,7 +33,7 @@ use atome_astro_galaxy::render::GalaxyCamera;
 use atome_astro_galaxy::types::{
     ConservationReport, GalaxyState, GasState, SimParams, SolverKind, SphParams,
 };
-use atome_astro_galaxy::volrt::VolRtGridPreset;
+use atome_astro_galaxy::volrt::{VolRtGridPreset, VolRtStyle};
 use atome_astro_rt::ppm::{
     HdrImage, ManifestEntry, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance,
     write_hdr_downsampled_preview_ppm_graded, write_hdr_downsampled_preview_ppm_mode,
@@ -90,6 +93,17 @@ enum Mode {
     Antennae,
     Sombrero,
     Cartwheel,
+    BarredSpiral,
+    Elliptical,
+    Lenticular,
+    Irregular,
+    Starburst,
+    PolarRing,
+    CentaurusA,
+    Seyfert1,
+    Seyfert2,
+    Quasar,
+    LensedCluster,
     Hero,
     Imax,
     MergerImax,
@@ -97,6 +111,7 @@ enum Mode {
     Snapshot,
     Bench,
     Regrade,
+    HydroValidate,
 }
 
 impl Mode {
@@ -112,6 +127,17 @@ impl Mode {
             Self::Antennae => "antennae",
             Self::Sombrero => "sombrero",
             Self::Cartwheel => "cartwheel",
+            Self::BarredSpiral => "barred_spiral",
+            Self::Elliptical => "elliptical",
+            Self::Lenticular => "lenticular",
+            Self::Irregular => "irregular",
+            Self::Starburst => "starburst",
+            Self::PolarRing => "polar_ring",
+            Self::CentaurusA => "centaurus_a",
+            Self::Seyfert1 => "seyfert1",
+            Self::Seyfert2 => "seyfert2",
+            Self::Quasar => "quasar",
+            Self::LensedCluster => "lensed_cluster",
             Self::Hero => "galaxy_hero",
             Self::Imax => "galaxy_imax",
             Self::MergerImax => "merger_imax",
@@ -119,6 +145,7 @@ impl Mode {
             Self::Snapshot => "snapshot",
             Self::Bench => "bench",
             Self::Regrade => "regrade",
+            Self::HydroValidate => "hydro-validate",
         }
     }
 
@@ -129,6 +156,17 @@ impl Mode {
             Self::Antennae => GalaxyPreset::AntennaeMerger,
             Self::Sombrero => GalaxyPreset::SombreroEdgeOn,
             Self::Cartwheel => GalaxyPreset::CartwheelRing,
+            Self::BarredSpiral => GalaxyPreset::BarredSpiral,
+            Self::Elliptical => GalaxyPreset::Elliptical,
+            Self::Lenticular => GalaxyPreset::Lenticular,
+            Self::Irregular => GalaxyPreset::IrregularDwarf,
+            Self::Starburst => GalaxyPreset::StarburstIrregular,
+            Self::PolarRing => GalaxyPreset::PolarRing,
+            Self::CentaurusA => GalaxyPreset::CentaurusA,
+            Self::Seyfert1 => GalaxyPreset::Seyfert1,
+            Self::Seyfert2 => GalaxyPreset::Seyfert2,
+            Self::Quasar => GalaxyPreset::Quasar,
+            Self::LensedCluster => GalaxyPreset::LensedCluster,
             Self::Plummer => GalaxyPreset::PlummerSphere,
             Self::Parity
             | Self::LbvhSphParity
@@ -139,7 +177,8 @@ impl Mode {
             | Self::Imax
             | Self::Snapshot
             | Self::Bench
-            | Self::Regrade => GalaxyPreset::IsolatedSpiral,
+            | Self::Regrade
+            | Self::HydroValidate => GalaxyPreset::IsolatedSpiral,
         }
     }
 
@@ -150,11 +189,23 @@ impl Mode {
             | Self::LbvhBuildParity
             | Self::VolrtParity
             | Self::Bench
-            | Self::Regrade => PARITY_DEFAULT_STEPS,
+            | Self::Regrade
+            | Self::HydroValidate => PARITY_DEFAULT_STEPS,
             Self::Snapshot => 0,
             Self::Spiral
             | Self::GrandDesign
             | Self::Sombrero
+            | Self::BarredSpiral
+            | Self::Elliptical
+            | Self::Lenticular
+            | Self::Irregular
+            | Self::Starburst
+            | Self::PolarRing
+            | Self::CentaurusA
+            | Self::Seyfert1
+            | Self::Seyfert2
+            | Self::Quasar
+            | Self::LensedCluster
             | Self::Hero
             | Self::Imax
             | Self::Plummer => 120,
@@ -223,6 +274,10 @@ struct CliOptions {
     bloom_explicit: bool,
     tonemap: ToneMapMode,
     volrt_preset: Option<VolRtGridPreset>,
+    ellipticity: f64,
+    dust_lane: bool,
+    agn_type: Option<String>,
+    radio_loud: bool,
     layers: LayerFlags,
     exec: ExecFlags,
     seed: Option<u64>,
@@ -263,6 +318,10 @@ impl Default for CliOptions {
             bloom_explicit: false,
             tonemap: ToneMapMode::LuptonAsinh,
             volrt_preset: None,
+            ellipticity: 0.35,
+            dust_lane: true,
+            agn_type: None,
+            radio_loud: true,
             layers: LayerFlags {
                 show_dm: cam.show_dark_matter,
                 no_bg: false,
@@ -335,6 +394,17 @@ fn parse_mode(val: &str) -> Result<Mode, String> {
         "antennae" => Ok(Mode::Antennae),
         "sombrero" => Ok(Mode::Sombrero),
         "cartwheel" => Ok(Mode::Cartwheel),
+        "barred-spiral" => Ok(Mode::BarredSpiral),
+        "elliptical" => Ok(Mode::Elliptical),
+        "lenticular" => Ok(Mode::Lenticular),
+        "irregular" => Ok(Mode::Irregular),
+        "starburst" => Ok(Mode::Starburst),
+        "polar-ring" => Ok(Mode::PolarRing),
+        "centaurus-a" => Ok(Mode::CentaurusA),
+        "seyfert1" => Ok(Mode::Seyfert1),
+        "seyfert2" => Ok(Mode::Seyfert2),
+        "quasar" => Ok(Mode::Quasar),
+        "lensed-cluster" => Ok(Mode::LensedCluster),
         "hero" => Ok(Mode::Hero),
         "imax" => Ok(Mode::Imax),
         "merger-imax" => Ok(Mode::MergerImax),
@@ -342,11 +412,14 @@ fn parse_mode(val: &str) -> Result<Mode, String> {
         "snapshot" => Ok(Mode::Snapshot),
         "bench" => Ok(Mode::Bench),
         "regrade" => Ok(Mode::Regrade),
+        "hydro-validate" => Ok(Mode::HydroValidate),
         _ => Err(format!(
             "unknown --mode '{val}' (expected \
              parity|lbvh-sph-parity|volrt-parity|spiral|merger|grand-design|\
-             antennae|sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|\
-             bench|regrade)"
+             antennae|sombrero|cartwheel|barred-spiral|elliptical|lenticular|\
+             irregular|starburst|polar-ring|centaurus-a|seyfert1|seyfert2|\
+             quasar|lensed-cluster|hero|imax|merger-imax|plummer|snapshot|\
+             bench|regrade|hydro-validate)"
         )),
     }
 }
@@ -479,6 +552,16 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                     }
                 });
             }
+            "--ellipticity" => {
+                opts.ellipticity = parse_f64(&next_arg(args, &mut i, flag)?, flag)?;
+            }
+            "--dust-lane" => opts.dust_lane = true,
+            "--no-dust-lane" => opts.dust_lane = false,
+            "--agn-type" => {
+                opts.agn_type = Some(next_arg(args, &mut i, flag)?);
+            }
+            "--radio-loud" => opts.radio_loud = true,
+            "--radio-quiet" => opts.radio_loud = false,
             "--gpu" => opts.exec.gpu = true,
             "--resume" => opts.exec.resume = true,
             "--seed" => opts.seed = Some(parse_u64_seed(&next_arg(args, &mut i, flag)?)?),
@@ -611,6 +694,138 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
             }
             opts.hii_scale = 1.15;
         }
+        Mode::BarredSpiral => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 32.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.28;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.68;
+            }
+            opts.hii_scale = 1.1;
+        }
+        Mode::Elliptical => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 26.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.45;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.64;
+            }
+            opts.hii_scale = 0.0;
+        }
+        Mode::Lenticular => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 28.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.22;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.60;
+            }
+            opts.hii_scale = 0.0;
+        }
+        Mode::Irregular => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 22.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.15;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.68;
+            }
+            opts.hii_scale = 1.65;
+        }
+        Mode::Starburst => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 26.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.14;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.68;
+            }
+            opts.hii_scale = 1.85;
+        }
+        Mode::PolarRing => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 27.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.35;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.66;
+            }
+            opts.hii_scale = 1.15;
+        }
+        Mode::CentaurusA => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 29.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.18;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.68;
+            }
+            opts.hii_scale = 0.25;
+        }
+        Mode::Seyfert1 => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 31.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.22;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.68;
+            }
+            opts.hii_scale = 1.15;
+        }
+        Mode::Seyfert2 => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 28.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.18;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.68;
+            }
+            opts.hii_scale = 1.0;
+        }
+        Mode::Quasar => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 33.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 0.45;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.72;
+            }
+            opts.hii_scale = 0.3;
+        }
+        Mode::LensedCluster => {
+            if !opts.cam_dist_set {
+                opts.cam_dist = 36.0;
+            }
+            if !opts.cam_el_set {
+                opts.cam_el = 1.35;
+            }
+            if !opts.fov_set {
+                opts.fov = 0.72;
+            }
+            opts.hii_scale = 0.0;
+        }
         Mode::Parity
         | Mode::LbvhSphParity
         | Mode::LbvhBuildParity
@@ -619,7 +834,8 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         | Mode::Plummer
         | Mode::Snapshot
         | Mode::Bench
-        | Mode::Regrade => {}
+        | Mode::Regrade
+        | Mode::HydroValidate => {}
     }
     if opts.layers.imax {
         apply_imax_overrides(opts);
@@ -688,6 +904,20 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
     if opts.sharpen < 0.0 || opts.sharpen > 3.0 {
         return Err("--sharpen must lie in [0.0, 3.0]".into());
     }
+    if opts.ellipticity < 0.0 || opts.ellipticity > 0.7 {
+        return Err("--ellipticity must lie in [0.0, 0.7]".into());
+    }
+    if let Some(ref raw) = opts.agn_type
+        && !matches!(
+            raw.as_str(),
+            "none" | "seyfert1" | "seyfert2" | "quasar" | "starburst" | "centaurus-a"
+        )
+    {
+        return Err(format!(
+            "unknown --agn-type '{raw}' \
+             (expected none|seyfert1|seyfert2|quasar|starburst|centaurus-a)"
+        ));
+    }
     if opts.layers.regrade_all && opts.mode != Mode::Regrade {
         return Err("--tonemap all is only valid with --mode regrade".into());
     }
@@ -700,12 +930,17 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
 /// Returns concise CLI usage documentation.
 fn usage_text() -> &'static str {
     "Usage: atome-galaxy [--mode parity|spiral|merger|grand-design|antennae|\
-     sombrero|cartwheel|hero|imax|merger-imax|plummer|snapshot|bench|regrade]\n\
+     sombrero|cartwheel|barred-spiral|elliptical|lenticular|irregular|starburst|\
+     polar-ring|centaurus-a|seyfert1|seyfert2|quasar|lensed-cluster|hero|imax|\
+     merger-imax|plummer|snapshot|bench|regrade|hydro-validate]\n\
      \x20 [--particles N] [--steps N] [--dt F] [--softening F] [--theta F]\n\
      \x20 [--solver direct|tree|lbvh|sph] [--frames N] [--width N] [--height N]\n\
      \x20 [--tile-height N] [--tonemap asinh|aces|jwst|bw|orange|all] [--dual-tonemap]\n\
      \x20 [--save-hdr] [--in-hdr PATH] [--imax]\n\
      \x20 [--volrt] [--volrt-preset tiny|medium|standard|high]\n\
+     \x20 [--ellipticity F] [--dust-lane|--no-dust-lane]\n\
+     \x20 [--agn-type none|seyfert1|seyfert2|quasar|starburst|centaurus-a]\n\
+     \x20 [--radio-loud|--radio-quiet]\n\
      \x20 [--cam-dist F] [--cam-el F] [--cam-az F] [--fov F] [--exposure F]\n\
      \x20 [--show-dm] [--no-bg] [--bloom] [--telescope] [--sharpen F]\n\
      \x20 [--gpu] [--resume] [--seed HEX|DEC] [--out-dir DIR]"
@@ -1011,14 +1246,22 @@ struct VisualContext<'a> {
 /// leaving `SphParams::default()` untouched for parity and benchmark suites.
 fn sph_params_for_mode(mode: Mode) -> SphParams {
     match mode {
-        Mode::Sombrero => SphParams {
+        Mode::Sombrero | Mode::Lenticular | Mode::CentaurusA => SphParams {
             h_min: 0.12,
             t_min: 1.0e-4,
             t_warm: 6.0e-4,
             t_cool: 0.25,
             ..SphParams::default()
         },
-        Mode::Antennae | Mode::GrandDesign | Mode::Cartwheel => SphParams {
+        Mode::Antennae
+        | Mode::GrandDesign
+        | Mode::Cartwheel
+        | Mode::BarredSpiral
+        | Mode::Irregular
+        | Mode::Starburst
+        | Mode::PolarRing
+        | Mode::Seyfert1
+        | Mode::Seyfert2 => SphParams {
             h_min: 0.10,
             t_min: 1.0e-3,
             t_warm: 4.0e-3,
@@ -1030,22 +1273,77 @@ fn sph_params_for_mode(mode: Mode) -> SphParams {
         | Mode::VolrtParity
         | Mode::Spiral
         | Mode::Merger
+        | Mode::Elliptical
+        | Mode::Quasar
+        | Mode::LensedCluster
         | Mode::Hero
         | Mode::Imax
         | Mode::MergerImax
         | Mode::Plummer
         | Mode::Snapshot
         | Mode::Bench
-        | Mode::Regrade => SphParams::default(),
+        | Mode::Regrade
+        | Mode::HydroValidate => SphParams::default(),
     }
+}
+
+/// Selects physical [`VolRtStyle`] and optional AGN/strong-lensing overlays.
+fn style_and_overlays(
+    opts: &CliOptions,
+) -> (VolRtStyle, Option<AgnParams>, Option<StrongLensParams>) {
+    let style = match opts.mode {
+        Mode::Sombrero => VolRtStyle::sombrero(),
+        Mode::Elliptical
+        | Mode::Lenticular
+        | Mode::CentaurusA
+        | Mode::Quasar
+        | Mode::LensedCluster => VolRtStyle::smooth_spheroid(),
+        Mode::Starburst | Mode::Irregular | Mode::Antennae => VolRtStyle::starburst(),
+        _ => VolRtStyle::default(),
+    };
+    let agn = if let Some(ref raw) = opts.agn_type {
+        match raw.as_str() {
+            "seyfert1" => Some(AgnParams::seyfert1()),
+            "seyfert2" => Some(AgnParams::seyfert2()),
+            "quasar" => Some(AgnParams::quasar(opts.radio_loud)),
+            "starburst" => Some(AgnParams::starburst_superwind()),
+            "centaurus-a" => Some(AgnParams::centaurus_a()),
+            _ => None,
+        }
+    } else {
+        match opts.mode {
+            Mode::Starburst => Some(AgnParams::starburst_superwind()),
+            Mode::CentaurusA => Some(AgnParams::centaurus_a()),
+            Mode::Seyfert1 => Some(AgnParams::seyfert1()),
+            Mode::Seyfert2 => Some(AgnParams::seyfert2()),
+            Mode::Quasar => Some(AgnParams::quasar(opts.radio_loud)),
+            _ => None,
+        }
+    };
+    let lens = if opts.mode == Mode::LensedCluster {
+        Some(StrongLensParams::cluster())
+    } else {
+        None
+    };
+    (style, agn, lens)
 }
 
 /// Initializes gas internal energy matching the target galaxy mode's ISM phase.
 fn init_gas_for_mode(state: &GalaxyState, mode: Mode) -> GasState {
     let mut gas = init_gas_state(state);
     match mode {
-        Mode::Sombrero => gas.u_int.fill(4.0e-4),
-        Mode::Antennae | Mode::GrandDesign | Mode::Cartwheel => {
+        Mode::Sombrero | Mode::Lenticular | Mode::CentaurusA => {
+            gas.u_int.fill(4.0e-4);
+        }
+        Mode::Antennae
+        | Mode::GrandDesign
+        | Mode::Cartwheel
+        | Mode::BarredSpiral
+        | Mode::Irregular
+        | Mode::Starburst
+        | Mode::PolarRing
+        | Mode::Seyfert1
+        | Mode::Seyfert2 => {
             gas.u_int.fill(2.5e-3);
         }
         _ => {}
@@ -1195,6 +1493,7 @@ fn render_and_record_frame(
         let hdr = if opts.layers.volrt {
             let preset = resolve_volrt_preset(opts);
             let tree = prepare_volrt_inputs(state, gas)?;
+            let (style, agn, lens) = style_and_overlays(opts);
             render_volrt_full_frame(
                 state,
                 gas,
@@ -1202,6 +1501,9 @@ fn render_and_record_frame(
                 &cam,
                 ctx.seed,
                 preset,
+                style,
+                agn.as_ref(),
+                lens.as_ref(),
                 gpu_session,
             )?
         } else {
@@ -1290,6 +1592,10 @@ fn render_and_record_frame(
 }
 
 /// Dispatches a full `VolRT` frame on GPU when available, else CPU.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "passes style, AGN, lensing, and optional GPU session cleanly"
+)]
 fn render_volrt_full_frame(
     state: &GalaxyState,
     gas: &GasState,
@@ -1297,6 +1603,9 @@ fn render_volrt_full_frame(
     cam: &GalaxyCamera,
     seed: u64,
     preset: VolRtGridPreset,
+    style: VolRtStyle,
+    agn: Option<&AgnParams>,
+    lens: Option<&StrongLensParams>,
     gpu_session: &mut Option<GpuVisualSession>,
 ) -> Result<HdrImage, String> {
     #[cfg(feature = "cuda")]
@@ -1312,7 +1621,9 @@ fn render_volrt_full_frame(
             )
             .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
         let (img, ren_ms) = scene
-            .render_tile(&gpu.rt, renderer, state, gas, cam, 0, cam.height, seed)
+            .render_tile_styled(
+                &gpu.rt, renderer, state, gas, cam, 0, cam.height, seed, style, agn, lens,
+            )
             .map_err(|e| format!("GPU VolRT render failed: {e}"))?;
         out_line(&format!(
             "VOLRT_GPU preset={preset:?} voxels={} deposit_ms={:.2} \
@@ -1327,8 +1638,8 @@ fn render_volrt_full_frame(
             .map_err(|e| format!("VolRT grid alloc failed: {e}"))?;
     atome_astro_galaxy::volrt::deposit_particles_to_grid(state, gas, tree, &mut grid)
         .map_err(|e| format!("VolRT deposit failed: {e}"))?;
-    Ok(atome_astro_galaxy::volrt::render_volrt_hdr(
-        &grid, state, gas, cam, seed,
+    Ok(atome_astro_galaxy::volrt::render_volrt_tile_styled(
+        &grid, state, gas, cam, 0, cam.height, seed, style, agn, lens,
     ))
 }
 
@@ -1365,8 +1676,13 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
         n_particles: n,
         seed,
     };
-    let mut state =
-        generate_galaxy(&cfg).map_err(|e| format!("generate_galaxy failed: {e}"))?;
+    let morph_opts = MorphologyOpts {
+        ellipticity: opts.ellipticity,
+        dust_lane: opts.dust_lane,
+        radio_loud: opts.radio_loud,
+    };
+    let mut state = generate_galaxy_opts(&cfg, &morph_opts)
+        .map_err(|e| format!("generate_galaxy failed: {e}"))?;
     let mut gas = init_gas_for_mode(&state, opts.mode);
     let mut gpu_session = if opts.exec.gpu {
         let sess = GpuVisualSession::new(&state, &params, solver)?;
@@ -1440,6 +1756,12 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
 
     write_results_manifest(&ctx.out_dir.join("manifest.txt"), &entries)
         .map_err(|e| format!("write manifest failed: {e}"))?;
+    let diag = compute_morphology_diagnostics(opts.mode.preset(), &state, &gas, None);
+    out_line(&diag.summary_line());
+    let _ = fs::write(
+        ctx.out_dir.join("morphology_diagnostics.json"),
+        diag.to_json(),
+    );
     let backend = if gpu_session.is_some() {
         "cuda"
     } else {
@@ -1584,11 +1906,20 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("create out_dir '{}' failed: {e}", out_dir.display()))?;
 
-    let mut state = generate_galaxy(&GalaxyIcConfig {
-        preset: opts.mode.preset(),
-        n_particles: n,
-        seed,
-    })
+    let morph_opts = MorphologyOpts {
+        ellipticity: opts.ellipticity,
+        dust_lane: opts.dust_lane,
+        radio_loud: opts.radio_loud,
+    };
+    let (style, agn, lens) = style_and_overlays(opts);
+    let mut state = generate_galaxy_opts(
+        &GalaxyIcConfig {
+            preset: opts.mode.preset(),
+            n_particles: n,
+            seed,
+        },
+        &morph_opts,
+    )
     .map_err(|e| format!("generate_galaxy failed: {e}"))?;
     let mut gas = init_gas_for_mode(&state, opts.mode);
     let sph_params = sph_params_for_mode(opts.mode);
@@ -1712,8 +2043,17 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         }
         let t0 = Instant::now();
         let tile = if let Some(ref g) = cpu_volrt_grid {
-            atome_astro_galaxy::volrt::render_volrt_tile(
-                g, &state, &gas, &cam, row_start, th, seed,
+            atome_astro_galaxy::volrt::render_volrt_tile_styled(
+                g,
+                &state,
+                &gas,
+                &cam,
+                row_start,
+                th,
+                seed,
+                style,
+                agn.as_ref(),
+                lens.as_ref(),
             )
         } else {
             #[cfg(feature = "cuda")]
@@ -1722,8 +2062,18 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                 && let Some(renderer) = gpu.volrt_renderer.as_ref()
             {
                 let (im, _ms) = sc
-                    .render_tile(
-                        &gpu.rt, renderer, &state, &gas, &cam, row_start, th, seed,
+                    .render_tile_styled(
+                        &gpu.rt,
+                        renderer,
+                        &state,
+                        &gas,
+                        &cam,
+                        row_start,
+                        th,
+                        seed,
+                        style,
+                        agn.as_ref(),
+                        lens.as_ref(),
                     )
                     .map_err(|e| format!("GPU VolRT tile failed: {e}"))?;
                 im
@@ -1861,6 +2211,14 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
     }
     write_results_manifest(&out_dir.join("manifest.txt"), &entries)
         .map_err(|e| format!("write manifest failed: {e}"))?;
+    let diag = compute_morphology_diagnostics(
+        opts.mode.preset(),
+        &state,
+        &gas,
+        cpu_volrt_grid.as_ref(),
+    );
+    out_line(&diag.summary_line());
+    let _ = fs::write(out_dir.join("morphology_diagnostics.json"), diag.to_json());
     Ok(())
 }
 
@@ -1883,6 +2241,12 @@ fn run_lbvh_sph_parity() -> Result<(), String> {
     tree.compute_accel(&mut state, 1.0, 0.01, 0.5);
     let tree_ax_sum = canonical_reduce_f64(&state.ax)
         .map_err(|e| format!("reduce tree ax failed: {e}"))?;
+    let compact_q = atome_astro_galaxy::lbvh::CompactQuadLbvh::from_flat_lbvh(&tree);
+    let compact_p = atome_astro_galaxy::lbvh::CompactParticlesF32::from_state(&state);
+    let (qax, _qay, _qaz, _qpot, _qopen) =
+        compact_q.eval_gravity_quad_f32(&compact_p, 1.0, 0.01, 0.65);
+    let tree_quad_ax_sum = canonical_reduce_f64(&qax)
+        .map_err(|e| format!("reduce tree quad ax failed: {e}"))?;
 
     let mut gas = GasState::zeros(n);
     gas.u_int.fill(0.1);
@@ -1917,6 +2281,10 @@ fn run_lbvh_sph_parity() -> Result<(), String> {
     out_line(&format!(
         "GALAXY_TREE_CPU_AX_BITS=0x{:016x}",
         tree_ax_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_TREE_CPU_QUAD_AX_BITS=0x{:016x}",
+        tree_quad_ax_sum.to_bits()
     ));
     out_line(&format!(
         "GALAXY_SPH_CPU_RHO_BITS=0x{:016x}",
@@ -2090,7 +2458,7 @@ fn run_volrt_parity() -> Result<(), String> {
         show_background: false,
         hii_scale: 1.0,
     };
-    let (nr, _nt) = atome_astro_galaxy::volrt::render_volrt_tile_raw(
+    let (nr, nt) = atome_astro_galaxy::volrt::render_volrt_tile_raw(
         &nested,
         &ncam,
         0,
@@ -2100,6 +2468,36 @@ fn run_volrt_parity() -> Result<(), String> {
     let mut nested_sum = 0.0_f64;
     for px in &nr {
         nested_sum += px[0] + px[1] + px[2];
+    }
+
+    let agn_u: [f64; 24] = [
+        1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 16.0, 14.0, 0.62, 8.5, 11.5, 0.58, 0.16, 0.95,
+        0.90, 1.00, 0.16, 0.28, 5.5, 0.7, 2.6, 18.0, 4.2,
+    ];
+    let lens_u: [f64; 8] = [1.0, 5.4, 0.42, 0.24, 0.06, 0.0, 0.0, 0.0];
+    let basis = atome_astro_galaxy::volrt::volrt_camera_basis(&ncam);
+    let mut agn_sum = 0.0_f64;
+    for ly in 0..6_usize {
+        for lx in 0..8_usize {
+            let dir = atome_astro_galaxy::volrt::volrt_ray_dir(&basis, lx, ly, 8, 6);
+            let tau = nt.get(ly * 8 + lx).copied().unwrap_or([0.0; 3]);
+            let a_rgb = atome_astro_galaxy::agn::eval_agn_ray_packed(
+                &agn_u,
+                basis.eye,
+                dir,
+                basis.max_dist,
+                tau,
+            );
+            let l_rgb = atome_astro_galaxy::agn::eval_strong_lens_arcs(
+                &lens_u,
+                basis.eye,
+                dir,
+                basis.right,
+                basis.up,
+                basis.fwd,
+            );
+            agn_sum += a_rgb[0] + l_rgb[0] + a_rgb[1] + l_rgb[1] + a_rgb[2] + l_rgb[2];
+        }
     }
 
     out_line(&format!(
@@ -2121,6 +2519,10 @@ fn run_volrt_parity() -> Result<(), String> {
     out_line(&format!(
         "GALAXY_VOLRT_CPU_NESTED_BITS=0x{:016x}",
         nested_sum.to_bits()
+    ));
+    out_line(&format!(
+        "GALAXY_VOLRT_CPU_AGN_BITS=0x{:016x}",
+        agn_sum.to_bits()
     ));
     Ok(())
 }
@@ -2261,6 +2663,36 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
                 force_ms: 0.0,
                 cool_ms: 0.0,
                 throughput: 1_000.0 / (w / st).max(1.0e-6),
+                unit: "steps/s",
+            },
+        );
+        // Mixed-precision f32/f64 quadrupole benchmark (theta = 0.65).
+        let t_q = Instant::now();
+        let mut q_open = 0_u64;
+        for _ in 0..steps {
+            let cq = atome_astro_galaxy::lbvh::CompactQuadLbvh::from_flat_lbvh(&tree);
+            let cp = atome_astro_galaxy::lbvh::CompactParticlesF32::from_state(&s);
+            let (_ax, _ay, _az, _pot, op) =
+                cq.eval_gravity_quad_f32(&cp, params.g_const, eps2, 0.65);
+            q_open += op;
+        }
+        let qw = t_q.elapsed().as_secs_f64() * 1_000.0;
+        let _ = q_open;
+        record(
+            &mut rows,
+            GalBenchRow {
+                name: "lbvh_quad_f32_gravity",
+                backend: "cpu",
+                n_particles: n,
+                steps,
+                wall_ms: qw,
+                ms_per_step: qw / st,
+                lbvh_ms: 0.0,
+                grav_ms: qw / st,
+                dens_ms: 0.0,
+                force_ms: 0.0,
+                cool_ms: 0.0,
+                throughput: 1_000.0 / (qw / st).max(1.0e-6),
                 unit: "steps/s",
             },
         );
@@ -2504,6 +2936,43 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
                 &mut rows,
                 GalBenchRow {
                     name: "lbvh_gravity",
+                    backend: "gpu",
+                    n_particles: n,
+                    steps,
+                    wall_ms: tim.total_ms,
+                    ms_per_step: tim.total_ms / st,
+                    lbvh_ms: tim.lbvh_build_ms / st,
+                    grav_ms: tim.gravity_ms / st,
+                    dens_ms: 0.0,
+                    force_ms: 0.0,
+                    cool_ms: 0.0,
+                    throughput: 1_000.0 / (tim.total_ms / st).max(1.0e-6),
+                    unit: "steps/s",
+                },
+            );
+        }
+        let quad_params = SimParams {
+            theta: 0.65,
+            ..params
+        };
+        let q_vram_mib = f64::from(
+            u32::try_from(atome_astro_galaxy::lbvh::CompactQuadLbvh::vram_bytes_for_n(
+                2_000_000,
+            ))
+            .unwrap_or(0),
+        ) / (1_024.0 * 1_024.0);
+        out_line(&format!("QUAD_VRAM_2M_MIB={q_vram_mib:.1}"));
+        for &n in &[4_096_usize, 16_384_usize, 65_536_usize] {
+            let steps = 5_u32;
+            let mut s = make_spiral(n)?;
+            let tim = runner
+                .step_lbvh_quad_f32_n_timed(&rt, &mut s, &quad_params, steps, true)
+                .map_err(|e| e.to_string())?;
+            let st = f64::from(steps);
+            record(
+                &mut rows,
+                GalBenchRow {
+                    name: "lbvh_quad_f32_gravity",
                     backend: "gpu",
                     n_particles: n,
                     steps,
@@ -2919,6 +3388,65 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs periodic-box 3D Sod (< 2.5%) and Sedov-Taylor (< 3%) hydro gates.
+fn run_hydro_validate_mode(opts: &CliOptions) -> Result<(), String> {
+    use atome_astro_galaxy::periodic_hydro::{
+        run_periodic_sedov_3d_gate, run_periodic_sod_3d_gate,
+    };
+    let sod = run_periodic_sod_3d_gate();
+    out_line(&format!(
+        "HYDRO_SOD n={} steps={} t={:.4} l1_rho={:.5} l1_p={:.5} status={}",
+        sod.n_particles,
+        sod.steps,
+        sod.t_end,
+        sod.l1_rho,
+        sod.l1_pressure,
+        if sod.passed { "PASS" } else { "FAIL" }
+    ));
+    let sedov = run_periodic_sedov_3d_gate(20);
+    out_line(&format!(
+        "HYDRO_SEDOV n={} r1={:.4}(ex={:.4}) r2={:.4}(ex={:.4}) exp={:.4} \
+         dE={:.3e} status={}",
+        sedov.n_particles,
+        sedov.r1_meas,
+        sedov.r1_exact,
+        sedov.r2_meas,
+        sedov.r2_exact,
+        sedov.exponent,
+        sedov.rel_energy_err,
+        if sedov.passed { "PASS" } else { "FAIL" }
+    ));
+    if let Some(dir) = &opts.out_dir {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let json = format!(
+            "{{\n  \"sod\": {{\"n\":{},\"steps\":{},\"t\":{:.5},\"l1_rho\":{:.6},\
+             \"l1_p\":{:.6},\"passed\":{}}},\n  \
+             \"sedov\": {{\"n\":{},\"r1\":{:.6},\"r1_exact\":{:.6},\"r2\":{:.6},\
+             \"r2_exact\":{:.6},\"exponent\":{:.6},\"rel_energy_err\":{:.6e},\
+             \"passed\":{}}}\n}}\n",
+            sod.n_particles,
+            sod.steps,
+            sod.t_end,
+            sod.l1_rho,
+            sod.l1_pressure,
+            sod.passed,
+            sedov.n_particles,
+            sedov.r1_meas,
+            sedov.r1_exact,
+            sedov.r2_meas,
+            sedov.r2_exact,
+            sedov.exponent,
+            sedov.rel_energy_err,
+            sedov.passed,
+        );
+        fs::write(dir.join("hydro_validation.json"), json).map_err(|e| e.to_string())?;
+    }
+    if !sod.passed || !sedov.passed {
+        return Err("periodic hydro validation gate failed".into());
+    }
+    Ok(())
+}
+
 /// Binary entry point returning structured exit codes.
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -2936,6 +3464,7 @@ fn main() -> ExitCode {
         Mode::VolrtParity => run_volrt_parity(),
         Mode::Bench => run_galaxy_bench_mode(&opts),
         Mode::Regrade => run_regrade_mode(&opts),
+        Mode::HydroValidate => run_hydro_validate_mode(&opts),
         Mode::Imax | Mode::MergerImax => run_imax_mode(&opts),
         Mode::Spiral
         | Mode::Merger
@@ -2943,6 +3472,17 @@ fn main() -> ExitCode {
         | Mode::Antennae
         | Mode::Sombrero
         | Mode::Cartwheel
+        | Mode::BarredSpiral
+        | Mode::Elliptical
+        | Mode::Lenticular
+        | Mode::Irregular
+        | Mode::Starburst
+        | Mode::PolarRing
+        | Mode::CentaurusA
+        | Mode::Seyfert1
+        | Mode::Seyfert2
+        | Mode::Quasar
+        | Mode::LensedCluster
         | Mode::Hero
         | Mode::Plummer
         | Mode::Snapshot => {
@@ -3171,6 +3711,48 @@ mod tests {
 
         // Parity mode preserves untouched SphParams::default().
         assert_eq!(sph_params_for_mode(Mode::Parity), SphParams::default());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_all_11_new_galaxy_catalog_modes_and_flags() -> Result<(), String> {
+        let modes = [
+            ("barred-spiral", Mode::BarredSpiral),
+            ("elliptical", Mode::Elliptical),
+            ("lenticular", Mode::Lenticular),
+            ("irregular", Mode::Irregular),
+            ("starburst", Mode::Starburst),
+            ("polar-ring", Mode::PolarRing),
+            ("centaurus-a", Mode::CentaurusA),
+            ("seyfert1", Mode::Seyfert1),
+            ("seyfert2", Mode::Seyfert2),
+            ("quasar", Mode::Quasar),
+            ("lensed-cluster", Mode::LensedCluster),
+        ];
+        for (name, expected) in modes {
+            let opts = parse_args(&args(&["--mode", name]))?;
+            assert_eq!(opts.mode, expected);
+        }
+        let custom = parse_args(&args(&[
+            "--mode",
+            "quasar",
+            "--ellipticity",
+            "0.5",
+            "--no-dust-lane",
+            "--agn-type",
+            "seyfert2",
+            "--radio-quiet",
+        ]))?;
+        assert!((custom.ellipticity - 0.5).abs() < 1.0e-12);
+        assert!(!custom.dust_lane);
+        assert_eq!(custom.agn_type.as_deref(), Some("seyfert2"));
+        assert!(!custom.radio_loud);
+        assert!(
+            parse_args(&args(&["--mode", "elliptical", "--ellipticity", "0.9"])).is_err()
+        );
+        assert!(
+            parse_args(&args(&["--mode", "quasar", "--agn-type", "invalid"])).is_err()
+        );
         Ok(())
     }
 

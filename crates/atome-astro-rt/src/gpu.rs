@@ -117,7 +117,7 @@ pub const GRRT_KERR_INIT_RAYS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     ],
 };
 
-/// Static [`KernelDescriptor`] matching `grrt_kerr_step` (33 parameters).
+/// Static [`KernelDescriptor`] matching `grrt_kerr_step` (22 parameters).
 #[rustfmt::skip]
 pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     module: "grrt_kerr",
@@ -133,7 +133,7 @@ pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
         MutF64, MutF64, MutF64,
         ConstU64, MutU64, U64,
         MutU8, MutU8, MutU32,
-        F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64, F64,
+        ConstF64,
         U32, U32,
     ],
 };
@@ -531,6 +531,7 @@ mod live {
         rays: RayDeviceBuffers,
         sc: CompactScratch,
         accum: AccumBuffers,
+        d_kerr_scene: CudaSlice<f64>,
         d_red_norm: CudaSlice<f64>,
         reduce_ws: GpuReduceWorkspace,
         host_kept: [u32; 1],
@@ -578,9 +579,7 @@ mod live {
         stride: u64,
     }
 
-    struct KerrStepChunkArgs<'a> {
-        medium: &'a KerrDiskCorona,
-        r_cam: f64,
+    struct KerrStepChunkArgs {
         chunk_rays: usize,
         n_active: u32,
         sub_steps: u32,
@@ -656,6 +655,7 @@ mod live {
                 g: rt.alloc_zeros::<f64>(s, n_pixels)?,
                 b: rt.alloc_zeros::<f64>(s, n_pixels)?,
             };
+            let d_kerr_scene = rt.alloc_zeros::<f64>(s, 12)?;
             let d_red_norm = rt.alloc_zeros::<f64>(s, n_pixels)?;
             let reduce_ws =
                 GpuReduceWorkspace::new(rt, s, &self.kernels.reduce_mod, n_pixels, 1)?;
@@ -665,6 +665,7 @@ mod live {
                 rays,
                 sc,
                 accum,
+                d_kerr_scene,
                 d_red_norm,
                 reduce_ws,
                 host_kept: [0_u32],
@@ -773,8 +774,8 @@ mod live {
             let desc_cmp = kernel_descriptor("compact_queue").ok_or_else(|| {
                 McError::Launch("missing compact_queue descriptor".into())
             })?;
-            let m = p.medium;
 
+            let m = p.medium;
             GpuLaunch::new(&self.stream, &self.kernels.step, &GRRT_WOODCOCK_DESCRIPTOR)
                 .const_u32(&ws.sc.active_in, n_act_usize)
                 .mut_f64(&mut ws.rays.pos_x, p.chunk_rays)
@@ -1142,7 +1143,7 @@ mod live {
         fn launch_kerr_step_and_compact(
             &mut self,
             rt: &CudaRuntime,
-            p: &KerrStepChunkArgs<'_>,
+            p: &KerrStepChunkArgs,
         ) -> Result<u32, McError> {
             let ws = self
                 .ws
@@ -1162,7 +1163,6 @@ mod live {
             let desc_cmp = kernel_descriptor("compact_queue").ok_or_else(|| {
                 McError::Launch("missing compact_queue descriptor".into())
             })?;
-            let m = p.medium;
 
             GpuLaunch::new(
                 &self.stream,
@@ -1188,18 +1188,7 @@ mod live {
             .mut_u8(&mut ws.sc.keep_flags, n_act_usize)
             .mut_u8(&mut ws.sc.escaped_flags, p.chunk_rays)
             .mut_u32(&mut ws.sc.ray_err, p.chunk_rays)
-            .f64(&m.mass)
-            .f64(&m.spin)
-            .f64(&m.r_outer)
-            .f64(&m.rho_in)
-            .f64(&m.rho_out)
-            .f64(&m.disk_sigma0)
-            .f64(&m.corona_sigma0)
-            .f64(&m.albedo)
-            .f64(&m.hg_asymmetry)
-            .f64(&m.t_peak_k)
-            .f64(&p.r_cam)
-            .f64(&m.disk_time)
+            .const_f64(&ws.d_kerr_scene, 12)
             .u32(&p.sub_steps)
             .u32(&p.n_active)
             .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
@@ -1349,6 +1338,21 @@ mod live {
                 rt.memset_zeros(&self.stream, &mut ws.accum.r)?;
                 rt.memset_zeros(&self.stream, &mut ws.accum.g)?;
                 rt.memset_zeros(&self.stream, &mut ws.accum.b)?;
+                let scene_host = [
+                    medium.mass,
+                    medium.spin,
+                    medium.r_outer,
+                    medium.rho_in,
+                    medium.rho_out,
+                    medium.disk_sigma0,
+                    medium.corona_sigma0,
+                    medium.albedo,
+                    medium.hg_asymmetry,
+                    medium.t_peak_k,
+                    cfg.camera_radius,
+                    medium.disk_time,
+                ];
+                rt.htod_into(&self.stream, &scene_host, &mut ws.d_kerr_scene)?;
             }
 
             let mut sample_offset = 0_u32;
@@ -1378,8 +1382,6 @@ mod live {
                 while done_steps < cfg.max_steps && n_active > 0 {
                     let sub_steps = steps_per_launch.min(cfg.max_steps - done_steps);
                     let step_args = KerrStepChunkArgs {
-                        medium,
-                        r_cam: cfg.camera_radius,
                         chunk_rays,
                         n_active,
                         sub_steps,
@@ -1514,6 +1516,21 @@ mod live {
                 rt.memset_zeros(&self.stream, &mut ws.accum.r)?;
                 rt.memset_zeros(&self.stream, &mut ws.accum.g)?;
                 rt.memset_zeros(&self.stream, &mut ws.accum.b)?;
+                let scene_host = [
+                    medium.mass,
+                    medium.spin,
+                    medium.r_outer,
+                    medium.rho_in,
+                    medium.rho_out,
+                    medium.disk_sigma0,
+                    medium.corona_sigma0,
+                    medium.albedo,
+                    medium.hg_asymmetry,
+                    medium.t_peak_k,
+                    cfg.camera_radius,
+                    medium.disk_time,
+                ];
+                rt.htod_into(&self.stream, &scene_host, &mut ws.d_kerr_scene)?;
             }
             let w_u32 = u32::try_from(cfg.width).unwrap_or(1);
             let h_u32 = u32::try_from(cfg.height).unwrap_or(1);

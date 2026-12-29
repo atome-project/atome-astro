@@ -27,6 +27,8 @@
 
 pub use atome_mc_cuda::reduce;
 
+pub mod agn;
+pub mod diagnostics;
 pub mod gpu;
 pub mod gravity;
 pub mod hubble;

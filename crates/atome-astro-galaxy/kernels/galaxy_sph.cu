@@ -222,6 +222,59 @@ sph_aabb_dist2(const f64 px, const f64 py, const f64 pz,
     return cx * cx + cy * cy + cz * cz;
 }
 
+__device__ __forceinline__ void
+sph_eval_eos_ideal(const f64 gamma, const f64 rho, const f64 u_int,
+                   f64& p_out, f64& cs_out)
+{
+    const f64 r   = (rho > 0.0) ? rho : 0.0;
+    const f64 u   = (u_int > 0.0) ? u_int : 0.0;
+    const f64 gm1 = gamma - 1.0;
+    p_out         = gm1 * r * u;
+    const f64 c2  = gamma * gm1 * u;
+    cs_out        = astro_sqrt((c2 > 0.0) ? c2 : 0.0);
+}
+
+__device__ __forceinline__ void
+sph_eval_polytrope(const f64 k_poly, const f64 gamma_poly, const f64 rho,
+                   f64& p_out, f64& cs_out)
+{
+    const f64 r = (rho > 0.0) ? rho : 0.0;
+    if (r <= 0.0) {
+        p_out  = 0.0;
+        cs_out = 0.0;
+        return;
+    }
+#ifdef __CUDACC__
+    const f64 rp = exp(gamma_poly * log(r));
+#else
+    const f64 rp = __builtin_exp(gamma_poly * __builtin_log(r));
+#endif
+    const f64 p = k_poly * rp;
+    p_out       = (p > 0.0) ? p : 0.0;
+    const f64 c2 = gamma_poly * p_out / r;
+    cs_out       = astro_sqrt((c2 > 0.0) ? c2 : 0.0);
+}
+
+__device__ __forceinline__ void
+sph_eval_tillotson(const f64 rho0, const f64 a_bulk, const f64 b_bulk,
+                   const f64 a_lin, const f64 b_lin, const f64 e0,
+                   const f64 gamma, const f64 rho, const f64 u_int,
+                   f64& p_out, f64& cs_out)
+{
+    const f64 r      = (rho > 0.0) ? rho : 0.0;
+    const f64 u      = (u_int > 0.0) ? u_int : 0.0;
+    const f64 r0     = (rho0 > 1.0e-30) ? rho0 : 1.0e-30;
+    const f64 eta    = r / r0;
+    const f64 mu     = eta - 1.0;
+    const f64 es0    = e0 * eta * eta;
+    const f64 e_scl  = (es0 > 1.0e-30) ? es0 : 1.0e-30;
+    const f64 g_eff  = a_lin + b_lin / (u / e_scl + 1.0);
+    const f64 p_raw  = g_eff * r * u + a_bulk * mu + b_bulk * mu * mu;
+    p_out            = (p_raw > 0.0) ? p_raw : 0.0;
+    const f64 c2_raw = a_bulk / r0 + (gamma - 1.0) * u;
+    cs_out           = astro_sqrt((c2_raw > 0.0) ? c2_raw : 0.0);
+}
+
 }  // namespace atome_astro
 
 

@@ -204,9 +204,30 @@ pub const GALAXY_KDK_HYDRO_CLOSE_DESCRIPTOR: KernelDescriptor = KernelDescriptor
     ],
 };
 
+/// Static [`KernelDescriptor`] matching `galaxy_tree_accel_quad_f32` (32).
+#[rustfmt::skip]
+pub const GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_tree",
+    name: "galaxy_tree_accel_quad_f32",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstU32, ConstU32, ConstU32, ConstU32,
+        MutF64, MutF64, MutF64, MutF64,
+        ConstU32, ConstU32, ConstU32, ConstU32, ConstU32,
+        ConstU32, ConstU32, ConstU32,
+        ConstU32, ConstU32, ConstU32,
+        ConstU32, ConstU32, ConstU32, ConstU32,
+        ConstU32, ConstU32, ConstU32, ConstU32, ConstU32,
+        F64, F64, F64, U32,
+    ],
+};
+
 /// All descriptors in `kernels/galaxy_tree.cu` and `kernels/galaxy_sph.cu`.
-pub const GALAXY_TREE_SPH_DESCRIPTORS: [KernelDescriptor; 6] = [
+pub const GALAXY_TREE_SPH_DESCRIPTORS: [KernelDescriptor; 7] = [
     GALAXY_TREE_ACCEL_DESCRIPTOR,
+    GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR,
     GALAXY_SPH_DENSITY_H_DESCRIPTOR,
     GALAXY_SPH_FORCES_DESCRIPTOR,
     GALAXY_SPH_COOL_SFR_DESCRIPTOR,
@@ -374,8 +395,24 @@ pub const GALAXY_VOLRT_STAR_ATTENUATE_DESCRIPTOR: KernelDescriptor = KernelDescr
     ],
 };
 
+/// Static [`KernelDescriptor`] matching `galaxy_volrt_agn_pass` (13 params).
+#[rustfmt::skip]
+pub const GALAXY_VOLRT_AGN_PASS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_volrt",
+    name: "galaxy_volrt_agn_pass",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstF64, ConstF64, ConstF64,
+        ConstF64, ConstF64, ConstF64,
+        MutF64, MutF64, MutF64,
+        U32, U32, U32, U32,
+    ],
+};
+
 /// All descriptors in `kernels/galaxy_volrt.cu` in declaration order.
-pub const GALAXY_VOLRT_DESCRIPTORS: [KernelDescriptor; 7] = [
+pub const GALAXY_VOLRT_DESCRIPTORS: [KernelDescriptor; 8] = [
     GALAXY_VOLRT_DEPOSIT_DESCRIPTOR,
     GALAXY_VOLRT_MAJORANT_DESCRIPTOR,
     GALAXY_VOLRT_TRACK_DESCRIPTOR,
@@ -383,6 +420,7 @@ pub const GALAXY_VOLRT_DESCRIPTORS: [KernelDescriptor; 7] = [
     GALAXY_VOLRT_OCC_MASK_DESCRIPTOR,
     GALAXY_VOLRT_COMPOSITE_SKY_DESCRIPTOR,
     GALAXY_VOLRT_STAR_ATTENUATE_DESCRIPTOR,
+    GALAXY_VOLRT_AGN_PASS_DESCRIPTOR,
 ];
 
 // - gpu lbvh build kernel descriptors section                                        - //
@@ -662,8 +700,43 @@ pub const GALAXY_LBVH_GAS_FLAGS_DESCRIPTOR: KernelDescriptor = KernelDescriptor 
     params: &[ConstU32, ConstU32, MutU32, MutU8, U32, U32],
 };
 
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_quad_leaf_f32` (21).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_QUAD_LEAF_F32_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_lbvh_build",
+    name: "galaxy_lbvh_quad_leaf_f32",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[
+        ConstU32, ConstU32, ConstU32, ConstU32, ConstU32,
+        MutU32, MutU32, MutU32, MutU32, MutU32, MutU32,
+        MutU32, MutU32, MutU32, MutU32,
+        MutU32, MutU32, MutU32, MutU32, MutU32,
+        U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_quad_merge_depth_f32` (20).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR: KernelDescriptor =
+    KernelDescriptor {
+        module: "galaxy_lbvh_build",
+        name: "galaxy_lbvh_quad_merge_depth_f32",
+        block_rule: BlockRule::Exact(256),
+        grid_rule: GridRule::Any,
+        static_shared_bytes: 0,
+        params: &[
+            ConstU32, ConstU32, ConstU32,
+            MutU32, MutU32, MutU32, MutU32, MutU32, MutU32,
+            MutU32, MutU32, MutU32, MutU32,
+            MutU32, MutU32, MutU32, MutU32, MutU32,
+            U32, U32,
+        ],
+    };
+
 /// All descriptors in `kernels/galaxy_lbvh_build.cu` in declaration order.
-pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 21] = [
+pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 23] = [
     GALAXY_LBVH_MORTON_CODES_DESCRIPTOR,
     GALAXY_LBVH_KARRAS_RANGES_DESCRIPTOR,
     GALAXY_LBVH_AABB_LEAF_DESCRIPTOR,
@@ -685,6 +758,8 @@ pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 21] = [
     GALAXY_LBVH_H_LEAF_DESCRIPTOR,
     GALAXY_LBVH_MERGE_H_DEPTH_DESCRIPTOR,
     GALAXY_LBVH_GAS_FLAGS_DESCRIPTOR,
+    GALAXY_LBVH_QUAD_LEAF_F32_DESCRIPTOR,
+    GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR,
 ];
 
 // - live cuda galaxy solver section                                                  - //
@@ -1042,6 +1117,7 @@ mod live {
     pub struct GpuTreeSphSolver {
         stream: Arc<CudaStream>,
         tree_accel: CudaFunction,
+        tree_accel_quad_f32: CudaFunction,
         sph_density_h: CudaFunction,
         sph_forces: CudaFunction,
         sph_cool_sfr: CudaFunction,
@@ -1071,6 +1147,10 @@ mod live {
             Ok(Self {
                 stream: rt.default_stream(),
                 tree_accel: CudaRuntime::load_function(&tree_mod, "galaxy_tree_accel")?,
+                tree_accel_quad_f32: CudaRuntime::load_function(
+                    &tree_mod,
+                    "galaxy_tree_accel_quad_f32",
+                )?,
                 sph_density_h: CudaRuntime::load_function(
                     &sph_mod,
                     "galaxy_sph_density_h",
@@ -1089,6 +1169,91 @@ mod live {
                     "galaxy_kdk_hydro_close",
                 )?,
             })
+        }
+
+        /// Validates and launches `galaxy_tree_accel_quad_f32` on packed
+        /// `f32`-storage buffers with strict `f64` accumulation.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] on descriptor mismatch or launch failure.
+        #[allow(
+            clippy::too_many_arguments,
+            clippy::type_complexity,
+            reason = "mirrors flat SoA CUDA entry point galaxy_tree_accel_quad_f32"
+        )]
+        pub fn launch_tree_accel_quad_f32(
+            &self,
+            pos_f32: (&CudaSlice<u32>, &CudaSlice<u32>, &CudaSlice<u32>),
+            mass_f32: &CudaSlice<u32>,
+            ax: &mut CudaSlice<f64>,
+            ay: &mut CudaSlice<f64>,
+            az: &mut CudaSlice<f64>,
+            pot: &mut CudaSlice<f64>,
+            topo: (
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+            ),
+            aabb_min: (&CudaSlice<u32>, &CudaSlice<u32>, &CudaSlice<u32>),
+            aabb_max: (&CudaSlice<u32>, &CudaSlice<u32>, &CudaSlice<u32>),
+            com: (&CudaSlice<u32>, &CudaSlice<u32>, &CudaSlice<u32>),
+            node_mass: &CudaSlice<u32>,
+            quad: (
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+                &CudaSlice<u32>,
+            ),
+            g_const: f64,
+            eps2: f64,
+            theta: f64,
+            n: u32,
+        ) -> Result<(), McError> {
+            let n_sz = usize::try_from(n).unwrap_or(0);
+            let nn = n_sz.saturating_mul(2).saturating_sub(1);
+            let grid = n.div_ceil(DEFAULT_BLOCK_DIM).max(1);
+            GpuLaunch::new(
+                &self.stream,
+                &self.tree_accel_quad_f32,
+                &super::GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR,
+            )
+            .const_u32(pos_f32.0, n_sz)
+            .const_u32(pos_f32.1, n_sz)
+            .const_u32(pos_f32.2, n_sz)
+            .const_u32(mass_f32, n_sz)
+            .mut_f64(ax, n_sz)
+            .mut_f64(ay, n_sz)
+            .mut_f64(az, n_sz)
+            .mut_f64(pot, n_sz)
+            .const_u32(topo.0, nn)
+            .const_u32(topo.1, nn)
+            .const_u32(topo.2, nn)
+            .const_u32(topo.3, nn)
+            .const_u32(topo.4, n_sz)
+            .const_u32(aabb_min.0, nn)
+            .const_u32(aabb_min.1, nn)
+            .const_u32(aabb_min.2, nn)
+            .const_u32(aabb_max.0, nn)
+            .const_u32(aabb_max.1, nn)
+            .const_u32(aabb_max.2, nn)
+            .const_u32(com.0, nn)
+            .const_u32(com.1, nn)
+            .const_u32(com.2, nn)
+            .const_u32(node_mass, nn)
+            .const_u32(quad.0, nn)
+            .const_u32(quad.1, nn)
+            .const_u32(quad.2, nn)
+            .const_u32(quad.3, nn)
+            .const_u32(quad.4, nn)
+            .f64(&g_const)
+            .f64(&eps2)
+            .f64(&theta)
+            .u32(&n)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
         }
 
         /// Validates and launches `galaxy_tree_accel` on pre-uploaded buffers.
@@ -2059,6 +2224,223 @@ mod live {
             tim.total_ms = t_all.elapsed().as_secs_f64() * 1_000.0;
             Ok(tim)
         }
+
+        /// Advances `state` by `steps` KDK steps using compact `f32`-storage
+        /// quadrupole LBVH with strict `f64` accumulation (`< 460 MiB @ 2M`).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on invalid inputs or CUDA failure.
+        #[allow(
+            clippy::too_many_lines,
+            reason = "GPU-resident compact f32 quadrupole LBVH KDK loop"
+        )]
+        pub fn step_lbvh_quad_f32_n_timed(
+            &mut self,
+            rt: &CudaRuntime,
+            state: &mut GalaxyState,
+            params: &SimParams,
+            steps: u32,
+            sync_timings: bool,
+        ) -> Result<super::StepTimings, McError> {
+            use std::time::Instant;
+            state.validate()?;
+            params.validate()?;
+            let n = state.len();
+            if n == 0 || steps == 0 {
+                return Ok(super::StepTimings::default());
+            }
+            let n_u32 = u32::try_from(n)
+                .map_err(|_| McError::Launch("particle count overflows u32".into()))?;
+            let eps2 = params.softening * params.softening;
+            let s = &self.solver.stream;
+            let t_all = Instant::now();
+            let mut tim = super::StepTimings::default();
+
+            let compact = crate::lbvh::CompactParticlesF32::from_state(state);
+            let kind_u8: Vec<u8> = state
+                .kind
+                .iter()
+                .map(|k| match k {
+                    ParticleKind::DarkMatter => 0,
+                    ParticleKind::Bulge => 1,
+                    ParticleKind::DiskStar => 2,
+                    ParticleKind::GasNebula => 3,
+                    ParticleKind::Smbh => 4,
+                })
+                .collect();
+            let mut d_x = rt.htod(s, &state.x)?;
+            let mut d_y = rt.htod(s, &state.y)?;
+            let mut d_z = rt.htod(s, &state.z)?;
+            let mut d_vx = rt.htod(s, &state.vx)?;
+            let mut d_vy = rt.htod(s, &state.vy)?;
+            let mut d_vz = rt.htod(s, &state.vz)?;
+            let mut d_ax = rt.htod(s, &state.ax)?;
+            let mut d_ay = rt.htod(s, &state.ay)?;
+            let mut d_az = rt.htod(s, &state.az)?;
+            let mut d_pot = rt.htod(s, &state.pot)?;
+            let d_m = rt.htod(s, &state.mass)?;
+            let d_k = rt.htod(s, &kind_u8)?;
+            let d_p2g = rt.htod(s, &vec![u32::MAX; n])?;
+            let d_h_dummy = rt.alloc_zeros::<f64>(s, 1)?;
+            let mut d_u_dummy = rt.alloc_zeros::<f64>(s, 1)?;
+            let d_du_dummy = rt.alloc_zeros::<f64>(s, 1)?;
+            let d_ah_dummy = rt.alloc_zeros::<f64>(s, 1)?;
+
+            let mut d_xf = rt.htod(s, &compact.x)?;
+            let mut d_yf = rt.htod(s, &compact.y)?;
+            let mut d_zf = rt.htod(s, &compact.z)?;
+            let d_mf = rt.htod(s, &compact.mass)?;
+
+            let nn = 2 * n - 1;
+            let mut d_nl = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut d_ns = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut d_nm = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_ncx = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_ncy = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_ncz = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_minx = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_miny = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_minz = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_maxx = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_maxy = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_maxz = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_nls = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut d_nlc = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut d_hg = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut d_nmh = rt.alloc_zeros::<f64>(s, nn)?;
+            let mut d_si = rt.alloc_zeros::<u32>(s, n)?;
+
+            let mut q_minx = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_miny = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_minz = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_maxx = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_maxy = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_maxz = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_cx = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_cy = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_cz = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_m = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_xx = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_yy = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_xy = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_xz = rt.alloc_zeros::<u32>(s, nn)?;
+            let mut q_yz = rt.alloc_zeros::<u32>(s, nn)?;
+
+            for step_idx in 0..steps {
+                self.solver.launch_kdk_hydro_step(
+                    (&mut d_x, &mut d_y, &mut d_z),
+                    (&mut d_vx, &mut d_vy, &mut d_vz),
+                    (&d_ax, &d_ay, &d_az),
+                    &d_p2g,
+                    &mut d_u_dummy,
+                    &d_du_dummy,
+                    params.dt,
+                    0,
+                    n_u32,
+                )?;
+                if step_idx > 0 {
+                    rt.dtoh_into(s, &d_x, &mut state.x)?;
+                    rt.dtoh_into(s, &d_y, &mut state.y)?;
+                    rt.dtoh_into(s, &d_z, &mut state.z)?;
+                    let c = crate::lbvh::CompactParticlesF32::from_state(state);
+                    rt.htod_into(s, &c.x, &mut d_xf)?;
+                    rt.htod_into(s, &c.y, &mut d_yf)?;
+                    rt.htod_into(s, &c.z, &mut d_zf)?;
+                }
+                if sync_timings {
+                    CudaRuntime::sync(s)?;
+                }
+
+                let t_b = Instant::now();
+                let (_span, max_depth) = self.builder.build_resident(
+                    rt,
+                    (&d_x, &d_y, &d_z),
+                    &d_m,
+                    &d_k,
+                    &d_p2g,
+                    &d_h_dummy,
+                    &mut d_si,
+                    &mut d_nl,
+                    &mut d_ns,
+                    &mut d_nls,
+                    &mut d_nlc,
+                    (&mut d_minx, &mut d_miny, &mut d_minz),
+                    (&mut d_maxx, &mut d_maxy, &mut d_maxz),
+                    (&mut d_ncx, &mut d_ncy, &mut d_ncz),
+                    &mut d_nm,
+                    &mut d_hg,
+                    &mut d_nmh,
+                    0,
+                    n_u32,
+                )?;
+                self.builder.build_quad_f32_from_tree(
+                    (&d_xf, &d_yf, &d_zf),
+                    &d_mf,
+                    &d_si,
+                    &d_nl,
+                    (&mut q_minx, &mut q_miny, &mut q_minz),
+                    (&mut q_maxx, &mut q_maxy, &mut q_maxz),
+                    (&mut q_cx, &mut q_cy, &mut q_cz),
+                    &mut q_m,
+                    (&mut q_xx, &mut q_yy, &mut q_xy, &mut q_xz, &mut q_yz),
+                    max_depth,
+                    n_u32,
+                )?;
+                if sync_timings {
+                    CudaRuntime::sync(s)?;
+                }
+                tim.lbvh_build_ms += t_b.elapsed().as_secs_f64() * 1_000.0;
+
+                let t_g = Instant::now();
+                self.solver.launch_tree_accel_quad_f32(
+                    (&d_xf, &d_yf, &d_zf),
+                    &d_mf,
+                    &mut d_ax,
+                    &mut d_ay,
+                    &mut d_az,
+                    &mut d_pot,
+                    (&d_nl, &d_ns, &d_nls, &d_nlc, &d_si),
+                    (&q_minx, &q_miny, &q_minz),
+                    (&q_maxx, &q_maxy, &q_maxz),
+                    (&q_cx, &q_cy, &q_cz),
+                    &q_m,
+                    (&q_xx, &q_yy, &q_xy, &q_xz, &q_yz),
+                    params.g_const,
+                    eps2,
+                    params.theta,
+                    n_u32,
+                )?;
+                self.solver.launch_kdk_hydro_close(
+                    (&mut d_vx, &mut d_vy, &mut d_vz),
+                    (&d_ax, &d_ay, &d_az),
+                    (&d_ah_dummy, &d_ah_dummy, &d_ah_dummy),
+                    &d_p2g,
+                    &mut d_u_dummy,
+                    &d_du_dummy,
+                    params.dt,
+                    0,
+                    n_u32,
+                )?;
+                if sync_timings {
+                    CudaRuntime::sync(s)?;
+                }
+                tim.gravity_ms += t_g.elapsed().as_secs_f64() * 1_000.0;
+                state.time += params.dt;
+            }
+            rt.dtoh_into(s, &d_x, &mut state.x)?;
+            rt.dtoh_into(s, &d_y, &mut state.y)?;
+            rt.dtoh_into(s, &d_z, &mut state.z)?;
+            rt.dtoh_into(s, &d_vx, &mut state.vx)?;
+            rt.dtoh_into(s, &d_vy, &mut state.vy)?;
+            rt.dtoh_into(s, &d_vz, &mut state.vz)?;
+            rt.dtoh_into(s, &d_ax, &mut state.ax)?;
+            rt.dtoh_into(s, &d_ay, &mut state.ay)?;
+            rt.dtoh_into(s, &d_az, &mut state.az)?;
+            rt.dtoh_into(s, &d_pot, &mut state.pot)?;
+            tim.total_ms = t_all.elapsed().as_secs_f64() * 1_000.0;
+            Ok(tim)
+        }
     }
 
     /// Persistent live-GPU wrapper for `galaxy_volrt.cu` enforcing
@@ -2072,10 +2454,11 @@ mod live {
         occ_mask: CudaFunction,
         composite_sky: CudaFunction,
         star_attenuate: CudaFunction,
+        agn_pass: CudaFunction,
     }
 
     impl GpuVolrtRenderer {
-        /// Compiles and loads all 7 nested `VolRT` CUDA entry points on `rt`.
+        /// Compiles and loads all 8 nested `VolRT` CUDA entry points on `rt`.
         ///
         /// # Errors
         ///
@@ -2105,6 +2488,7 @@ mod live {
                     &vol_mod,
                     "galaxy_volrt_star_attenuate",
                 )?,
+                agn_pass: CudaRuntime::load_function(&vol_mod, "galaxy_volrt_agn_pass")?,
             })
         }
 
@@ -2378,7 +2762,7 @@ mod live {
             .const_u32(out_j.2, n_out)
             .const_u32(out_occ, n_oo)
             .const_f64(cam_f64, 16)
-            .const_f64(grid_f64, 9)
+            .const_f64(grid_f64, 15)
             .const_u32(grid_u32, 6)
             .mut_f64(out_rad.0, n_px)
             .mut_f64(out_rad.1, n_px)
@@ -2514,13 +2898,61 @@ mod live {
             .const_u8(kind, np)
             .const_u32(in_kappa, in_kappa.len())
             .const_u32(out_kappa, out_kappa.len())
-            .const_f64(grid_f64, 9)
+            .const_f64(grid_f64, 15)
             .const_u32(grid_u32, 6)
             .f64(&eye[0])
             .f64(&eye[1])
             .f64(&eye[2])
             .mut_f64(tau_out, np)
             .u32(&n_part)
+            .launch_1d(grid, DEFAULT_BLOCK_DIM)
+        }
+
+        /// Launches `galaxy_volrt_agn_pass` to add AGN/superwind/jet and
+        /// cluster strong-lensing Einstein arcs in-place per disjoint pixel.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] on descriptor mismatch or launch failure.
+        #[allow(
+            clippy::too_many_arguments,
+            clippy::needless_pass_by_value,
+            reason = "mirrors flat CUDA entry point galaxy_volrt_agn_pass"
+        )]
+        pub fn launch_agn_pass(
+            &self,
+            cam_f64: &CudaSlice<f64>,
+            agn_f64: &CudaSlice<f64>,
+            lens_f64: &CudaSlice<f64>,
+            in_tau: (&CudaSlice<f64>, &CudaSlice<f64>, &CudaSlice<f64>),
+            out_rad: (
+                &mut CudaSlice<f64>,
+                &mut CudaSlice<f64>,
+                &mut CudaSlice<f64>,
+            ),
+            dims: (u32, u32, u32, u32),
+        ) -> Result<(), McError> {
+            let n_px_u32 = dims.0.saturating_mul(dims.3);
+            let n_px = usize::try_from(n_px_u32).unwrap_or(0);
+            let grid = n_px_u32.div_ceil(DEFAULT_BLOCK_DIM).max(1);
+            GpuLaunch::new(
+                &self.stream,
+                &self.agn_pass,
+                &super::GALAXY_VOLRT_AGN_PASS_DESCRIPTOR,
+            )
+            .const_f64(cam_f64, 16)
+            .const_f64(agn_f64, 24)
+            .const_f64(lens_f64, 8)
+            .const_f64(in_tau.0, n_px)
+            .const_f64(in_tau.1, n_px)
+            .const_f64(in_tau.2, n_px)
+            .mut_f64(out_rad.0, n_px)
+            .mut_f64(out_rad.1, n_px)
+            .mut_f64(out_rad.2, n_px)
+            .u32(&dims.0)
+            .u32(&dims.1)
+            .u32(&dims.2)
+            .u32(&dims.3)
             .launch_1d(grid, DEFAULT_BLOCK_DIM)
         }
 
@@ -2534,6 +2966,8 @@ mod live {
     struct VolrtTileScratch {
         cap_px: usize,
         d_cam: CudaSlice<f64>,
+        d_agn: CudaSlice<f64>,
+        d_lens: CudaSlice<f64>,
         d_rr: CudaSlice<f64>,
         d_rg: CudaSlice<f64>,
         d_rb: CudaSlice<f64>,
@@ -2545,6 +2979,7 @@ mod live {
         d_star_tau: CudaSlice<f64>,
         h_star_tau: Vec<f64>,
         cached_eye: Option<[f64; 3]>,
+        cached_style_bits: [u64; 6],
     }
 
     /// Resident 2-level nested 3D `VolRT` scene deposited once on GPU and
@@ -2561,6 +2996,7 @@ mod live {
         out_jb: CudaSlice<u32>,
         out_occ: CudaSlice<u32>,
         grid_f64: CudaSlice<f64>,
+        grid_f64_base: [f64; 9],
         grid_u32: CudaSlice<u32>,
         d_px: CudaSlice<f64>,
         d_py: CudaSlice<f64>,
@@ -2807,7 +3243,8 @@ mod live {
             CudaRuntime::sync(s)?;
             let majorant_ms = t_maj.elapsed().as_secs_f64() * 1_000.0;
 
-            let g_f64 = [
+            let def_s = crate::volrt::VolRtStyle::default().pack_style_f64();
+            let grid_f64_base = [
                 com[0],
                 com[1],
                 com[2],
@@ -2817,6 +3254,23 @@ mod live {
                 OUTER_GRID_HALF,
                 OUTER_GRID_HALF,
                 OUTER_GRID_HALF,
+            ];
+            let g_f64 = [
+                grid_f64_base[0],
+                grid_f64_base[1],
+                grid_f64_base[2],
+                grid_f64_base[3],
+                grid_f64_base[4],
+                grid_f64_base[5],
+                grid_f64_base[6],
+                grid_f64_base[7],
+                grid_f64_base[8],
+                def_s[0],
+                def_s[1],
+                def_s[2],
+                def_s[3],
+                def_s[4],
+                def_s[5],
             ];
             let g_u32 = [
                 in_u32.0, in_u32.1, in_u32.2, out_u32.0, out_u32.1, out_u32.2,
@@ -2841,6 +3295,7 @@ mod live {
                     out_jb,
                     out_occ,
                     grid_f64,
+                    grid_f64_base,
                     grid_u32,
                     d_px: d_x,
                     d_py: d_y,
@@ -2863,9 +3318,20 @@ mod live {
             let need = self.scratch.as_ref().is_none_or(|sc| sc.cap_px < max_px);
             if need {
                 let np = usize::try_from(self.n_part).unwrap_or(0).max(1);
+                let def_s = crate::volrt::VolRtStyle::default().pack_style_f64();
+                let cached_style_bits = [
+                    def_s[0].to_bits(),
+                    def_s[1].to_bits(),
+                    def_s[2].to_bits(),
+                    def_s[3].to_bits(),
+                    def_s[4].to_bits(),
+                    def_s[5].to_bits(),
+                ];
                 self.scratch = Some(VolrtTileScratch {
                     cap_px: max_px,
                     d_cam: rt.alloc_zeros::<f64>(s, 16)?,
+                    d_agn: rt.alloc_zeros::<f64>(s, 24)?,
+                    d_lens: rt.alloc_zeros::<f64>(s, 8)?,
                     d_rr: rt.alloc_zeros::<f64>(s, max_px)?,
                     d_rg: rt.alloc_zeros::<f64>(s, max_px)?,
                     d_rb: rt.alloc_zeros::<f64>(s, max_px)?,
@@ -2877,6 +3343,7 @@ mod live {
                     d_star_tau: rt.alloc_zeros::<f64>(s, np)?,
                     h_star_tau: vec![0.0_f64; np],
                     cached_eye: None,
+                    cached_style_bits,
                 });
             }
             self.scratch
@@ -3029,6 +3496,46 @@ mod live {
             tile_h: usize,
             seed: u64,
         ) -> Result<(atome_astro_rt::ppm::HdrImage, f64), McError> {
+            self.render_tile_styled(
+                rt,
+                renderer,
+                state,
+                gas,
+                cam,
+                y0,
+                tile_h,
+                seed,
+                crate::volrt::VolRtStyle::default(),
+                None,
+                None,
+            )
+        }
+
+        /// Styled strip renderer supporting [`crate::volrt::VolRtStyle`],
+        /// optional AGN/superwind/jet pass, and optional strong lensing.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on launch or copy failure.
+        #[allow(
+            clippy::too_many_arguments,
+            clippy::too_many_lines,
+            reason = "reuses tile scratch across raymarch, optional AGN, sky, and stars"
+        )]
+        pub fn render_tile_styled(
+            &mut self,
+            rt: &CudaRuntime,
+            renderer: &GpuVolrtRenderer,
+            state: &GalaxyState,
+            gas: &crate::types::GasState,
+            cam: &crate::render::GalaxyCamera,
+            y0: usize,
+            tile_h: usize,
+            seed: u64,
+            style: crate::volrt::VolRtStyle,
+            agn: Option<&crate::agn::AgnParams>,
+            lens: Option<&crate::agn::StrongLensParams>,
+        ) -> Result<(atome_astro_rt::ppm::HdrImage, f64), McError> {
             use crate::volrt::{
                 composite_volrt_resolved_particles_with_tau, volrt_camera_basis,
             };
@@ -3067,6 +3574,16 @@ mod live {
             let h_f = f64::from(u32::try_from(cam.height).unwrap_or(1));
             let spike_scale = (h_f / 1_080.0).powf(0.35).clamp(0.75, 2.2);
             let show_bg = u32::from(cam.show_background);
+            let st_arr = style.pack_style_f64();
+            let st_bits = [
+                st_arr[0].to_bits(),
+                st_arr[1].to_bits(),
+                st_arr[2].to_bits(),
+                st_arr[3].to_bits(),
+                st_arr[4].to_bits(),
+                st_arr[5].to_bits(),
+            ];
+            let run_agn = agn.is_some() || lens.is_some();
 
             self.ensure_tile_scratch(rt, s, max_px)?;
             let sc = self
@@ -3074,6 +3591,34 @@ mod live {
                 .as_mut()
                 .ok_or_else(|| McError::Launch("missing VolRT tile scratch".into()))?;
             rt.htod_into(s, &cam_arr, &mut sc.d_cam)?;
+            if sc.cached_style_bits != st_bits {
+                let g_f64 = [
+                    self.grid_f64_base[0],
+                    self.grid_f64_base[1],
+                    self.grid_f64_base[2],
+                    self.grid_f64_base[3],
+                    self.grid_f64_base[4],
+                    self.grid_f64_base[5],
+                    self.grid_f64_base[6],
+                    self.grid_f64_base[7],
+                    self.grid_f64_base[8],
+                    st_arr[0],
+                    st_arr[1],
+                    st_arr[2],
+                    st_arr[3],
+                    st_arr[4],
+                    st_arr[5],
+                ];
+                rt.htod_into(s, &g_f64, &mut self.grid_f64)?;
+                sc.cached_style_bits = st_bits;
+            }
+            if run_agn {
+                let agn_u = agn.map_or([0.0_f64; 24], crate::agn::AgnParams::pack_f64);
+                let lens_u =
+                    lens.map_or([0.0_f64; 8], crate::agn::StrongLensParams::pack_f64);
+                rt.htod_into(s, &agn_u, &mut sc.d_agn)?;
+                rt.htod_into(s, &lens_u, &mut sc.d_lens)?;
+            }
 
             let eye_changed = sc.cached_eye.is_none_or(|ce| {
                 ce[0].to_bits() != basis.eye[0].to_bits()
@@ -3124,6 +3669,16 @@ mod live {
                     dims,
                     seed,
                 )?;
+                if run_agn {
+                    renderer.launch_agn_pass(
+                        &sc.d_cam,
+                        &sc.d_agn,
+                        &sc.d_lens,
+                        (&sc.d_tr, &sc.d_tg, &sc.d_tb),
+                        (&mut sc.d_rr, &mut sc.d_rg, &mut sc.d_rb),
+                        dims,
+                    )?;
+                }
                 renderer.launch_composite_sky_f32(
                     (&sc.d_rr, &sc.d_rg, &sc.d_rb),
                     (&sc.d_tr, &sc.d_tg, &sc.d_tb),
@@ -3210,6 +3765,8 @@ mod live {
         h_leaf: CudaFunction,
         merge_h_depth: CudaFunction,
         gas_flags: CudaFunction,
+        quad_leaf_f32: CudaFunction,
+        quad_merge_depth_f32: CudaFunction,
         cq_block_scan: CudaFunction,
         cq_scan_blocks: CudaFunction,
         cq_compact: CudaFunction,
@@ -3276,6 +3833,14 @@ mod live {
                     "galaxy_lbvh_merge_h_depth",
                 )?,
                 gas_flags: CudaRuntime::load_function(&m, "galaxy_lbvh_gas_flags")?,
+                quad_leaf_f32: CudaRuntime::load_function(
+                    &m,
+                    "galaxy_lbvh_quad_leaf_f32",
+                )?,
+                quad_merge_depth_f32: CudaRuntime::load_function(
+                    &m,
+                    "galaxy_lbvh_quad_merge_depth_f32",
+                )?,
                 cq_block_scan: CudaRuntime::load_function(
                     &cm,
                     "compact_queue_block_scan",
@@ -3632,6 +4197,125 @@ mod live {
                 rt.dtoh_into(s, &sc.bbox, &mut sc.h_bbox)?;
             }
             Ok((sc.h_bbox[6], max_depth))
+        }
+
+        /// Builds compact `f32`-storage traceless quadrupole moments from an
+        /// existing resident LBVH topology (`build_resident` must run first).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError::Launch`] on descriptor mismatch or CUDA failure.
+        #[allow(
+            clippy::too_many_arguments,
+            clippy::type_complexity,
+            clippy::needless_pass_by_value,
+            reason = "mirrors flat SoA quadrupole CUDA entry points"
+        )]
+        pub fn build_quad_f32_from_tree(
+            &self,
+            pos_f32: (&CudaSlice<u32>, &CudaSlice<u32>, &CudaSlice<u32>),
+            mass_f32: &CudaSlice<u32>,
+            sorted_indices: &CudaSlice<u32>,
+            left: &CudaSlice<u32>,
+            q_min: (
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+            ),
+            q_max: (
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+            ),
+            q_com: (
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+            ),
+            q_mass: &mut CudaSlice<u32>,
+            q_quad: (
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+                &mut CudaSlice<u32>,
+            ),
+            max_depth: u32,
+            n: u32,
+        ) -> Result<(), McError> {
+            let n_sz = usize::try_from(n).unwrap_or(0);
+            if n_sz == 0 {
+                return Ok(());
+            }
+            let nn = n_sz.saturating_mul(2).saturating_sub(1);
+            let n_int_u32 = n.saturating_sub(1);
+            let n_int = usize::try_from(n_int_u32).unwrap_or(0);
+            let sc = self
+                .scratch
+                .as_ref()
+                .ok_or_else(|| McError::Launch("build_resident not called".into()))?;
+            let s = &self.stream;
+            let grid_n = n.div_ceil(DEFAULT_BLOCK_DIM).max(1);
+            GpuLaunch::new(
+                s,
+                &self.quad_leaf_f32,
+                &super::GALAXY_LBVH_QUAD_LEAF_F32_DESCRIPTOR,
+            )
+            .const_u32(pos_f32.0, n_sz)
+            .const_u32(pos_f32.1, n_sz)
+            .const_u32(pos_f32.2, n_sz)
+            .const_u32(mass_f32, n_sz)
+            .const_u32(sorted_indices, n_sz)
+            .mut_u32(q_min.0, nn)
+            .mut_u32(q_min.1, nn)
+            .mut_u32(q_min.2, nn)
+            .mut_u32(q_max.0, nn)
+            .mut_u32(q_max.1, nn)
+            .mut_u32(q_max.2, nn)
+            .mut_u32(q_com.0, nn)
+            .mut_u32(q_com.1, nn)
+            .mut_u32(q_com.2, nn)
+            .mut_u32(q_mass, nn)
+            .mut_u32(q_quad.0, nn)
+            .mut_u32(q_quad.1, nn)
+            .mut_u32(q_quad.2, nn)
+            .mut_u32(q_quad.3, nn)
+            .mut_u32(q_quad.4, nn)
+            .u32(&n)
+            .launch_1d(grid_n, DEFAULT_BLOCK_DIM)?;
+
+            if n > 1 {
+                let grid_int = n_int_u32.div_ceil(DEFAULT_BLOCK_DIM).max(1);
+                for d in (0..=max_depth).rev() {
+                    GpuLaunch::new(
+                        s,
+                        &self.quad_merge_depth_f32,
+                        &super::GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR,
+                    )
+                    .const_u32(left, nn)
+                    .const_u32(&sc.right, nn)
+                    .const_u32(&sc.depths, n_int)
+                    .mut_u32(q_min.0, nn)
+                    .mut_u32(q_min.1, nn)
+                    .mut_u32(q_min.2, nn)
+                    .mut_u32(q_max.0, nn)
+                    .mut_u32(q_max.1, nn)
+                    .mut_u32(q_max.2, nn)
+                    .mut_u32(q_com.0, nn)
+                    .mut_u32(q_com.1, nn)
+                    .mut_u32(q_com.2, nn)
+                    .mut_u32(q_mass, nn)
+                    .mut_u32(q_quad.0, nn)
+                    .mut_u32(q_quad.1, nn)
+                    .mut_u32(q_quad.2, nn)
+                    .mut_u32(q_quad.3, nn)
+                    .mut_u32(q_quad.4, nn)
+                    .u32(&d)
+                    .u32(&n)
+                    .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
+                }
+            }
+            Ok(())
         }
 
         /// Propagates updated gas smoothing lengths `h_gas` bottom-up on GPU.
@@ -4027,12 +4711,20 @@ mod tests {
         assert!(faial_open >= 1);
 
         let parsed = parse_cu_entry_points(GALAXY_TREE_SRC)?;
-        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.len(), 2);
         let (name, params) = parsed
             .first()
             .ok_or_else(|| McError::Launch("no entry point in galaxy_tree.cu".into()))?;
         assert_eq!(name, GALAXY_TREE_ACCEL_DESCRIPTOR.name);
         assert_eq!(params.as_slice(), GALAXY_TREE_ACCEL_DESCRIPTOR.params);
+        let (name2, params2) = parsed.get(1).ok_or_else(|| {
+            McError::Launch("missing quad entry point in galaxy_tree.cu".into())
+        })?;
+        assert_eq!(name2, GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR.name);
+        assert_eq!(
+            params2.as_slice(),
+            GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR.params
+        );
         Ok(())
     }
 
@@ -4102,10 +4794,10 @@ mod tests {
         let faial_open = GALAXY_VOLRT_SRC.matches("/*@").count();
         let faial_close = GALAXY_VOLRT_SRC.matches("@*/").count();
         assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 7);
+        assert!(faial_open >= 8);
 
         let parsed = parse_cu_entry_points(GALAXY_VOLRT_SRC)?;
-        assert_eq!(parsed.len(), 7);
+        assert_eq!(parsed.len(), 8);
         for ((name, params), desc) in parsed.iter().zip(&GALAXY_VOLRT_DESCRIPTORS) {
             assert_eq!(name, desc.name);
             assert_eq!(params.as_slice(), desc.params);
@@ -4763,6 +5455,86 @@ mod tests {
         }
         eprintln!("VOLRT_NESTED_GPU_PARITY max_diff={max_nr:.3e}");
         assert!(max_nr <= 1.0e-5);
+
+        // Verify galaxy_volrt_agn_pass against CPU eval_agn_ray + lensing.
+        let agn = crate::agn::AgnParams::quasar(true);
+        let lens = crate::agn::StrongLensParams::cluster();
+        let agn_u = agn.pack_f64();
+        let lens_u = lens.pack_f64();
+        let basis = crate::volrt::volrt_camera_basis(&cam);
+        let cam_arr = [
+            basis.eye[0],
+            basis.eye[1],
+            basis.eye[2],
+            basis.fwd[0],
+            basis.fwd[1],
+            basis.fwd[2],
+            basis.right[0],
+            basis.right[1],
+            basis.right[2],
+            basis.up[0],
+            basis.up[1],
+            basis.up[2],
+            basis.half_w,
+            basis.half_h,
+            basis.max_dist,
+            cam.exposure,
+        ];
+        let np_a = cam.width * cam.height;
+        let d_cam_a = rt.htod(&s, &cam_arr)?;
+        let d_agn_a = rt.htod(&s, &agn_u)?;
+        let d_lens_a = rt.htod(&s, &lens_u)?;
+        let d_tau_z = rt.alloc_zeros::<f64>(&s, np_a)?;
+        let mut d_or = rt.alloc_zeros::<f64>(&s, np_a)?;
+        let mut d_og = rt.alloc_zeros::<f64>(&s, np_a)?;
+        let mut d_ob = rt.alloc_zeros::<f64>(&s, np_a)?;
+        renderer.launch_agn_pass(
+            &d_cam_a,
+            &d_agn_a,
+            &d_lens_a,
+            (&d_tau_z, &d_tau_z, &d_tau_z),
+            (&mut d_or, &mut d_og, &mut d_ob),
+            (
+                u32::try_from(cam.width).unwrap_or(1),
+                u32::try_from(cam.height).unwrap_or(1),
+                0,
+                u32::try_from(cam.height).unwrap_or(1),
+            ),
+        )?;
+        let h_or = rt.dtoh(&s, &d_or)?;
+        let h_og = rt.dtoh(&s, &d_og)?;
+        let h_ob = rt.dtoh(&s, &d_ob)?;
+        let mut max_agn = 0.0_f64;
+        for gy in 0..cam.height {
+            for lx in 0..cam.width {
+                let dir =
+                    crate::volrt::volrt_ray_dir(&basis, lx, gy, cam.width, cam.height);
+                let a_rgb = crate::agn::eval_agn_ray_packed(
+                    &agn_u,
+                    basis.eye,
+                    dir,
+                    basis.max_dist,
+                    [0.0; 3],
+                );
+                let l_rgb = crate::agn::eval_strong_lens_arcs(
+                    &lens_u,
+                    basis.eye,
+                    dir,
+                    basis.right,
+                    basis.up,
+                    basis.fwd,
+                );
+                let idx = gy * cam.width + lx;
+                let er = (a_rgb[0] + l_rgb[0]) * cam.exposure;
+                let eg = (a_rgb[1] + l_rgb[1]) * cam.exposure;
+                let eb = (a_rgb[2] + l_rgb[2]) * cam.exposure;
+                max_agn = max_agn.max((er - h_or.get(idx).copied().unwrap_or(0.0)).abs());
+                max_agn = max_agn.max((eg - h_og.get(idx).copied().unwrap_or(0.0)).abs());
+                max_agn = max_agn.max((eb - h_ob.get(idx).copied().unwrap_or(0.0)).abs());
+            }
+        }
+        eprintln!("VOLRT_AGN_GPU_PARITY max_diff={max_agn:.3e}");
+        assert!(max_agn <= 1.0e-10);
         Ok(())
     }
 
@@ -5116,6 +5888,97 @@ mod tests {
             .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
         eprintln!("LBVH_RESIDENT_GPU_PARITY max_ax={max_ax:.3e}");
         assert!(max_ax <= 1.0e-11);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test logs graceful skips and quadrupole CPU vs GPU parity"
+    )]
+    #[test]
+    fn gpu_galaxy_quad_f32_matches_cpu_parity() -> Result<(), McError> {
+        use crate::ic::{GalaxyIcConfig, GalaxyPreset, generate_galaxy};
+        use crate::lbvh::{CompactParticlesF32, CompactQuadLbvh, FlatLbvH};
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache};
+        let require = std::env::var("ATOME_REQUIRE_GPU").as_deref() == Ok("1");
+        let rt = match CudaRuntime::try_init(0) {
+            Ok(r) => r,
+            Err(e) if !require => {
+                eprintln!("skip gpu_galaxy_quad_f32_matches_cpu_parity: {e}");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_quad_test");
+        let runner = GpuTreeSphRunner::new(&rt, &cache)?;
+        let s = rt.default_stream();
+        let state = generate_galaxy(&GalaxyIcConfig {
+            preset: GalaxyPreset::PlummerSphere,
+            n_particles: 128,
+            seed: 0x51AA_0032,
+        })?;
+        let cpu_tree = FlatLbvH::build(&state)?;
+        let cp = CompactParticlesF32::from_state(&state);
+        let cq = CompactQuadLbvh::from_flat_lbvh(&cpu_tree);
+        let (c_ax, _c_ay, _c_az, _c_pot, _op) =
+            cq.eval_gravity_quad_f32(&cp, 1.0, 0.01, 0.65);
+
+        let n = state.len();
+        let n_u32 = u32::try_from(n).unwrap_or(0);
+        let d_xf = rt.htod(&s, &cp.x)?;
+        let d_yf = rt.htod(&s, &cp.y)?;
+        let d_zf = rt.htod(&s, &cp.z)?;
+        let d_mf = rt.htod(&s, &cp.mass)?;
+        let d_nl = rt.htod(&s, &cq.left)?;
+        let d_ns = rt.htod(&s, &cq.skip_index)?;
+        let d_nls = rt.htod(&s, &cq.leaf_start)?;
+        let d_nlc = rt.htod(&s, &cq.leaf_count)?;
+        let d_si = rt.htod(&s, &cq.sorted_indices)?;
+        let d_minx = rt.htod(&s, &cq.aabb_min_x)?;
+        let d_miny = rt.htod(&s, &cq.aabb_min_y)?;
+        let d_minz = rt.htod(&s, &cq.aabb_min_z)?;
+        let d_maxx = rt.htod(&s, &cq.aabb_max_x)?;
+        let d_maxy = rt.htod(&s, &cq.aabb_max_y)?;
+        let d_maxz = rt.htod(&s, &cq.aabb_max_z)?;
+        let d_cx = rt.htod(&s, &cq.com_x)?;
+        let d_cy = rt.htod(&s, &cq.com_y)?;
+        let d_cz = rt.htod(&s, &cq.com_z)?;
+        let d_nm = rt.htod(&s, &cq.mass)?;
+        let d_qxx = rt.htod(&s, &cq.q_xx)?;
+        let d_qyy = rt.htod(&s, &cq.q_yy)?;
+        let d_qxy = rt.htod(&s, &cq.q_xy)?;
+        let d_qxz = rt.htod(&s, &cq.q_xz)?;
+        let d_qyz = rt.htod(&s, &cq.q_yz)?;
+        let mut d_ax = rt.alloc_zeros::<f64>(&s, n)?;
+        let mut d_ay = rt.alloc_zeros::<f64>(&s, n)?;
+        let mut d_az = rt.alloc_zeros::<f64>(&s, n)?;
+        let mut d_pot = rt.alloc_zeros::<f64>(&s, n)?;
+        runner.solver.launch_tree_accel_quad_f32(
+            (&d_xf, &d_yf, &d_zf),
+            &d_mf,
+            &mut d_ax,
+            &mut d_ay,
+            &mut d_az,
+            &mut d_pot,
+            (&d_nl, &d_ns, &d_nls, &d_nlc, &d_si),
+            (&d_minx, &d_miny, &d_minz),
+            (&d_maxx, &d_maxy, &d_maxz),
+            (&d_cx, &d_cy, &d_cz),
+            &d_nm,
+            (&d_qxx, &d_qyy, &d_qxy, &d_qxz, &d_qyz),
+            1.0,
+            0.01,
+            0.65,
+            n_u32,
+        )?;
+        let g_ax = rt.dtoh(&s, &d_ax)?;
+        let max_err = c_ax
+            .iter()
+            .zip(&g_ax)
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+        eprintln!("LBVH_QUAD_F32_GPU_PARITY max_ax={max_err:.3e}");
+        assert!(max_err <= 1.0e-12);
         Ok(())
     }
 }

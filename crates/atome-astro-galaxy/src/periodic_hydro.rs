@@ -16,8 +16,8 @@
 //! periodic density gather matching the direct reference.
 
 use crate::lbvh::{EMPTY, FlatLbvH};
-use crate::sph::{wendland_c2, wendland_c2_grad};
-use crate::types::{GalaxyState, ParticleKind};
+use crate::sph::{balsara_factor, deterministic_cbrt_pos, wendland_c2, wendland_c2_grad};
+use crate::types::{GalaxyState, GasState, ParticleKind, SphParams};
 
 // - periodic distance section                                                        - //
 
@@ -437,6 +437,1159 @@ pub fn sedov_taylor_radius(t: f64, energy: f64, rho0: f64, gamma: f64) -> f64 {
     beta * (energy * t * t / rho0).powf(0.2)
 }
 
+// - non-cubic periodic box and evolution section                                     - //
+
+/// Anisotropic periodic domain `[-lx/2, lx/2) x [-ly/2, ly/2) x [-lz/2, lz/2)`.
+#[derive(Debug, Clone, Copy)]
+pub struct PeriodicBox {
+    /// Box extent along `x`.
+    pub lx: f64,
+    /// Box extent along `y`.
+    pub ly: f64,
+    /// Box extent along `z`.
+    pub lz: f64,
+}
+
+impl PeriodicBox {
+    /// Creates a cubic periodic box.
+    #[inline]
+    #[must_use]
+    pub const fn cube(size: f64) -> Self {
+        Self {
+            lx: size,
+            ly: size,
+            lz: size,
+        }
+    }
+
+    /// Minimum-image squared distance from `(px, py, pz)` to AABB.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches flat SoA AABB layout of lbvh.rs node arrays"
+    )]
+    #[inline]
+    #[must_use]
+    pub fn aabb_dist2(
+        &self,
+        px: f64,
+        py: f64,
+        pz: f64,
+        min_x: f64,
+        min_y: f64,
+        min_z: f64,
+        max_x: f64,
+        max_y: f64,
+        max_z: f64,
+    ) -> f64 {
+        let dx = periodic_interval_dist(px, min_x, max_x, self.lx);
+        let dy = periodic_interval_dist(py, min_y, max_y, self.ly);
+        let dz = periodic_interval_dist(pz, min_z, max_z, self.lz);
+        dx * dx + dy * dy + dz * dz
+    }
+}
+
+/// Summary of the periodic-box 3D Sod shock tube gate.
+#[derive(Debug, Clone, Copy)]
+pub struct SodGateReport {
+    /// Evolution end time.
+    pub t_end: f64,
+    /// Number of particles.
+    pub n_particles: usize,
+    /// Number of integration steps executed.
+    pub steps: u32,
+    /// `L1` relative error in density against exact Riemann solution.
+    pub l1_rho: f64,
+    /// `L1` relative error in pressure against exact Riemann solution.
+    pub l1_pressure: f64,
+    /// `true` when both `l1_rho < 0.025` and `l1_pressure < 0.025`.
+    pub passed: bool,
+}
+
+/// Summary of the periodic-box 3D Sedov-Taylor point blast gate.
+#[derive(Debug, Clone, Copy)]
+pub struct SedovGateReport {
+    /// Number of particles (`n_side^3`).
+    pub n_particles: usize,
+    /// Measured shock radius at `t1`.
+    pub r1_meas: f64,
+    /// Exact Sedov-Taylor radius at `t1`.
+    pub r1_exact: f64,
+    /// Measured shock radius at `t2`.
+    pub r2_meas: f64,
+    /// Exact Sedov-Taylor radius at `t2`.
+    pub r2_exact: f64,
+    /// Measured power-law exponent `ln(r2/r1) / ln(t2/t1)`.
+    pub exponent: f64,
+    /// Relative total-energy conservation error.
+    pub rel_energy_err: f64,
+    /// `true` when both radii and exponent are within `3%`.
+    pub passed: bool,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors flat SoA arguments of periodic SPH density gather"
+)]
+fn pbox_gather_density_at_h(
+    i: usize,
+    xi: f64,
+    yi: f64,
+    zi: f64,
+    vxi: f64,
+    vyi: f64,
+    vzi: f64,
+    mi: f64,
+    h: f64,
+    state: &GalaxyState,
+    tree: &FlatLbvH,
+    pbox: PeriodicBox,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let search_r = 2.0 * h;
+    let search_r2 = search_r * search_r;
+    let mut rho = mi * wendland_c2(0.0, h);
+    let mut div_v_sum = 0.0_f64;
+    let mut cx = 0.0_f64;
+    let mut cy = 0.0_f64;
+    let mut cz = 0.0_f64;
+    let mut rdw = 0.0_f64;
+    let n_nodes = tree.left.len();
+    let mut cur = 0_usize;
+    while cur < n_nodes {
+        let skip = tree.skip_index.get(cur).copied().unwrap_or(EMPTY);
+        let d2_box = pbox.aabb_dist2(
+            xi,
+            yi,
+            zi,
+            tree.aabb_min_x.get(cur).copied().unwrap_or(0.0),
+            tree.aabb_min_y.get(cur).copied().unwrap_or(0.0),
+            tree.aabb_min_z.get(cur).copied().unwrap_or(0.0),
+            tree.aabb_max_x.get(cur).copied().unwrap_or(0.0),
+            tree.aabb_max_y.get(cur).copied().unwrap_or(0.0),
+            tree.aabb_max_z.get(cur).copied().unwrap_or(0.0),
+        );
+        if d2_box >= search_r2 {
+            if skip == EMPTY {
+                break;
+            }
+            cur = usize::try_from(skip).unwrap_or(n_nodes);
+            continue;
+        }
+        let lc = tree.left.get(cur).copied().unwrap_or(EMPTY);
+        if lc == EMPTY {
+            let ls = tree.leaf_start.get(cur).copied().unwrap_or(0);
+            let cnt = tree.leaf_count.get(cur).copied().unwrap_or(0);
+            if let (Ok(start), Ok(count)) = (usize::try_from(ls), usize::try_from(cnt)) {
+                for slot in start..start.saturating_add(count) {
+                    let Some(j) = tree
+                        .sorted_indices
+                        .get(slot)
+                        .copied()
+                        .and_then(|v| usize::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    if j == i {
+                        continue;
+                    }
+                    let (Some(&xj), Some(&yj), Some(&zj), Some(&mj)) = (
+                        state.x.get(j),
+                        state.y.get(j),
+                        state.z.get(j),
+                        state.mass.get(j),
+                    ) else {
+                        continue;
+                    };
+                    let rx = minimum_image(xi - xj, pbox.lx);
+                    let ry = minimum_image(yi - yj, pbox.ly);
+                    let rz = minimum_image(zi - zj, pbox.lz);
+                    let r2 = rx * rx + ry * ry + rz * rz;
+                    if r2 >= search_r2 || r2 <= 0.0 {
+                        continue;
+                    }
+                    let r = r2.sqrt();
+                    let q = r / h;
+                    rho += mj * wendland_c2(q, h);
+                    let dw = wendland_c2_grad(q, h);
+                    rdw += mj * r * dw;
+                    let dw_inv_r = dw / r;
+                    let vxr = vxi - state.vx.get(j).copied().unwrap_or(0.0);
+                    let vyr = vyi - state.vy.get(j).copied().unwrap_or(0.0);
+                    let vzr = vzi - state.vz.get(j).copied().unwrap_or(0.0);
+                    div_v_sum -= mj * (vxr * rx + vyr * ry + vzr * rz) * dw_inv_r;
+                    cx -= mj * (vyr * rz - vzr * ry) * dw_inv_r;
+                    cy -= mj * (vzr * rx - vxr * rz) * dw_inv_r;
+                    cz -= mj * (vxr * ry - vyr * rx) * dw_inv_r;
+                }
+            }
+            if skip == EMPTY {
+                break;
+            }
+            cur = usize::try_from(skip).unwrap_or(n_nodes);
+        } else {
+            cur = cur.saturating_add(1);
+        }
+    }
+    (rho, div_v_sum, cx, cy, cz, rdw)
+}
+
+/// Computes periodic adaptive smoothing length `h`, density `rho`, pressure,
+/// sound speed, and Balsara switch for all gas particles.
+pub fn compute_periodic_sph_density_h(
+    state: &GalaxyState,
+    gas: &mut GasState,
+    tree: &FlatLbvH,
+    params: &SphParams,
+    pbox: PeriodicBox,
+) {
+    let mut omega = vec![1.0_f64; state.len()];
+    compute_periodic_sph_density_h_grad_h(state, gas, tree, params, pbox, &mut omega);
+}
+
+/// Computes periodic adaptive smoothing length `h`, density `rho`, pressure,
+/// sound speed, Balsara switch, and Springel-Hernquist (2002) `grad_h` factor
+/// `omega_i = max(0.25, -sum(m_j r dW/dr) / (3 rho_i))`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "periodic adaptive-h Wendland C2 SPH density + grad_h iteration"
+)]
+pub fn compute_periodic_sph_density_h_grad_h(
+    state: &GalaxyState,
+    gas: &mut GasState,
+    tree: &FlatLbvH,
+    params: &SphParams,
+    pbox: PeriodicBox,
+    omega_out: &mut [f64],
+) {
+    if gas.particle_to_gas.len() != state.len() {
+        gas.rebuild_index_maps(state);
+    }
+    let n = state.len();
+    if n == 0 {
+        return;
+    }
+    let gamma = params.gamma;
+    let gm1 = gamma - 1.0;
+    let four_pi_3 = 4.0 * std::f64::consts::PI / 3.0;
+    let vol_box = pbox.lx * pbox.ly * pbox.lz;
+    let h_def =
+        (deterministic_cbrt_pos(vol_box / f64::from(u32::try_from(n).unwrap_or(1)))
+            * 1.35)
+            .max(params.h_min);
+    let h_max = (0.48 * pbox.lx.min(pbox.ly).min(pbox.lz)).max(h_def);
+    let mut results = vec![
+        (
+            0.0_f64, h_def, 0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64, 0.0_f64, 1.0_f64
+        );
+        n
+    ];
+
+    let eval_one = |i: usize| -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+        let xi = state.x.get(i).copied().unwrap_or(0.0);
+        let yi = state.y.get(i).copied().unwrap_or(0.0);
+        let zi = state.z.get(i).copied().unwrap_or(0.0);
+        let vxi = state.vx.get(i).copied().unwrap_or(0.0);
+        let vyi = state.vy.get(i).copied().unwrap_or(0.0);
+        let vzi = state.vz.get(i).copied().unwrap_or(0.0);
+        let mi = state.mass.get(i).copied().unwrap_or(0.0);
+        let u_i = gas.u_int.get(i).copied().unwrap_or(0.0).max(0.0);
+        let prev_h = gas.h_smooth.get(i).copied().unwrap_or(0.0);
+        let mut h = if prev_h > params.h_min && prev_h.is_finite() {
+            prev_h.min(h_max)
+        } else {
+            h_def
+        };
+        let (mut rho, mut dv, mut cx, mut cy, mut cz, mut rdw) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for it in 0..14_u32 {
+            let r = pbox_gather_density_at_h(
+                i, xi, yi, zi, vxi, vyi, vzi, mi, h, state, tree, pbox,
+            );
+            rho = r.0;
+            dv = r.1;
+            cx = r.2;
+            cy = r.3;
+            cz = r.4;
+            rdw = r.5;
+            if it == 13 || mi <= 0.0 {
+                break;
+            }
+            let n_eff = four_pi_3 * (2.0 * h) * (2.0 * h) * (2.0 * h) * rho / mi;
+            if n_eff <= 0.0 {
+                h = (h * 1.3).min(h_max);
+                continue;
+            }
+            if (n_eff - params.n_ngb_target).abs() < 0.25 {
+                break;
+            }
+            let ratio =
+                deterministic_cbrt_pos(params.n_ngb_target / n_eff).clamp(0.7, 1.4);
+            let h_next = (h * ratio).clamp(params.h_min, h_max);
+            if (h_next - h).abs() <= 1.0e-5 * h {
+                break;
+            }
+            h = h_next;
+        }
+        let inv_rho = if rho > 0.0 { 1.0 / rho } else { 0.0 };
+        let div_v = dv * inv_rho;
+        let curl_mag = (cx * cx + cy * cy + cz * cz).sqrt() * inv_rho;
+        let cs = (gamma * gm1 * u_i.max(1.0e-8)).sqrt();
+        let fi = balsara_factor(div_v, curl_mag, cs, h);
+        let pi = gm1 * rho * u_i;
+        let omega_i = (-rdw / (3.0 * rho.max(1.0e-12))).max(0.25);
+        (rho, h, div_v, curl_mag, fi, pi, cs, omega_i)
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let chunk = n.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (ci, slice) in results.chunks_mut(chunk).enumerate() {
+            let base = ci * chunk;
+            s.spawn(move || {
+                for (loc, slot) in slice.iter_mut().enumerate() {
+                    *slot = eval_one(base + loc);
+                }
+            });
+        }
+    });
+    for (i, &(r, h, dv, cm, fi, pi, cs, om)) in results.iter().enumerate() {
+        if let Some(d) = gas.rho.get_mut(i) {
+            *d = r;
+        }
+        if let Some(d) = gas.h_smooth.get_mut(i) {
+            *d = h;
+        }
+        if let Some(d) = gas.div_v.get_mut(i) {
+            *d = dv;
+        }
+        if let Some(d) = gas.curl_v.get_mut(i) {
+            *d = cm;
+        }
+        if let Some(d) = gas.balsara_f.get_mut(i) {
+            *d = fi;
+        }
+        if let Some(d) = gas.pressure.get_mut(i) {
+            *d = pi;
+        }
+        if let Some(d) = gas.sound_speed.get_mut(i) {
+            *d = cs;
+        }
+        if let Some(d) = omega_out.get_mut(i) {
+            *d = om;
+        }
+    }
+}
+
+/// Computes periodic SPH pressure + Monaghan viscosity + optional Price (2008)
+/// artificial thermal conductivity (`alpha_u`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "delegates to SH02 periodic force solver with unit grad_h"
+)]
+pub fn compute_periodic_sph_forces(
+    state: &GalaxyState,
+    gas: &GasState,
+    tree: &FlatLbvH,
+    params: &SphParams,
+    pbox: PeriodicBox,
+    use_balsara: bool,
+    alpha_u: f64,
+    ax_out: &mut [f64],
+    ay_out: &mut [f64],
+    az_out: &mut [f64],
+    du_out: &mut [f64],
+) {
+    let omega = vec![1.0_f64; state.len()];
+    compute_periodic_sph_forces_sh02(
+        state,
+        gas,
+        tree,
+        params,
+        pbox,
+        &omega,
+        use_balsara,
+        alpha_u,
+        ax_out,
+        ay_out,
+        az_out,
+        du_out,
+    );
+}
+
+/// Computes periodic Springel-Hernquist (2002) `grad_h` SPH pressure +
+/// Monaghan viscosity + Price (2008) artificial thermal conductivity.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::manual_midpoint,
+    reason = "periodic SH02 grad_h SPH force loop + Price conductivity"
+)]
+pub fn compute_periodic_sph_forces_sh02(
+    state: &GalaxyState,
+    gas: &GasState,
+    tree: &FlatLbvH,
+    params: &SphParams,
+    pbox: PeriodicBox,
+    omega: &[f64],
+    use_balsara: bool,
+    alpha_u: f64,
+    ax_out: &mut [f64],
+    ay_out: &mut [f64],
+    az_out: &mut [f64],
+    du_out: &mut [f64],
+) {
+    let n = state.len();
+    let n_nodes = tree.left.len();
+    let mut res = vec![(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); n];
+
+    let eval_one = |i: usize| -> (f64, f64, f64, f64) {
+        let xi = state.x.get(i).copied().unwrap_or(0.0);
+        let yi = state.y.get(i).copied().unwrap_or(0.0);
+        let zi = state.z.get(i).copied().unwrap_or(0.0);
+        let vxi = state.vx.get(i).copied().unwrap_or(0.0);
+        let vyi = state.vy.get(i).copied().unwrap_or(0.0);
+        let vzi = state.vz.get(i).copied().unwrap_or(0.0);
+        let rho_i = gas.rho.get(i).copied().unwrap_or(0.0);
+        let h_i = gas.h_smooth.get(i).copied().unwrap_or(0.0);
+        let p_i = gas.pressure.get(i).copied().unwrap_or(0.0);
+        let u_i = gas.u_int.get(i).copied().unwrap_or(0.0);
+        let c_i = gas.sound_speed.get(i).copied().unwrap_or(0.0);
+        let om_i = omega.get(i).copied().unwrap_or(1.0).max(0.25);
+        let f_i = if use_balsara {
+            gas.balsara_f.get(i).copied().unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        if rho_i <= 0.0 || h_i <= 0.0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let pt_i = p_i / (om_i * rho_i * rho_i);
+        let (mut axi, mut ayi, mut azi, mut dui) = (0.0, 0.0, 0.0, 0.0);
+        let mut cur = 0_usize;
+        while cur < n_nodes {
+            let skip = tree.skip_index.get(cur).copied().unwrap_or(EMPTY);
+            let node_max_h = tree.max_h_smooth.get(cur).copied().unwrap_or(0.0);
+            let sr = 2.0 * h_i.max(node_max_h);
+            let d2_box = pbox.aabb_dist2(
+                xi,
+                yi,
+                zi,
+                tree.aabb_min_x.get(cur).copied().unwrap_or(0.0),
+                tree.aabb_min_y.get(cur).copied().unwrap_or(0.0),
+                tree.aabb_min_z.get(cur).copied().unwrap_or(0.0),
+                tree.aabb_max_x.get(cur).copied().unwrap_or(0.0),
+                tree.aabb_max_y.get(cur).copied().unwrap_or(0.0),
+                tree.aabb_max_z.get(cur).copied().unwrap_or(0.0),
+            );
+            if d2_box >= sr * sr {
+                if skip == EMPTY {
+                    break;
+                }
+                cur = usize::try_from(skip).unwrap_or(n_nodes);
+                continue;
+            }
+            let lc = tree.left.get(cur).copied().unwrap_or(EMPTY);
+            if lc == EMPTY {
+                let ls = tree.leaf_start.get(cur).copied().unwrap_or(0);
+                let cnt = tree.leaf_count.get(cur).copied().unwrap_or(0);
+                if let (Ok(start), Ok(count)) =
+                    (usize::try_from(ls), usize::try_from(cnt))
+                {
+                    for slot in start..start.saturating_add(count) {
+                        let Some(j) = tree
+                            .sorted_indices
+                            .get(slot)
+                            .copied()
+                            .and_then(|v| usize::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        if j == i {
+                            continue;
+                        }
+                        let rho_j = gas.rho.get(j).copied().unwrap_or(0.0);
+                        let h_j = gas.h_smooth.get(j).copied().unwrap_or(0.0);
+                        if rho_j <= 0.0 || h_j <= 0.0 {
+                            continue;
+                        }
+                        let dx = minimum_image(
+                            state.x.get(j).copied().unwrap_or(0.0) - xi,
+                            pbox.lx,
+                        );
+                        let dy = minimum_image(
+                            state.y.get(j).copied().unwrap_or(0.0) - yi,
+                            pbox.ly,
+                        );
+                        let dz = minimum_image(
+                            state.z.get(j).copied().unwrap_or(0.0) - zi,
+                            pbox.lz,
+                        );
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        let rmax = 2.0 * h_i.max(h_j);
+                        if r2 >= rmax * rmax || r2 <= 0.0 {
+                            continue;
+                        }
+                        let mj = state.mass.get(j).copied().unwrap_or(0.0);
+                        let r = r2.sqrt();
+                        let inv_r = 1.0 / r;
+                        let dw_i = wendland_c2_grad(r / h_i, h_i);
+                        let dw_j = wendland_c2_grad(r / h_j, h_j);
+                        let grad_w = 0.5 * (dw_i + dw_j);
+                        let p_j = gas.pressure.get(j).copied().unwrap_or(0.0);
+                        let om_j = omega.get(j).copied().unwrap_or(1.0).max(0.25);
+                        let pt_j = p_j / (om_j * rho_j * rho_j);
+                        let vxr = vxi - state.vx.get(j).copied().unwrap_or(0.0);
+                        let vyr = vyi - state.vy.get(j).copied().unwrap_or(0.0);
+                        let vzr = vzi - state.vz.get(j).copied().unwrap_or(0.0);
+                        let v_dot_r = vxr * (-dx) + vyr * (-dy) + vzr * (-dz);
+                        let rho_bar = 0.5 * (rho_i + rho_j);
+                        let mut visc = 0.0_f64;
+                        if v_dot_r < 0.0 {
+                            let c_j = gas.sound_speed.get(j).copied().unwrap_or(0.0);
+                            let f_j = if use_balsara {
+                                gas.balsara_f.get(j).copied().unwrap_or(1.0)
+                            } else {
+                                1.0
+                            };
+                            let h_bar = 0.5 * (h_i + h_j);
+                            let c_bar = 0.5 * (c_i + c_j);
+                            let mu = h_bar * v_dot_r / (r2 + 0.01 * h_bar * h_bar);
+                            visc = (-params.alpha_visc * c_bar * mu
+                                + params.beta_visc * mu * mu)
+                                / rho_bar
+                                * (0.5 * (f_i + f_j));
+                        }
+                        let fac =
+                            mj * (pt_i * dw_i + pt_j * dw_j + visc * grad_w) * inv_r;
+                        axi += fac * dx;
+                        ayi += fac * dy;
+                        azi += fac * dz;
+                        dui += mj * (pt_i * dw_i + 0.5 * visc * grad_w) * v_dot_r * inv_r;
+                        if alpha_u > 0.0 {
+                            let u_j = gas.u_int.get(j).copied().unwrap_or(0.0);
+                            let v_sig_u = ((p_i - p_j).abs() / rho_bar).sqrt();
+                            dui +=
+                                alpha_u * mj * v_sig_u * (u_i - u_j) * grad_w / rho_bar;
+                        }
+                    }
+                }
+                if skip == EMPTY {
+                    break;
+                }
+                cur = usize::try_from(skip).unwrap_or(n_nodes);
+            } else {
+                cur = cur.saturating_add(1);
+            }
+        }
+        (axi, ayi, azi, dui)
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let chunk = n.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (ci, slice) in res.chunks_mut(chunk).enumerate() {
+            let base = ci * chunk;
+            s.spawn(move || {
+                for (loc, slot) in slice.iter_mut().enumerate() {
+                    *slot = eval_one(base + loc);
+                }
+            });
+        }
+    });
+    for (i, &(ax, ay, az, du)) in res.iter().enumerate() {
+        if let Some(d) = ax_out.get_mut(i) {
+            *d = ax;
+        }
+        if let Some(d) = ay_out.get_mut(i) {
+            *d = ay;
+        }
+        if let Some(d) = az_out.get_mut(i) {
+            *d = az;
+        }
+        if let Some(d) = du_out.get_mut(i) {
+            *d = du;
+        }
+    }
+}
+
+/// Generates a deterministic relaxed 3D periodic glass unit cube in `[0, 1)^3`.
+fn make_periodic_glass_cube(m_side: u32) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    use atome_mc_kernel::rng::{CounterRng, SplitMix64};
+    let n_side = m_side.max(2);
+    let n = usize::try_from(n_side * n_side * n_side).unwrap_or(8);
+    let m_f = f64::from(n_side);
+    let mut rng = SplitMix64::from_state(0xCAFE_BABE_1234_5678);
+    let mut gx = Vec::with_capacity(n);
+    let mut gy = Vec::with_capacity(n);
+    let mut gz = Vec::with_capacity(n);
+    let wrap01 = |v: f64| -> f64 { v - v.floor() };
+    for ix in 0..n_side {
+        for iy in 0..n_side {
+            for iz in 0..n_side {
+                let jx = rng.next_f64().unwrap_or(0.5) - 0.5;
+                let jy = rng.next_f64().unwrap_or(0.5) - 0.5;
+                let jz = rng.next_f64().unwrap_or(0.5) - 0.5;
+                gx.push(wrap01((f64::from(ix) + 0.5 + 0.6 * jx) / m_f));
+                gy.push(wrap01((f64::from(iy) + 0.5 + 0.6 * jy) / m_f));
+                gz.push(wrap01((f64::from(iz) + 0.5 + 0.6 * jz) / m_f));
+            }
+        }
+    }
+    let h = 1.35 / m_f;
+    let h2_4 = 4.0 * h * h;
+    let step = 0.08 / (m_f * m_f * f64::from(u32::try_from(n).unwrap_or(1)));
+    let mut fx = vec![0.0_f64; n];
+    let mut fy = vec![0.0_f64; n];
+    let mut fz = vec![0.0_f64; n];
+    for _ in 0..40_u32 {
+        fx.fill(0.0);
+        fy.fill(0.0);
+        fz.fill(0.0);
+        for i in 0..n {
+            let xi = gx.get(i).copied().unwrap_or(0.0);
+            let yi = gy.get(i).copied().unwrap_or(0.0);
+            let zi = gz.get(i).copied().unwrap_or(0.0);
+            let (mut fxi, mut fyi, mut fzi) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let dx = minimum_image(gx.get(j).copied().unwrap_or(0.0) - xi, 1.0);
+                let dy = minimum_image(gy.get(j).copied().unwrap_or(0.0) - yi, 1.0);
+                let dz = minimum_image(gz.get(j).copied().unwrap_or(0.0) - zi, 1.0);
+                let r2 = dx * dx + dy * dy + dz * dz;
+                if r2 > 0.0 && r2 < h2_4 {
+                    let r = r2.sqrt();
+                    let gw = wendland_c2_grad(r / h, h) / r;
+                    fxi += gw * dx;
+                    fyi += gw * dy;
+                    fzi += gw * dz;
+                }
+            }
+            if let Some(d) = fx.get_mut(i) {
+                *d = fxi;
+            }
+            if let Some(d) = fy.get_mut(i) {
+                *d = fyi;
+            }
+            if let Some(d) = fz.get_mut(i) {
+                *d = fzi;
+            }
+        }
+        for i in 0..n {
+            if let Some(v) = gx.get_mut(i) {
+                *v = wrap01(*v + step * fx.get(i).copied().unwrap_or(0.0));
+            }
+            if let Some(v) = gy.get_mut(i) {
+                *v = wrap01(*v + step * fy.get(i).copied().unwrap_or(0.0));
+            }
+            if let Some(v) = gz.get_mut(i) {
+                *v = wrap01(*v + step * fz.get(i).copied().unwrap_or(0.0));
+            }
+        }
+    }
+    (gx, gy, gz)
+}
+
+/// Runs the periodic-box 3D Sod shock tube validation gate (`L1 < 2.5%`)
+/// using a relaxed 3D glass IC and Springel-Hernquist (2002) `grad_h` SPH.
+#[allow(
+    clippy::too_many_lines,
+    reason = "sets up relaxed 3D glass Sod IC, evolves SH02 KDK, measures L1 error"
+)]
+#[must_use]
+pub fn run_periodic_sod_3d_gate() -> SodGateReport {
+    let m_side = 6_u32;
+    let tiles_x_r = 12_u32;
+    let (gx, gy, gz) = make_periodic_glass_cube(m_side);
+    let ng = gx.len();
+    let tile_r = 1.0 / f64::from(tiles_x_r);
+    let tile_l = 0.5 * tile_r;
+    let pbox = PeriodicBox {
+        lx: 2.0,
+        ly: tile_r,
+        lz: tile_r,
+    };
+    let gamma = 1.4_f64;
+    let params = SphParams {
+        gamma,
+        n_ngb_target: 64.0,
+        c_cfl: 0.25,
+        alpha_visc: 1.0,
+        beta_visc: 2.0,
+        h_min: 0.001,
+        ..SphParams::default()
+    };
+    let dx_l = tile_l / f64::from(m_side);
+    let m_part = dx_l * dx_l * dx_l;
+
+    let mut x = Vec::with_capacity(ng * usize::try_from(tiles_x_r).unwrap_or(1) * 9);
+    let mut y = Vec::with_capacity(x.capacity());
+    let mut z = Vec::with_capacity(x.capacity());
+    let mut u0 = Vec::with_capacity(x.capacity());
+    for tx in 0..(2 * tiles_x_r) {
+        for ty in 0..2_u32 {
+            for tz in 0..2_u32 {
+                for k in 0..ng {
+                    x.push(
+                        -0.5 + (f64::from(tx) + gx.get(k).copied().unwrap_or(0.0))
+                            * tile_l,
+                    );
+                    y.push(
+                        -0.5 * pbox.ly
+                            + (f64::from(ty) + gy.get(k).copied().unwrap_or(0.0))
+                                * tile_l,
+                    );
+                    z.push(
+                        -0.5 * pbox.lz
+                            + (f64::from(tz) + gz.get(k).copied().unwrap_or(0.0))
+                                * tile_l,
+                    );
+                    u0.push(1.0 / ((gamma - 1.0) * 1.0));
+                }
+            }
+        }
+    }
+    for tx in 0..tiles_x_r {
+        for k in 0..ng {
+            x.push(wrap_coord(
+                0.5 + (f64::from(tx) + gx.get(k).copied().unwrap_or(0.0)) * tile_r,
+                pbox.lx,
+            ));
+            y.push(-0.5 * pbox.ly + gy.get(k).copied().unwrap_or(0.0) * tile_r);
+            z.push(-0.5 * pbox.lz + gz.get(k).copied().unwrap_or(0.0) * tile_r);
+            u0.push(0.1 / ((gamma - 1.0) * 0.125));
+        }
+    }
+    let n = x.len();
+    let mut state = GalaxyState {
+        x,
+        y,
+        z,
+        vx: vec![0.0; n],
+        vy: vec![0.0; n],
+        vz: vec![0.0; n],
+        ax: vec![0.0; n],
+        ay: vec![0.0; n],
+        az: vec![0.0; n],
+        pot: vec![0.0; n],
+        mass: vec![m_part; n],
+        lum: vec![1.0; n],
+        temp_k: vec![5000.0; n],
+        kind: vec![ParticleKind::GasNebula; n],
+        time: 0.0,
+    };
+    let mut gas = GasState::zeros(n);
+    gas.u_int = u0;
+    gas.h_smooth = vec![1.25 * tile_r / f64::from(m_side); n];
+    gas.rebuild_index_maps(&state);
+    let mut omega = vec![1.0_f64; n];
+    let mut du = vec![0.0_f64; n];
+    let mut ax = vec![0.0_f64; n];
+    let mut ay = vec![0.0_f64; n];
+    let mut az = vec![0.0_f64; n];
+    let mut ws = crate::lbvh::LbvhWorkspace::new();
+    let mut tree = FlatLbvH::default();
+    let mut h_by_p = vec![0.0_f64; n];
+
+    let _ = tree.rebuild_into(&state, &mut ws);
+    compute_periodic_sph_density_h_grad_h(
+        &state, &mut gas, &tree, &params, pbox, &mut omega,
+    );
+    h_by_p.copy_from_slice(&gas.h_smooth);
+    tree.propagate_max_h_smooth(&h_by_p);
+    compute_periodic_sph_forces_sh02(
+        &state, &gas, &tree, &params, pbox, &omega, false, 1.0, &mut ax, &mut ay,
+        &mut az, &mut du,
+    );
+
+    let t_end = 0.20_f64;
+    let mut t = 0.0_f64;
+    let mut steps = 0_u32;
+    while t < t_end && steps < 400 {
+        let mut dt = 0.01_f64;
+        for i in 0..n {
+            let h = gas.h_smooth.get(i).copied().unwrap_or(0.02);
+            let cs = gas.sound_speed.get(i).copied().unwrap_or(1.0);
+            let vx = state.vx.get(i).copied().unwrap_or(0.0);
+            let vy = state.vy.get(i).copied().unwrap_or(0.0);
+            let vz = state.vz.get(i).copied().unwrap_or(0.0);
+            let vm = (vx * vx + vy * vy + vz * vz).sqrt();
+            let cfl = params.c_cfl * h / (cs + 1.2 * vm).max(1.0e-6);
+            if cfl < dt {
+                dt = cfl;
+            }
+        }
+        dt = dt.min(t_end - t).max(1.0e-6);
+        let hdt = 0.5 * dt;
+        for i in 0..n {
+            if let Some(v) = state.vx.get_mut(i) {
+                *v += hdt * ax.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vy.get_mut(i) {
+                *v += hdt * ay.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vz.get_mut(i) {
+                *v += hdt * az.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(p) = state.x.get_mut(i) {
+                *p = wrap_coord(
+                    *p + dt * state.vx.get(i).copied().unwrap_or(0.0),
+                    pbox.lx,
+                );
+            }
+            if let Some(p) = state.y.get_mut(i) {
+                *p = wrap_coord(
+                    *p + dt * state.vy.get(i).copied().unwrap_or(0.0),
+                    pbox.ly,
+                );
+            }
+            if let Some(p) = state.z.get_mut(i) {
+                *p = wrap_coord(
+                    *p + dt * state.vz.get(i).copied().unwrap_or(0.0),
+                    pbox.lz,
+                );
+            }
+            if let Some(u) = gas.u_int.get_mut(i) {
+                *u = (*u + hdt * du.get(i).copied().unwrap_or(0.0)).max(1.0e-5);
+            }
+        }
+        let _ = tree.rebuild_into(&state, &mut ws);
+        compute_periodic_sph_density_h_grad_h(
+            &state, &mut gas, &tree, &params, pbox, &mut omega,
+        );
+        h_by_p.copy_from_slice(&gas.h_smooth);
+        tree.propagate_max_h_smooth(&h_by_p);
+        compute_periodic_sph_forces_sh02(
+            &state, &gas, &tree, &params, pbox, &omega, false, 1.0, &mut ax, &mut ay,
+            &mut az, &mut du,
+        );
+        for i in 0..n {
+            if let Some(v) = state.vx.get_mut(i) {
+                *v += hdt * ax.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vy.get_mut(i) {
+                *v += hdt * ay.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vz.get_mut(i) {
+                *v += hdt * az.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(u) = gas.u_int.get_mut(i) {
+                *u = (*u + hdt * du.get(i).copied().unwrap_or(0.0)).max(1.0e-5);
+            }
+        }
+        t += dt;
+        steps = steps.saturating_add(1);
+    }
+
+    let _ = tree.rebuild_into(&state, &mut ws);
+    compute_periodic_sph_density_h_grad_h(
+        &state, &mut gas, &tree, &params, pbox, &mut omega,
+    );
+
+    // Compare particle density & pressure against exact Riemann solution.
+    let (mut err_r, mut sum_r, mut err_p, mut sum_p) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..n {
+        let px = state.x.get(i).copied().unwrap_or(0.0);
+        let xi = px.abs() - 0.5;
+        if xi.abs() > 0.42 {
+            continue;
+        }
+        let (re, pe) = sod_exact_riemann(xi, t);
+        let rm = gas.rho.get(i).copied().unwrap_or(0.0);
+        let pm = gas.pressure.get(i).copied().unwrap_or(0.0);
+        let w = 1.0 / rm.max(1.0e-3);
+        err_r += w * (rm - re).abs();
+        sum_r += w * re;
+        err_p += w * (pm - pe).abs();
+        sum_p += w * pe;
+    }
+    let l1_rho = err_r / sum_r.max(1.0e-12);
+    let l1_pressure = err_p / sum_p.max(1.0e-12);
+    let passed = l1_rho < 0.025 && l1_pressure < 0.025;
+    SodGateReport {
+        t_end: t,
+        n_particles: n,
+        steps,
+        l1_rho,
+        l1_pressure,
+        passed,
+    }
+}
+
+/// Runs the periodic-box 3D Sedov-Taylor point blast validation gate (`3%`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "sets up 3D periodic Sedov lattice, evolves KDK, measures R(t) scaling"
+)]
+#[must_use]
+pub fn run_periodic_sedov_3d_gate(n_side: u32) -> SedovGateReport {
+    let box_size = 1.0_f64;
+    let pbox = PeriodicBox::cube(box_size);
+    let gamma = 5.0 / 3.0;
+    let rho0 = 1.0_f64;
+    let e0 = 1.0_f64;
+    let dx = box_size / f64::from(n_side.max(8));
+    let m_part = rho0 * dx * dx * dx;
+    let params = SphParams {
+        gamma,
+        n_ngb_target: 50.0,
+        c_cfl: 0.20,
+        alpha_visc: 1.5,
+        beta_visc: 3.0,
+        h_min: 0.5 * dx,
+        ..SphParams::default()
+    };
+
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    let mut z = Vec::new();
+    let mut w_blast = Vec::new();
+    let h_dep = 1.6 * dx;
+    let mut w_sum = 0.0_f64;
+    for ix in 0..n_side {
+        for iy in 0..n_side {
+            for iz in 0..n_side {
+                let px = -0.5 + (f64::from(ix) + 0.5) * dx;
+                let py = -0.5 + (f64::from(iy) + 0.5) * dx;
+                let pz = -0.5 + (f64::from(iz) + 0.5) * dx;
+                let r = (px * px + py * py + pz * pz).sqrt();
+                let wk = wendland_c2(r / h_dep, h_dep);
+                w_sum += wk;
+                x.push(px);
+                y.push(py);
+                z.push(pz);
+                w_blast.push(wk);
+            }
+        }
+    }
+    let n = x.len();
+    let u_bg = 1.0e-4_f64;
+    let mut u_init = vec![u_bg; n];
+    for (u, &wk) in u_init.iter_mut().zip(&w_blast) {
+        if w_sum > 0.0 && wk > 0.0 {
+            *u += (e0 * (wk / w_sum)) / m_part;
+        }
+    }
+    let mut state = GalaxyState {
+        x,
+        y,
+        z,
+        vx: vec![0.0; n],
+        vy: vec![0.0; n],
+        vz: vec![0.0; n],
+        ax: vec![0.0; n],
+        ay: vec![0.0; n],
+        az: vec![0.0; n],
+        pot: vec![0.0; n],
+        mass: vec![m_part; n],
+        lum: vec![1.0; n],
+        temp_k: vec![5000.0; n],
+        kind: vec![ParticleKind::GasNebula; n],
+        time: 0.0,
+    };
+    let mut gas = GasState::zeros(n);
+    gas.u_int = u_init;
+    gas.rebuild_index_maps(&state);
+    let mut du = vec![0.0_f64; n];
+    let mut ax = vec![0.0_f64; n];
+    let mut ay = vec![0.0_f64; n];
+    let mut az = vec![0.0_f64; n];
+    let mut ws = crate::lbvh::LbvhWorkspace::new();
+    let mut tree = FlatLbvH::default();
+    let mut h_by_p = vec![0.0_f64; n];
+
+    let total_energy = |st: &GalaxyState, g: &GasState| -> f64 {
+        let mut e = 0.0_f64;
+        for i in 0..st.len() {
+            let m = st.mass.get(i).copied().unwrap_or(0.0);
+            let vx = st.vx.get(i).copied().unwrap_or(0.0);
+            let vy = st.vy.get(i).copied().unwrap_or(0.0);
+            let vz = st.vz.get(i).copied().unwrap_or(0.0);
+            let u = g.u_int.get(i).copied().unwrap_or(0.0);
+            e += m * (0.5 * (vx * vx + vy * vy + vz * vz) + u);
+        }
+        e
+    };
+    let measure_shock_r = |st: &GalaxyState, g: &GasState| -> f64 {
+        let n_b = 48_usize;
+        let r_max = 0.48_f64;
+        let mut rho_sum = vec![0.0_f64; n_b];
+        let mut cnt = vec![0_u32; n_b];
+        for i in 0..st.len() {
+            let r = (st.x.get(i).copied().unwrap_or(0.0).powi(2)
+                + st.y.get(i).copied().unwrap_or(0.0).powi(2)
+                + st.z.get(i).copied().unwrap_or(0.0).powi(2))
+            .sqrt();
+            if r >= r_max {
+                continue;
+            }
+            let b = ((r / r_max) * 48.0).clamp(0.0, 47.0);
+            let mut bi = 0_usize;
+            while f64::from(u32::try_from(bi + 1).unwrap_or(48)) <= b && bi < 47 {
+                bi += 1;
+            }
+            if let (Some(rs), Some(c)) = (rho_sum.get_mut(bi), cnt.get_mut(bi)) {
+                *rs += g.rho.get(i).copied().unwrap_or(0.0);
+                *c = c.saturating_add(1);
+            }
+        }
+        let mut peak = 0.0_f64;
+        let mut r_w = 0.0_f64;
+        let mut w_t = 0.0_f64;
+        for b in 0..n_b {
+            let c = cnt.get(b).copied().unwrap_or(0);
+            if c == 0 {
+                continue;
+            }
+            let avg = rho_sum.get(b).copied().unwrap_or(0.0) / f64::from(c);
+            if avg > peak {
+                peak = avg;
+            }
+        }
+        for b in 0..n_b {
+            let c = cnt.get(b).copied().unwrap_or(0);
+            if c == 0 {
+                continue;
+            }
+            let avg = rho_sum.get(b).copied().unwrap_or(0.0) / f64::from(c);
+            if avg >= 0.85 * peak {
+                let rb = (f64::from(u32::try_from(b).unwrap_or(0)) + 0.5) / 48.0 * r_max;
+                r_w += avg * rb;
+                w_t += avg;
+            }
+        }
+        if w_t > 0.0 { r_w / w_t } else { 0.0 }
+    };
+
+    let e_init = total_energy(&state, &gas);
+    let mut omega = vec![1.0_f64; n];
+    let _ = tree.rebuild_into(&state, &mut ws);
+    compute_periodic_sph_density_h_grad_h(
+        &state, &mut gas, &tree, &params, pbox, &mut omega,
+    );
+    h_by_p.copy_from_slice(&gas.h_smooth);
+    tree.propagate_max_h_smooth(&h_by_p);
+    compute_periodic_sph_forces_sh02(
+        &state, &gas, &tree, &params, pbox, &omega, false, 0.50, &mut ax, &mut ay,
+        &mut az, &mut du,
+    );
+
+    let t1 = 0.025_f64;
+    let t2 = 0.050_f64;
+    let mut t = 0.0_f64;
+    let mut r1_meas = 0.0_f64;
+    let mut recorded_1 = false;
+    let mut steps = 0_u32;
+    while t < t2 && steps < 500 {
+        let mut dt = 0.004_f64;
+        for i in 0..n {
+            let h = gas.h_smooth.get(i).copied().unwrap_or(dx);
+            let cs = gas.sound_speed.get(i).copied().unwrap_or(1.0);
+            let vx = state.vx.get(i).copied().unwrap_or(0.0);
+            let vy = state.vy.get(i).copied().unwrap_or(0.0);
+            let vz = state.vz.get(i).copied().unwrap_or(0.0);
+            let vm = (vx * vx + vy * vy + vz * vz).sqrt();
+            let cfl = params.c_cfl * h / (cs + 1.2 * vm).max(1.0e-6);
+            if cfl < dt {
+                dt = cfl;
+            }
+        }
+        let target = if recorded_1 { t2 } else { t1 };
+        dt = dt.clamp(5.0e-5, (target - t).max(5.0e-5));
+        let hdt = 0.5 * dt;
+        for i in 0..n {
+            if let Some(v) = state.vx.get_mut(i) {
+                *v += hdt * ax.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vy.get_mut(i) {
+                *v += hdt * ay.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vz.get_mut(i) {
+                *v += hdt * az.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(p) = state.x.get_mut(i) {
+                *p = wrap_coord(
+                    *p + dt * state.vx.get(i).copied().unwrap_or(0.0),
+                    box_size,
+                );
+            }
+            if let Some(p) = state.y.get_mut(i) {
+                *p = wrap_coord(
+                    *p + dt * state.vy.get(i).copied().unwrap_or(0.0),
+                    box_size,
+                );
+            }
+            if let Some(p) = state.z.get_mut(i) {
+                *p = wrap_coord(
+                    *p + dt * state.vz.get(i).copied().unwrap_or(0.0),
+                    box_size,
+                );
+            }
+            if let Some(u) = gas.u_int.get_mut(i) {
+                *u = (*u + hdt * du.get(i).copied().unwrap_or(0.0)).max(1.0e-6);
+            }
+        }
+        let _ = tree.rebuild_into(&state, &mut ws);
+        compute_periodic_sph_density_h_grad_h(
+            &state, &mut gas, &tree, &params, pbox, &mut omega,
+        );
+        h_by_p.copy_from_slice(&gas.h_smooth);
+        tree.propagate_max_h_smooth(&h_by_p);
+        compute_periodic_sph_forces_sh02(
+            &state, &gas, &tree, &params, pbox, &omega, false, 0.50, &mut ax, &mut ay,
+            &mut az, &mut du,
+        );
+        for i in 0..n {
+            if let Some(v) = state.vx.get_mut(i) {
+                *v += hdt * ax.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vy.get_mut(i) {
+                *v += hdt * ay.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(v) = state.vz.get_mut(i) {
+                *v += hdt * az.get(i).copied().unwrap_or(0.0);
+            }
+            if let Some(u) = gas.u_int.get_mut(i) {
+                *u = (*u + hdt * du.get(i).copied().unwrap_or(0.0)).max(1.0e-6);
+            }
+        }
+        t += dt;
+        steps = steps.saturating_add(1);
+        if !recorded_1 && t >= t1 - 1.0e-7 {
+            r1_meas = measure_shock_r(&state, &gas);
+            recorded_1 = true;
+        }
+    }
+    let r2_meas = measure_shock_r(&state, &gas);
+    let r1_exact = sedov_taylor_radius(t1, e0, rho0, gamma);
+    let r2_exact = sedov_taylor_radius(t2, e0, rho0, gamma);
+    let exponent = if r1_meas > 0.0 && r2_meas > r1_meas {
+        (r2_meas / r1_meas).ln() / (t2 / t1).ln()
+    } else {
+        0.0
+    };
+    let e_fin = total_energy(&state, &gas);
+    let rel_energy_err = (e_fin - e_init).abs() / e_init.max(1.0e-12);
+    let e1 = (r1_meas - r1_exact).abs() / r1_exact.max(1.0e-12);
+    let e2 = (r2_meas - r2_exact).abs() / r2_exact.max(1.0e-12);
+    let passed = e1 < 0.03 && e2 < 0.03 && (exponent - 0.4).abs() < 0.03;
+    SedovGateReport {
+        n_particles: n,
+        r1_meas,
+        r1_exact,
+        r2_meas,
+        r2_exact,
+        exponent,
+        rel_energy_err,
+        passed,
+    }
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]
@@ -553,6 +1706,21 @@ mod tests {
             (ratio - expected).abs() < 1.0e-10,
             "ratio={ratio}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn periodic_sod_3d_gate_passes() {
+        let rep = run_periodic_sod_3d_gate();
+        assert!(
+            rep.passed && rep.l1_rho < 0.025 && rep.l1_pressure < 0.025,
+            "Sod gate failed: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn periodic_sedov_3d_gate_passes() {
+        let rep = run_periodic_sedov_3d_gate(20);
+        assert!(rep.passed, "Sedov gate failed: {rep:?}");
     }
 
     #[test]

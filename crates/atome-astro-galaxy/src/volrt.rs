@@ -1367,14 +1367,201 @@ fn block_exit_dt(grid: &VoxelGrid, bc: [usize; 3], pos: [f64; 3], dir: [f64; 3])
     dx.min(dy).min(dz)
 }
 
+/// Parameterized chromatic extinction law shared across Track C (galaxies),
+/// Track C6 (AGN synchrotron), and Track D2 (planetary atmospheres).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExtinctionLaw {
+    /// Cardelli-Clayton-Mathis Milky Way dust (`0.68 : 1.00 : 1.44`).
+    CardelliMilkyWay,
+    /// Mildly chromatic synchrotron plasma attenuation.
+    Synchrotron,
+    /// Rayleigh (`lambda^-4`) + neutral Mie aerosol law for planetary shells.
+    RayleighMie {
+        /// Effective RGB wavelengths normalized to V-band (`550 nm`).
+        lambda_rgb: [f64; 3],
+        /// Aerosol Mie fraction in `[0, 1]`.
+        mie_frac: f64,
+    },
+}
+
+impl ExtinctionLaw {
+    /// Returns `(R, G, B)` extinction ratios normalized to V-band.
+    #[inline]
+    #[must_use]
+    pub fn rgb_ratios(self) -> [f64; 3] {
+        match self {
+            Self::CardelliMilkyWay => CCM_EXTINCTION_RGB,
+            Self::Synchrotron => [0.88, 1.00, 1.18],
+            Self::RayleighMie {
+                lambda_rgb,
+                mie_frac,
+            } => {
+                let mf = mie_frac.clamp(0.0, 1.0);
+                let rf = 1.0 - mf;
+                let ray = |l: f64| {
+                    let s = l.max(0.2);
+                    let s2 = s * s;
+                    1.0 / (s2 * s2)
+                };
+                [
+                    rf * ray(lambda_rgb[0]) + mf,
+                    rf * ray(lambda_rgb[1]) + mf,
+                    rf * ray(lambda_rgb[2]) + mf,
+                ]
+            }
+        }
+    }
+}
+
+/// Parameterized dust/aerosol scattering phase function (Track C + D2 hook).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PhaseFunction {
+    /// Henyey-Greenstein anisotropic forward scattering.
+    HenyeyGreenstein {
+        /// Asymmetry factor `g in (-1, 1)`.
+        g: f64,
+        /// Single-scattering albedo `omega in [0, 1]`.
+        albedo: f64,
+    },
+    /// Symmetric Rayleigh dipole scattering (`3/4 * (1 + cos^2 theta)`).
+    Rayleigh,
+    /// Isotropic scattering.
+    Isotropic,
+}
+
+/// Explicit volumetric rendering style decoupling smooth spheroids (bulges,
+/// ellipticals, lenticulars) from clumpy spiral disk turbulence & H-II knots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolRtStyle {
+    /// Gain applied to fractal dust filament modulation (`1.0` = default).
+    pub dust_filament_gain: f64,
+    /// Gain applied to blue spiral-arm star-cloud modulation (`0.0` = smooth).
+    pub cloud_mod_gain: f64,
+    /// Multiplier applied to dust extinction coefficient `kappa_dust`.
+    pub dust_scale: f64,
+    /// Chromatic extinction law.
+    pub extinction: ExtinctionLaw,
+    /// Scattering phase function.
+    pub phase: PhaseFunction,
+    /// Multiplier for H-II emission knot prominence.
+    pub hii_gain: f64,
+}
+
+impl Default for VolRtStyle {
+    fn default() -> Self {
+        Self {
+            dust_filament_gain: 1.0,
+            cloud_mod_gain: 1.0,
+            dust_scale: 1.0,
+            extinction: ExtinctionLaw::CardelliMilkyWay,
+            phase: PhaseFunction::HenyeyGreenstein {
+                g: HG_G_DUST,
+                albedo: DUST_ALBEDO,
+            },
+            hii_gain: 1.0,
+        }
+    }
+}
+
+impl VolRtStyle {
+    /// Smooth pressure-supported spheroid style (Elliptical, Lenticular).
+    #[must_use]
+    pub const fn smooth_spheroid() -> Self {
+        Self {
+            dust_filament_gain: 0.4,
+            cloud_mod_gain: 0.0,
+            dust_scale: 1.0,
+            extinction: ExtinctionLaw::CardelliMilkyWay,
+            phase: PhaseFunction::HenyeyGreenstein {
+                g: HG_G_DUST,
+                albedo: DUST_ALBEDO,
+            },
+            hii_gain: 0.0,
+        }
+    }
+
+    /// Silky golden Sombrero (`M104`) style with crisp equatorial dust rim.
+    #[must_use]
+    pub const fn sombrero() -> Self {
+        Self {
+            dust_filament_gain: 1.0,
+            cloud_mod_gain: 0.0,
+            dust_scale: 1.25,
+            extinction: ExtinctionLaw::CardelliMilkyWay,
+            phase: PhaseFunction::HenyeyGreenstein {
+                g: HG_G_DUST,
+                albedo: DUST_ALBEDO,
+            },
+            hii_gain: 0.35,
+        }
+    }
+
+    /// High-contrast clumpy starburst style (`M82`, `Irr I/II`, `Antennae`).
+    #[must_use]
+    pub const fn starburst() -> Self {
+        Self {
+            dust_filament_gain: 1.15,
+            cloud_mod_gain: 1.25,
+            dust_scale: 1.15,
+            extinction: ExtinctionLaw::CardelliMilkyWay,
+            phase: PhaseFunction::HenyeyGreenstein {
+                g: HG_G_DUST,
+                albedo: DUST_ALBEDO,
+            },
+            hii_gain: 1.8,
+        }
+    }
+
+    /// Packs style scalars into the 6 trailing slots of `grid_f64[9..15]`.
+    #[must_use]
+    pub fn pack_style_f64(self) -> [f64; 6] {
+        let ext = self.extinction.rgb_ratios();
+        [
+            self.dust_filament_gain,
+            self.cloud_mod_gain,
+            self.dust_scale,
+            ext[0],
+            ext[1],
+            ext[2],
+        ]
+    }
+}
+
+/// Shared point-source shadow optical depth ray `tau(pos -> src)` reusable
+/// for AGN NLR cones, M82 superwinds, and Track D2 planetary terminators.
+#[must_use]
+pub fn trace_tau_to_source(
+    grid: &NestedVoxelGrid,
+    pos: [f64; 3],
+    src: [f64; 3],
+    ext_rgb: [f64; 3],
+    n_steps: u32,
+) -> [f64; 3] {
+    let steps = n_steps.max(1);
+    let vx = src[0] - pos[0];
+    let vy = src[1] - pos[1];
+    let vz = src[2] - pos[2];
+    let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+    if dist <= 1.0e-9 {
+        return [0.0; 3];
+    }
+    let dt = dist / f64::from(steps);
+    let mut tau_v = 0.0_f64;
+    for s in 0..steps {
+        let f = (f64::from(s) + 0.5) / f64::from(steps);
+        let p = [pos[0] + f * vx, pos[1] + f * vy, pos[2] + f * vz];
+        if let Some((kappa, _, _)) = sample_nested_trilinear(grid, p) {
+            tau_v += kappa.max(0.0) * dt;
+            if tau_v > 24.0 {
+                break;
+            }
+        }
+    }
+    [tau_v * ext_rgb[0], tau_v * ext_rgb[1], tau_v * ext_rgb[2]]
+}
+
 /// Traces one ray through both levels of [`NestedVoxelGrid`] using exact
-/// emission-absorption marching with chromatic Cardelli extinction, 1-padded
-/// `8x8x8` empty-block skipping, and bounded reflection sheen (angle-independent,
-/// zero slab-clipping artifacts across all 360° inclinations).
-#[allow(
-    clippy::too_many_lines,
-    reason = "mirrors galaxy_volrt_render_nested with 2-case occ-mask skip"
-)]
+/// emission-absorption marching with default `VolRtStyle` (`0`-ULP baseline).
 #[must_use]
 pub fn trace_nested_ray(
     grid: &NestedVoxelGrid,
@@ -1383,6 +1570,29 @@ pub fn trace_nested_ray(
     max_dist: f64,
     rng: &mut SplitMix64,
 ) -> ([f64; 3], [f64; 3]) {
+    trace_nested_ray_styled(grid, origin, dir, max_dist, rng, VolRtStyle::default())
+}
+
+/// Styled variant of [`trace_nested_ray`] honoring [`VolRtStyle`]. Uses exact
+/// `== 1.0` / `== 0.0` fast paths so `VolRtStyle::default()` matches the
+/// baseline `0`-ULP `VOLRT_NESTED` digest bit-for-bit.
+#[allow(
+    clippy::too_many_lines,
+    reason = "mirrors galaxy_volrt_render_nested with 2-case occ-mask skip + style"
+)]
+#[must_use]
+pub fn trace_nested_ray_styled(
+    grid: &NestedVoxelGrid,
+    origin: [f64; 3],
+    dir: [f64; 3],
+    max_dist: f64,
+    rng: &mut SplitMix64,
+    style: VolRtStyle,
+) -> ([f64; 3], [f64; 3]) {
+    let ext_rgb = style.extinction.rgb_ratios();
+    let df_gain = style.dust_filament_gain;
+    let cm_gain = style.cloud_mod_gain;
+    let d_scale = style.dust_scale;
     let Some((t0, t1)) = grid.outer.intersect_aabb(origin, dir) else {
         return ([0.0; 3], [0.0; 3]);
     };
@@ -1433,16 +1643,32 @@ pub fn trace_nested_ray(
             break;
         };
         let kappa = if kappa_raw > 0.0 {
-            kappa_raw * dust_filament_mod(pos[0], pos[1], pos[2])
+            let k_fil = if (df_gain - 1.0).abs() == 0.0 {
+                kappa_raw * dust_filament_mod(pos[0], pos[1], pos[2])
+            } else if df_gain <= 0.0 {
+                kappa_raw
+            } else {
+                let raw_f = dust_filament_mod(pos[0], pos[1], pos[2]);
+                kappa_raw * (1.0 + df_gain * (raw_f - 1.0)).max(0.05)
+            };
+            if (d_scale - 1.0).abs() == 0.0 {
+                k_fil
+            } else {
+                k_fil * d_scale.max(0.0)
+            }
         } else {
             0.0
         };
         let j_sum = j_rgb[0] + j_rgb[1] + j_rgb[2];
-        if j_sum > 0.0 {
+        if j_sum > 0.0 && cm_gain > 0.0 {
             let arm_wt =
                 (((j_rgb[2] - 0.96 * j_rgb[0]) / (j_sum + 1.0e-6)) * 2.6).clamp(0.0, 1.0);
             let sc_raw = star_cloud_mod(pos[0], pos[1], pos[2]);
-            let sc_mod = 1.0 + arm_wt * (sc_raw - 1.0);
+            let sc_mod = if (cm_gain - 1.0).abs() == 0.0 {
+                1.0 + arm_wt * (sc_raw - 1.0)
+            } else {
+                1.0 + arm_wt * cm_gain * (sc_raw - 1.0)
+            };
             j_rgb[0] *= sc_mod;
             j_rgb[1] *= sc_mod;
             j_rgb[2] *= sc_mod;
@@ -1452,9 +1678,9 @@ pub fn trace_nested_ray(
         let tr0 = (-tau[0]).exp();
         let tr1 = (-tau[1]).exp();
         let tr2 = (-tau[2]).exp();
-        let dtau0 = kappa * CCM_EXTINCTION_RGB[0] * step;
-        let dtau1 = kappa * CCM_EXTINCTION_RGB[1] * step;
-        let dtau2 = kappa * CCM_EXTINCTION_RGB[2] * step;
+        let dtau0 = kappa * ext_rgb[0] * step;
+        let dtau1 = kappa * ext_rgb[1] * step;
+        let dtau2 = kappa * ext_rgb[2] * step;
         // Midpoint transmittance integration (dust-free stars stay fully visible).
         let att0 = if dtau0 > 1.0e-6 {
             (1.0 - (-dtau0).exp()) / dtau0
@@ -1598,6 +1824,35 @@ pub fn render_volrt_tile_raw(
     tile_h: usize,
     seed: u64,
 ) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    render_volrt_tile_raw_styled(
+        grid,
+        cam,
+        y0,
+        tile_h,
+        seed,
+        VolRtStyle::default(),
+        None,
+        None,
+    )
+}
+
+/// Styled raw `(radiance, tau)` renderer with optional AGN/superwind/jet and
+/// cluster strong-lensing Einstein arc pass matching `galaxy_volrt_agn_pass`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches split CPU/CUDA VolRT render + optional AGN/lens pass"
+)]
+#[must_use]
+pub fn render_volrt_tile_raw_styled(
+    grid: &NestedVoxelGrid,
+    cam: &GalaxyCamera,
+    y0: usize,
+    tile_h: usize,
+    seed: u64,
+    style: VolRtStyle,
+    agn: Option<&crate::agn::AgnParams>,
+    lens: Option<&crate::agn::StrongLensParams>,
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
     let w = cam.width;
     let h = cam.height;
     let th = tile_h.min(h.saturating_sub(y0));
@@ -1606,6 +1861,8 @@ pub fn render_volrt_tile_raw(
         return (Vec::new(), Vec::new());
     }
     let basis = volrt_camera_basis(cam);
+    let agn_u = agn.map(crate::agn::AgnParams::pack_f64);
+    let lens_u = lens.map(crate::agn::StrongLensParams::pack_f64);
     let mut rad_out = vec![[0.0_f64; 3]; n_px];
     let mut tau_out = vec![[0.0_f64; 3]; n_px];
     let threads = std::thread::available_parallelism()
@@ -1635,13 +1892,43 @@ pub fn render_volrt_tile_raw(
                             .wrapping_mul(0x9E37_79B9_7F4A_7C15))
                         ^ u64::try_from(lx).unwrap_or(0);
                     let mut rng = SplitMix64::from_state(pseed);
-                    let (rad, tau) =
-                        trace_nested_ray(grid, basis.eye, dir, basis.max_dist, &mut rng);
-                    *r_px = [
-                        rad[0] * cam.exposure,
-                        rad[1] * cam.exposure,
-                        rad[2] * cam.exposure,
-                    ];
+                    let (rad, tau) = trace_nested_ray_styled(
+                        grid,
+                        basis.eye,
+                        dir,
+                        basis.max_dist,
+                        &mut rng,
+                        style,
+                    );
+                    let mut rr = rad[0] * cam.exposure;
+                    let mut rg = rad[1] * cam.exposure;
+                    let mut rb = rad[2] * cam.exposure;
+                    if let Some(ref au) = agn_u {
+                        let a_rgb = crate::agn::eval_agn_ray_packed(
+                            au,
+                            basis.eye,
+                            dir,
+                            basis.max_dist,
+                            tau,
+                        );
+                        rr += a_rgb[0] * cam.exposure;
+                        rg += a_rgb[1] * cam.exposure;
+                        rb += a_rgb[2] * cam.exposure;
+                    }
+                    if let Some(ref lu) = lens_u {
+                        let l_rgb = crate::agn::eval_strong_lens_arcs(
+                            lu,
+                            basis.eye,
+                            dir,
+                            basis.right,
+                            basis.up,
+                            basis.fwd,
+                        );
+                        rr += l_rgb[0] * cam.exposure;
+                        rg += l_rgb[1] * cam.exposure;
+                        rb += l_rgb[2] * cam.exposure;
+                    }
+                    *r_px = [rr, rg, rb];
                     *t_px = tau;
                 }
             });
@@ -2897,13 +3184,47 @@ pub fn render_volrt_tile(
     tile_h: usize,
     seed: u64,
 ) -> HdrImage {
+    render_volrt_tile_styled(
+        grid,
+        state,
+        gas,
+        cam,
+        y0,
+        tile_h,
+        seed,
+        VolRtStyle::default(),
+        None,
+        None,
+    )
+}
+
+/// Styled strip renderer supporting [`VolRtStyle`], optional AGN/superwind/jet
+/// pass, and optional cluster strong-lensing Einstein arcs.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors GPU VolRT tile renderer with style, AGN, and lensing"
+)]
+#[must_use]
+pub fn render_volrt_tile_styled(
+    grid: &NestedVoxelGrid,
+    state: &GalaxyState,
+    gas: &GasState,
+    cam: &GalaxyCamera,
+    y0: usize,
+    tile_h: usize,
+    seed: u64,
+    style: VolRtStyle,
+    agn: Option<&crate::agn::AgnParams>,
+    lens: Option<&crate::agn::StrongLensParams>,
+) -> HdrImage {
     let w = cam.width;
     let th = tile_h.min(cam.height.saturating_sub(y0));
     let mut img = HdrImage::zeros(w, th);
     if w == 0 || th == 0 {
         return img;
     }
-    let (rows, taus) = render_volrt_tile_raw(grid, cam, y0, th, seed);
+    let (rows, taus) =
+        render_volrt_tile_raw_styled(grid, cam, y0, th, seed, style, agn, lens);
     for (dst, rgb) in img.rgb_f32.iter_mut().zip(&rows) {
         *dst = [
             f64_to_f32_lossy(rgb[0]),

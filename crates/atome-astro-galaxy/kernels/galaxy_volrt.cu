@@ -1190,7 +1190,7 @@ volrt_pos_occ_idx(const f64 px, const f64 py, const f64 pz,
         && \pointer(out_jb, out_vox, read)
         && \pointer(out_occ, out_blk, read)
         && \pointer(cam_f64, 16, read)
-        && \pointer(grid_f64, 9, read)
+        && \pointer(grid_f64, 15, read)
         && \pointer(grid_u32, 6, read)
         && \pointer(out_r, width * tile_h, write)
         && \pointer(out_g, width * tile_h, write)
@@ -1476,17 +1476,38 @@ __launch_bounds__(256, 1) void galaxy_volrt_render_nested(
         if (!got_in && !got_out) {
             break;
         }
-        const atome_astro::f64 kv =
-            (k_raw > 0.0)
-                ? (k_raw * atome_astro::volrt_dust_filament_mod(px, py, pz))
-                : 0.0;
+        const atome_astro::f64 df_gain = atome_astro::ro_load(grid_f64 + 9);
+        const atome_astro::f64 cm_gain = atome_astro::ro_load(grid_f64 + 10);
+        const atome_astro::f64 d_scale = atome_astro::ro_load(grid_f64 + 11);
+        const atome_astro::f64 ext_r = atome_astro::ro_load(grid_f64 + 12);
+        const atome_astro::f64 ext_g = atome_astro::ro_load(grid_f64 + 13);
+        const atome_astro::f64 ext_b = atome_astro::ro_load(grid_f64 + 14);
+        atome_astro::f64 kv = 0.0;
+        if (k_raw > 0.0) {
+            atome_astro::f64 kf = k_raw;
+            if (df_gain == 1.0) {
+                kf = k_raw * atome_astro::volrt_dust_filament_mod(px, py, pz);
+            } else if (df_gain > 0.0) {
+                const atome_astro::f64 rf =
+                    atome_astro::volrt_dust_filament_mod(px, py, pz);
+                const atome_astro::f64 fm = 1.0 + df_gain * (rf - 1.0);
+                kf = k_raw * ((fm > 0.05) ? fm : 0.05);
+            }
+            if (d_scale == 1.0) {
+                kv = kf;
+            } else {
+                kv = kf * ((d_scale > 0.0) ? d_scale : 0.0);
+            }
+        }
         const atome_astro::f64 j_sum = jrv + jgv + jbv;
-        if (j_sum > 0.0) {
+        if (j_sum > 0.0 && cm_gain > 0.0) {
             const atome_astro::f64 arm_wt = atome_astro::astro_clamp(
                 ((jbv - 0.96 * jrv) / (j_sum + 1.0e-6)) * 2.6, 0.0, 1.0);
             const atome_astro::f64 sc_raw =
                 atome_astro::volrt_star_cloud_mod(px, py, pz);
-            const atome_astro::f64 sc_mod = 1.0 + arm_wt * (sc_raw - 1.0);
+            const atome_astro::f64 sc_mod =
+                (cm_gain == 1.0) ? (1.0 + arm_wt * (sc_raw - 1.0))
+                                 : (1.0 + arm_wt * cm_gain * (sc_raw - 1.0));
             jrv = jrv * sc_mod;
             jgv = jgv * sc_mod;
             jbv = jbv * sc_mod;
@@ -1499,9 +1520,9 @@ __launch_bounds__(256, 1) void galaxy_volrt_render_nested(
         const atome_astro::f64 tr0 = atome_astro::astro_exp(-tau0);
         const atome_astro::f64 tr1 = atome_astro::astro_exp(-tau1);
         const atome_astro::f64 tr2 = atome_astro::astro_exp(-tau2);
-        const atome_astro::f64 dtau0 = kv * atome_astro::kCcmR * step;
-        const atome_astro::f64 dtau1 = kv * atome_astro::kCcmG * step;
-        const atome_astro::f64 dtau2 = kv * atome_astro::kCcmB * step;
+        const atome_astro::f64 dtau0 = kv * ext_r * step;
+        const atome_astro::f64 dtau1 = kv * ext_g * step;
+        const atome_astro::f64 dtau2 = kv * ext_b * step;
         const atome_astro::f64 att0 =
             (dtau0 > 1.0e-6) ? ((1.0 - atome_astro::astro_exp(-dtau0)) / dtau0)
                              : (1.0 - 0.5 * dtau0);
@@ -2040,7 +2061,7 @@ volrt_sample_kappa_lvl(const uint32_t* __restrict__ kap,
         && \pointer(pos_z, n_part, read) && \pointer(kind, n_part, read)
         && \pointer(in_kappa, in_vox, read)
         && \pointer(out_kappa, out_vox, read)
-        && \pointer(grid_f64, 9, read) && \pointer(grid_u32, 6, read)
+        && \pointer(grid_f64, 15, read) && \pointer(grid_u32, 6, read)
         && \pointer(tau_out, n_part, write);
   ensures writes 20-step dust optical depth tau_V per non-DM particle;
 @*/
@@ -2158,4 +2179,364 @@ __launch_bounds__(256, 2) void galaxy_volrt_star_attenuate(
         }
     }
     tau_out[i] = tau;
+}
+
+
+// - kernel 8: agn cones, doppler jet, and strong lensing arcs             - //
+
+namespace atome_astro {
+
+[[nodiscard]] __device__ __forceinline__ f64
+agn_doppler_factor(const f64 gamma, const f64 cos_theta)
+{
+    const f64 g = astro_clamp(gamma, 1.0, 1.0e4);
+    const f64 b2 = 1.0 - 1.0 / (g * g);
+    const f64 beta = astro_sqrt((b2 > 0.0) ? b2 : 0.0);
+    const f64 ct = astro_clamp(cos_theta, -1.0, 1.0);
+    const f64 md = 1.0 / (2.0 * g);
+    const f64 d0 = g * (1.0 - beta * ct);
+    return 1.0 / ((d0 > md) ? d0 : md);
+}
+
+[[nodiscard]] __device__ __forceinline__ f64
+agn_torus_tau(const f64 tau_eq, const f64 half_angle, const f64 cos_polar)
+{
+    if (tau_eq <= 0.0) {
+        return 0.0;
+    }
+    const f64 cp = astro_clamp(astro_abs(cos_polar), 0.0, 1.0);
+    const f64 edge = astro_cos(astro_clamp(half_angle, 0.05, 1.50));
+    if (cp >= edge || edge <= 1.0e-6) {
+        return 0.0;
+    }
+    const f64 t = astro_clamp(1.0 - cp / edge, 0.0, 1.0);
+    return tau_eq * t * t * (3.0 - 2.0 * t);
+}
+
+[[nodiscard]] __device__ __forceinline__ f64
+agn_filament_wave_cu(const f64 x, const f64 y, const f64 z)
+{
+    const f64 w1 = astro_sin(x * 1.9 + y * 1.4 - z * 0.7);
+    const f64 w2 = astro_cos(y * 2.7 - z * 2.1 + x * 0.9);
+    const f64 w3 = astro_sin(z * 3.8 + x * 2.3 - y * 1.8);
+    return astro_clamp(0.50 + 0.24 * w1 + 0.16 * w2 + 0.10 * w3, 0.15, 1.35);
+}
+
+}  // namespace atome_astro
+
+/*@
+  context_everywhere width > 0 && tile_h > 0 && blockDim.x == 256;
+  requires \pointer(cam_f64, 16, read)
+        && \pointer(agn_f64, 24, read)
+        && \pointer(lens_f64, 8, read)
+        && \pointer(in_tau_r, width * tile_h, read)
+        && \pointer(in_tau_g, width * tile_h, read)
+        && \pointer(in_tau_b, width * tile_h, read)
+        && \pointer(out_r, width * tile_h, read_write)
+        && \pointer(out_g, width * tile_h, read_write)
+        && \pointer(out_b, width * tile_h, read_write);
+  ensures adds AGN/jet/superwind and lensing arcs per disjoint pixel;
+@*/
+extern "C" __global__
+__launch_bounds__(256, 2) void galaxy_volrt_agn_pass(
+    const atome_astro::f64* __restrict__ cam_f64,
+    const atome_astro::f64* __restrict__ agn_f64,
+    const atome_astro::f64* __restrict__ lens_f64,
+    const atome_astro::f64* __restrict__ in_tau_r,
+    const atome_astro::f64* __restrict__ in_tau_g,
+    const atome_astro::f64* __restrict__ in_tau_b,
+    atome_astro::f64* __restrict__ out_r,
+    atome_astro::f64* __restrict__ out_g,
+    atome_astro::f64* __restrict__ out_b,
+    const atome_astro::uint32_t width,
+    const atome_astro::uint32_t height,
+    const atome_astro::uint32_t y0,
+    const atome_astro::uint32_t tile_h)
+{
+    using atome_astro::f64;
+    using atome_astro::uint32_t;
+    const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
+    const uint32_t n_px = width * tile_h;
+    if (idx >= n_px || width == 0U || height == 0U) {
+        return;
+    }
+    const f64 agn_en = atome_astro::ro_load(agn_f64 + 0);
+    const f64 lens_en = atome_astro::ro_load(lens_f64 + 0);
+    if (agn_en <= 0.0 && lens_en <= 0.0) {
+        return;
+    }
+    const uint32_t ly = idx / width;
+    const uint32_t lx = idx % width;
+    const uint32_t gy = y0 + ly;
+    const f64 ndc_x = (2.0 * (static_cast<f64>(lx) + 0.5)
+                       / static_cast<f64>(width)) - 1.0;
+    const f64 ndc_y = 1.0 - (2.0 * (static_cast<f64>(gy) + 0.5)
+                             / static_cast<f64>(height));
+    const f64 ox = atome_astro::ro_load(cam_f64 + 0);
+    const f64 oy = atome_astro::ro_load(cam_f64 + 1);
+    const f64 oz = atome_astro::ro_load(cam_f64 + 2);
+    const f64 fx = atome_astro::ro_load(cam_f64 + 3);
+    const f64 fy = atome_astro::ro_load(cam_f64 + 4);
+    const f64 fz = atome_astro::ro_load(cam_f64 + 5);
+    const f64 rx = atome_astro::ro_load(cam_f64 + 6);
+    const f64 ry = atome_astro::ro_load(cam_f64 + 7);
+    const f64 rz = atome_astro::ro_load(cam_f64 + 8);
+    const f64 ux = atome_astro::ro_load(cam_f64 + 9);
+    const f64 uy = atome_astro::ro_load(cam_f64 + 10);
+    const f64 uz = atome_astro::ro_load(cam_f64 + 11);
+    const f64 hw = atome_astro::ro_load(cam_f64 + 12);
+    const f64 hh = atome_astro::ro_load(cam_f64 + 13);
+    const f64 max_dist = atome_astro::ro_load(cam_f64 + 14);
+    const f64 exposure = atome_astro::ro_load(cam_f64 + 15);
+    const f64 rdx = fx + ndc_x * hw * rx + ndc_y * hh * ux;
+    const f64 rdy = fy + ndc_x * hw * ry + ndc_y * hh * uy;
+    const f64 rdz = fz + ndc_x * hw * rz + ndc_y * hh * uz;
+    const f64 dlr = atome_astro::astro_sqrt(rdx * rdx + rdy * rdy + rdz * rdz);
+    const f64 dl = (dlr > 1.0e-12) ? dlr : 1.0e-12;
+    const f64 dx = rdx / dl, dy = rdy / dl, dz = rdz / dl;
+
+    f64 ar = 0.0, ag = 0.0, ab = 0.0;
+    if (agn_en > 0.0) {
+        const f64 ax = atome_astro::ro_load(agn_f64 + 1);
+        const f64 ay = atome_astro::ro_load(agn_f64 + 2);
+        const f64 az = atome_astro::ro_load(agn_f64 + 3);
+        const f64 cx = atome_astro::ro_load(agn_f64 + 4);
+        const f64 cy = atome_astro::ro_load(agn_f64 + 5);
+        const f64 cz = atome_astro::ro_load(agn_f64 + 6);
+        const f64 core_lum = atome_astro::ro_load(agn_f64 + 7);
+        const f64 tor_tau = atome_astro::ro_load(agn_f64 + 8);
+        const f64 tor_ha = atome_astro::ro_load(agn_f64 + 9);
+        const f64 cone_lum = atome_astro::ro_load(agn_f64 + 10);
+        const f64 cone_len = atome_astro::ro_load(agn_f64 + 11);
+        const f64 cone_ha = atome_astro::ro_load(agn_f64 + 12);
+        const f64 ca0 = atome_astro::ro_load(agn_f64 + 13);
+        const f64 ca1 = atome_astro::ro_load(agn_f64 + 14);
+        const f64 ca2 = atome_astro::ro_load(agn_f64 + 15);
+        const f64 cb0 = atome_astro::ro_load(agn_f64 + 16);
+        const f64 cb1 = atome_astro::ro_load(agn_f64 + 17);
+        const f64 cb2 = atome_astro::ro_load(agn_f64 + 18);
+        const f64 j_gam = atome_astro::ro_load(agn_f64 + 19);
+        const f64 j_alp = atome_astro::ro_load(agn_f64 + 20);
+        const f64 j_lum = atome_astro::ro_load(agn_f64 + 21);
+        const f64 j_len = atome_astro::ro_load(agn_f64 + 22);
+        const f64 l_lum = atome_astro::ro_load(agn_f64 + 23);
+        const f64 t0r = atome_astro::ro_load(in_tau_r + idx);
+        const f64 t0g = atome_astro::ro_load(in_tau_g + idx);
+        const f64 t0b = atome_astro::ro_load(in_tau_b + idx);
+
+        const f64 r_b0 = (cone_len > j_len + 3.0) ? cone_len : (j_len + 3.0);
+        const f64 r_b = (r_b0 > 2.0) ? r_b0 : 2.0;
+        const f64 ocx = ox - cx, ocy = oy - cy, ocz = oz - cz;
+        const f64 b = ocx * dx + ocy * dy + ocz * dz;
+        const f64 c = ocx * ocx + ocy * ocy + ocz * ocz - r_b * r_b;
+        const f64 disc = b * b - c;
+        if (disc > 0.0 && (cone_lum > 0.0 || j_lum > 0.0 || l_lum > 0.0)) {
+            const f64 sd = atome_astro::astro_sqrt(disc);
+            const f64 t0 = (-b - sd > 0.0) ? (-b - sd) : 0.0;
+            const f64 t1 = (-b + sd < max_dist) ? (-b + sd) : max_dist;
+            if (t1 > t0) {
+                const f64 dt = (t1 - t0) / 48.0;
+                const f64 cc = atome_astro::astro_cos(cone_ha);
+                const f64 bexp = 3.0 + j_alp;
+                const f64 ctp = -(dx * ax + dy * ay + dz * az);
+                const f64 dp = atome_astro::agn_doppler_factor(j_gam, ctp);
+                const f64 dn = atome_astro::agn_doppler_factor(j_gam, -ctp);
+                const f64 bp0 = atome_astro::astro_exp(
+                    bexp * atome_astro::astro_log(dp));
+                const f64 bn0 = atome_astro::astro_exp(
+                    bexp * atome_astro::astro_log(dn));
+                const f64 bp = (bp0 < 28.0) ? bp0 : 28.0;
+                const f64 bn = (bn0 < 28.0) ? bn0 : 28.0;
+                const f64 dmr = atome_astro::astro_exp(-0.45 * t0r);
+                const f64 dmg = atome_astro::astro_exp(-0.45 * t0g);
+                const f64 dmb = atome_astro::astro_exp(-0.45 * t0b);
+                for (uint32_t s = 0U; s < 48U; ++s) {
+                    const f64 t = t0 + (static_cast<f64>(s) + 0.5) * dt;
+                    const f64 px = ox + t * dx - cx;
+                    const f64 py = oy + t * dy - cy;
+                    const f64 pz = oz + t * dz - cz;
+                    const f64 za = px * ax + py * ay + pz * az;
+                    const f64 qx = px - za * ax;
+                    const f64 qy = py - za * ay;
+                    const f64 qz = pz - za * az;
+                    const f64 rp = atome_astro::astro_sqrt(
+                        qx * qx + qy * qy + qz * qz);
+                    const f64 rr0 = atome_astro::astro_sqrt(
+                        px * px + py * py + pz * pz);
+                    const f64 rr = (rr0 > 1.0e-6) ? rr0 : 1.0e-6;
+                    const f64 ac = atome_astro::astro_abs(za / rr);
+                    if (cone_lum > 0.0 && rr < cone_len && ac > cc * 0.85) {
+                        const f64 den0 = 1.0 - cc * 0.85;
+                        const f64 ang = atome_astro::astro_clamp(
+                            (ac - cc * 0.85) / ((den0 > 1.0e-4) ? den0 : 1e-4),
+                            0.0, 1.0);
+                        const f64 as = ang * ang * (3.0 - 2.0 * ang);
+                        const f64 rf0 = 1.0 - rr / cone_len;
+                        const f64 rf = (rf0 > 0.0) ? rf0 : 0.0;
+                        const f64 rad = rf * rf / (1.0 + 0.14 * rr * rr);
+                        const f64 fl = atome_astro::agn_filament_wave_cu(
+                            px * 0.9, py * 0.9, pz * 0.9);
+                        const f64 et = atome_astro::astro_clamp(
+                            (ac - cc) / 0.18, 0.0, 1.0);
+                        const f64 em = cone_lum * 0.18 * as * rad * fl * dt;
+                        ar += em * (et * ca0 + (1.0 - et) * cb0) * dmr;
+                        ag += em * (et * ca1 + (1.0 - et) * cb1) * dmg;
+                        ab += em * (et * ca2 + (1.0 - et) * cb2) * dmb;
+                    }
+                    const f64 aza = atome_astro::astro_abs(za);
+                    if (j_lum > 0.0 && aza > 0.25 && aza < j_len) {
+                        const f64 w0 = 0.14 + 0.068 * aza;
+                        const f64 wj = (w0 > 0.14) ? w0 : 0.14;
+                        const f64 q = rp / wj;
+                        if (q < 3.0) {
+                            const f64 jc = atome_astro::astro_exp(
+                                -q * q * 1.4);
+                            const f64 sv = atome_astro::astro_sin(aza * 1.65);
+                            const f64 cs = atome_astro::astro_cos(
+                                px * 2.2 - py * 2.2);
+                            const f64 kn = 0.45 + 0.55 * (
+                                (sv * sv) * (0.65 + 0.35 * cs));
+                            const f64 fd0 = 1.0 - 0.55 * (aza / j_len);
+                            const f64 fd = (fd0 > 0.0) ? fd0 : 0.0;
+                            const f64 bst = (za >= 0.0) ? bp : bn;
+                            const f64 em = j_lum * 0.22 * jc * kn * fd
+                                           * bst * dt;
+                            ar += em * 0.36;
+                            ag += em * 0.62;
+                            ab += em * 1.00;
+                        }
+                    }
+                    if (l_lum > 0.0 && j_len > 2.0) {
+                        const f64 dzl = aza - j_len * 0.92;
+                        const f64 d2l = dzl * dzl * 0.45 + rp * rp;
+                        if (d2l < 14.0) {
+                            const f64 lb = atome_astro::astro_exp(-d2l * 0.38);
+                            const f64 bs = (za >= 0.0)
+                                ? ((bp < 2.5) ? bp : 2.5)
+                                : ((bn < 2.5) ? bn : 2.5);
+                            const f64 em = l_lum * 0.055 * lb
+                                           * (0.72 + 0.28 * bs) * dt;
+                            ar += em * 0.34;
+                            ag += em * 0.52;
+                            ab += em * 1.00;
+                        }
+                    }
+                }
+            }
+        }
+        if (core_lum > 0.0) {
+            const f64 tca = -b;
+            if (tca > 0.0 && tca < max_dist) {
+                const f64 px = ocx + tca * dx;
+                const f64 py = ocy + tca * dy;
+                const f64 pz = ocz + tca * dz;
+                const f64 bi2 = px * px + py * py + pz * pz;
+                const f64 bi = atome_astro::astro_sqrt(bi2);
+                const f64 vc = -(dx * ax + dy * ay + dz * az);
+                const f64 tt = atome_astro::agn_torus_tau(tor_tau, tor_ha, vc);
+                const f64 tr0 = atome_astro::astro_exp(-tt * 0.68 - t0r * 0.5);
+                const f64 tr1 = atome_astro::astro_exp(-tt * 1.00 - t0g * 0.5);
+                const f64 tr2 = atome_astro::astro_exp(-tt * 1.44 - t0b * 0.5);
+                const f64 psf = atome_astro::astro_exp(-bi2 / 0.045)
+                                + 0.22 / (1.0 + bi2 * 6.5)
+                                + 0.035 / (1.0 + bi2 * 0.45);
+                const f64 ocl0 = atome_astro::astro_sqrt(
+                    ocx * ocx + ocy * ocy + ocz * ocz);
+                const f64 ocl = (ocl0 > 1.0e-12) ? ocl0 : 1.0e-12;
+                const f64 cvx = -ocx / ocl;
+                const f64 cvy = -ocy / ocl;
+                const f64 cvz = -ocz / ocl;
+                const bool zsm = atome_astro::astro_abs(cvz) < 0.9;
+                const f64 rux = 0.0;
+                const f64 ruy = zsm ? 0.0 : 1.0;
+                const f64 ruz = zsm ? 1.0 : 0.0;
+                const f64 trx = cvy * ruz - cvz * ruy;
+                const f64 try_ = cvz * rux - cvx * ruz;
+                const f64 trz = cvx * ruy - cvy * rux;
+                const f64 tl0 = atome_astro::astro_sqrt(
+                    trx * trx + try_ * try_ + trz * trz);
+                const f64 tl = (tl0 > 1.0e-12) ? tl0 : 1.0e-12;
+                const f64 erx = trx / tl, ery = try_ / tl, erz = trz / tl;
+                const f64 eux = ery * cvz - erz * cvy;
+                const f64 euy = erz * cvx - erx * cvz;
+                const f64 euz = erx * cvy - ery * cvx;
+                const f64 sx = atome_astro::astro_abs(
+                    px * erx + py * ery + pz * erz);
+                const f64 sy = atome_astro::astro_abs(
+                    px * eux + py * euy + pz * euz);
+                const f64 sp1 = atome_astro::astro_exp(-sy * sy / 0.0012)
+                                * atome_astro::astro_exp(-sx / 2.8);
+                const f64 sp2 = atome_astro::astro_exp(-sx * sx / 0.0012)
+                                * atome_astro::astro_exp(-sy / 2.8);
+                const f64 spk = (bi < 8.5) ? (0.30 * (sp1 + sp2)) : 0.0;
+                const f64 val = core_lum * (psf + spk);
+                ar += val * 0.78 * tr0;
+                ag += val * 0.90 * tr1;
+                ab += val * 1.15 * tr2;
+            }
+        }
+    }
+
+    if (lens_en > 0.0) {
+        const f64 te = atome_astro::ro_load(lens_f64 + 1);
+        const f64 rc0 = atome_astro::ro_load(lens_f64 + 2);
+        const f64 rc = (rc0 > 0.05) ? rc0 : 0.05;
+        const f64 ell = atome_astro::astro_clamp(
+            atome_astro::ro_load(lens_f64 + 3), 0.0, 0.55);
+        const f64 shr = atome_astro::ro_load(lens_f64 + 4);
+        const f64 dz0 = dx * fx + dy * fy + dz * fz;
+        const f64 denz = (dz0 > 1.0e-6) ? dz0 : 1.0e-6;
+        const f64 tpl = -(ox * fx + oy * fy + oz * fz) / denz;
+        if (tpl > 0.0) {
+            const f64 ix = ox + tpl * dx;
+            const f64 iy = oy + tpl * dy;
+            const f64 iz = oz + tpl * dz;
+            const f64 tx = ix * rx + iy * ry + iz * rz;
+            const f64 ty = ix * ux + iy * uy + iz * uz;
+            const f64 q = 1.0 - ell;
+            const f64 rel = atome_astro::astro_sqrt(
+                tx * tx + (ty / q) * (ty / q) + rc * rc);
+            f64 ax = te * (tx / rel) + shr * tx;
+            f64 ay = te * ((ty / (q * q)) / rel) - shr * ty;
+            const f64 sp_x[4] = {3.6, -4.2, 1.8, -2.9};
+            const f64 sp_y[4] = {2.4, -1.8, -4.6, 3.9};
+            const f64 sp_w[4] = {0.95, 0.85, 0.75, 0.80};
+            for (int k = 0; k < 4; ++k) {
+                const f64 ddx = tx - sp_x[k];
+                const f64 ddy = ty - sp_y[k];
+                const f64 rrs = atome_astro::astro_sqrt(
+                    ddx * ddx + ddy * ddy + 0.55);
+                ax += sp_w[k] * ddx / rrs;
+                ay += sp_w[k] * ddy / rrs;
+            }
+            const f64 bx = tx - ax;
+            const f64 by = ty - ay;
+            const f64 sx[6] = {0.42, -0.36, 0.18, -0.55, 0.64, -0.08};
+            const f64 sy[6] = {0.25, 0.48, -0.52, -0.22, -0.14, 0.14};
+            const f64 sr[6] = {0.11, 0.095, 0.125, 0.105, 0.090, 0.085};
+            const f64 cr[6] = {0.45, 0.35, 0.52, 1.15, 0.50, 1.25};
+            const f64 cg[6] = {0.72, 0.68, 0.78, 0.78, 0.82, 0.92};
+            const f64 cb[6] = {1.35, 1.45, 1.25, 0.42, 1.30, 0.55};
+            const f64 rm = atome_astro::astro_clamp(
+                atome_astro::astro_sqrt(tx * tx + ty * ty) - 1.4, 0.0, 1.0);
+            const f64 kn = 0.78 + 0.22
+                * atome_astro::astro_cos(tx * 2.5 - ty * 2.1);
+            for (int k = 0; k < 6; ++k) {
+                const f64 ddx = bx - sx[k];
+                const f64 ddy = by - sy[k];
+                const f64 pr = atome_astro::astro_exp(
+                    -(ddx * ddx + ddy * ddy) / (2.0 * sr[k] * sr[k]));
+                if (pr > 1.0e-4) {
+                    const f64 v = 2.4 * pr * rm * kn;
+                    ar += v * cr[k];
+                    ag += v * cg[k];
+                    ab += v * cb[k];
+                }
+            }
+        }
+    }
+
+    out_r[idx] = out_r[idx] + ar * exposure;
+    out_g[idx] = out_g[idx] + ag * exposure;
+    out_b[idx] = out_b[idx] + ab * exposure;
 }

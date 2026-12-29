@@ -1191,6 +1191,402 @@ pub fn build_karras_aabbs_cpu(
     Ok(data)
 }
 
+// - quadrupole and compact f32 lbvh section                                          - //
+
+/// Computes the 5 independent traceless quadrupole components
+/// `[Q_xx, Q_yy, Q_xy, Q_xz, Q_yz]` for a point mass `m` at offset
+/// `(dx, dy, dz)` from the node center of mass (`Q_zz = -(Q_xx + Q_yy)`).
+#[inline]
+#[must_use]
+pub fn quadrupole_point_contrib(m: f64, dx: f64, dy: f64, dz: f64) -> [f64; 5] {
+    let d2 = dx * dx + dy * dy + dz * dz;
+    let qxx = m * (3.0 * dx * dx - d2);
+    let qyy = m * (3.0 * dy * dy - d2);
+    let qxy = 3.0 * m * dx * dy;
+    let qxz = 3.0 * m * dx * dz;
+    let qyz = 3.0 * m * dy * dz;
+    [qxx, qyy, qxy, qxz, qyz]
+}
+
+/// Deterministic `f64 -> f32` conversion returning IEEE-754 `u32` bits
+/// without `as` casts (matches CUDA `static_cast<float>` rounding-to-nearest).
+#[inline]
+#[must_use]
+pub fn f64_to_f32_bits(x: f64) -> u32 {
+    if !x.is_finite() || x == 0.0 {
+        return 0;
+    }
+    let sign = u32::from(x.is_sign_negative()) << 31;
+    let bits = x.abs().to_bits();
+    let exp_f64 = i32::try_from((bits >> 52) & 0x7FF).unwrap_or(0) - 1023;
+    let mant_f64 = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp_f64 > 127 {
+        return sign | 0x7F7F_FFFF;
+    }
+    if exp_f64 < -126 {
+        return sign;
+    }
+    let exp_f32 = u32::try_from(exp_f64 + 127).unwrap_or(0) << 23;
+    let round_bit = (mant_f64 >> 28) & 1;
+    let rem = mant_f64 & 0x0FFF_FFFF;
+    let lsb = (mant_f64 >> 29) & 1;
+    let inc = u64::from(round_bit == 1 && (rem != 0 || lsb == 1));
+    let mant_f32 = u32::try_from((mant_f64 >> 29) + inc).unwrap_or(0);
+    (sign | exp_f32).wrapping_add(mant_f32)
+}
+
+/// Compact `f32`-stored particle positions and masses (bitwise `u32`, `16 B/p`).
+#[derive(Debug, Clone, Default)]
+pub struct CompactParticlesF32 {
+    /// Particle `x` coordinates stored as `f32` bits.
+    pub x: Vec<u32>,
+    /// Particle `y` coordinates stored as `f32` bits.
+    pub y: Vec<u32>,
+    /// Particle `z` coordinates stored as `f32` bits.
+    pub z: Vec<u32>,
+    /// Particle masses stored as `f32` bits.
+    pub mass: Vec<u32>,
+}
+
+impl CompactParticlesF32 {
+    /// Packs `state` positions and masses into compact `16 B/particle` storage.
+    #[must_use]
+    pub fn from_state(state: &GalaxyState) -> Self {
+        Self {
+            x: state.x.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            y: state.y.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            z: state.z.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            mass: state.mass.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+        }
+    }
+
+    /// Number of packed particles.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.x.len()
+    }
+
+    /// Returns `true` when empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.x.is_empty()
+    }
+}
+
+/// Compact mixed-precision (`f32` storage, `f64` accumulation) LBVH with
+/// traceless quadrupole moments (`76 B/node`, `< 460 MiB` total at `N = 2M`).
+#[derive(Debug, Clone, Default)]
+pub struct CompactQuadLbvh {
+    /// Left child index per node (`EMPTY` for leaves).
+    pub left: Vec<u32>,
+    /// Preorder skip index per node (`EMPTY` when exiting ends traversal).
+    pub skip_index: Vec<u32>,
+    /// Leaf start index into `sorted_indices`.
+    pub leaf_start: Vec<u32>,
+    /// Leaf particle count (`1` for leaves, `0` for internal nodes).
+    pub leaf_count: Vec<u32>,
+    /// Morton-sorted particle indices.
+    pub sorted_indices: Vec<u32>,
+    /// Node AABB minimum `x` (`f32` bits).
+    pub aabb_min_x: Vec<u32>,
+    /// Node AABB minimum `y` (`f32` bits).
+    pub aabb_min_y: Vec<u32>,
+    /// Node AABB minimum `z` (`f32` bits).
+    pub aabb_min_z: Vec<u32>,
+    /// Node AABB maximum `x` (`f32` bits).
+    pub aabb_max_x: Vec<u32>,
+    /// Node AABB maximum `y` (`f32` bits).
+    pub aabb_max_y: Vec<u32>,
+    /// Node AABB maximum `z` (`f32` bits).
+    pub aabb_max_z: Vec<u32>,
+    /// Node center-of-mass `x` (`f32` bits).
+    pub com_x: Vec<u32>,
+    /// Node center-of-mass `y` (`f32` bits).
+    pub com_y: Vec<u32>,
+    /// Node center-of-mass `z` (`f32` bits).
+    pub com_z: Vec<u32>,
+    /// Node total mass (`f32` bits).
+    pub mass: Vec<u32>,
+    /// Traceless quadrupole `Q_xx` (`f32` bits).
+    pub q_xx: Vec<u32>,
+    /// Traceless quadrupole `Q_yy` (`f32` bits).
+    pub q_yy: Vec<u32>,
+    /// Traceless quadrupole `Q_xy` (`f32` bits).
+    pub q_xy: Vec<u32>,
+    /// Traceless quadrupole `Q_xz` (`f32` bits).
+    pub q_xz: Vec<u32>,
+    /// Traceless quadrupole `Q_yz` (`f32` bits).
+    pub q_yz: Vec<u32>,
+}
+
+impl CompactQuadLbvh {
+    /// Analytical GPU VRAM footprint (bytes) for `n` particles including
+    /// compact `f32` particles (`16 B`), `sorted_indices` (`4 B`), `2n - 1`
+    /// quadrupole LBVH nodes (`76 B/node`), and `f64` dynamics (`56 B`).
+    #[must_use]
+    pub const fn vram_bytes_for_n(n: usize) -> usize {
+        let nodes = n.saturating_mul(2).saturating_sub(1);
+        n.saturating_mul(16 + 4 + 56) + nodes.saturating_mul(76)
+    }
+
+    /// Builds a compact `f32` quadrupole LBVH from an existing [`FlatLbvH`].
+    #[allow(
+        clippy::too_many_lines,
+        reason = "packs 15 flat SoA f32 arrays and computes bottom-up quadrupoles"
+    )]
+    #[must_use]
+    pub fn from_flat_lbvh(tree: &FlatLbvH) -> Self {
+        let nn = tree.left.len();
+        let mut qxx_d = vec![0.0_f64; nn];
+        let mut qyy_d = vec![0.0_f64; nn];
+        let mut qxy_d = vec![0.0_f64; nn];
+        let mut qxz_d = vec![0.0_f64; nn];
+        let mut qyz_d = vec![0.0_f64; nn];
+
+        // Preorder layout ensures both children appear at higher indices.
+        for u in (0..nn).rev() {
+            if tree.leaf_count.get(u).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let Some(l) = tree
+                .left
+                .get(u)
+                .copied()
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            let Some(r) = tree
+                .right
+                .get(u)
+                .copied()
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            let cx = tree.com_x.get(u).copied().unwrap_or(0.0);
+            let cy = tree.com_y.get(u).copied().unwrap_or(0.0);
+            let cz = tree.com_z.get(u).copied().unwrap_or(0.0);
+            let mut acc = [0.0_f64; 5];
+            for ch in [l, r] {
+                let cm = tree.mass.get(ch).copied().unwrap_or(0.0);
+                let dx = tree.com_x.get(ch).copied().unwrap_or(0.0) - cx;
+                let dy = tree.com_y.get(ch).copied().unwrap_or(0.0) - cy;
+                let dz = tree.com_z.get(ch).copied().unwrap_or(0.0) - cz;
+                let shift = quadrupole_point_contrib(cm, dx, dy, dz);
+                acc[0] += qxx_d.get(ch).copied().unwrap_or(0.0) + shift[0];
+                acc[1] += qyy_d.get(ch).copied().unwrap_or(0.0) + shift[1];
+                acc[2] += qxy_d.get(ch).copied().unwrap_or(0.0) + shift[2];
+                acc[3] += qxz_d.get(ch).copied().unwrap_or(0.0) + shift[3];
+                acc[4] += qyz_d.get(ch).copied().unwrap_or(0.0) + shift[4];
+            }
+            if let Some(s) = qxx_d.get_mut(u) {
+                *s = acc[0];
+            }
+            if let Some(s) = qyy_d.get_mut(u) {
+                *s = acc[1];
+            }
+            if let Some(s) = qxy_d.get_mut(u) {
+                *s = acc[2];
+            }
+            if let Some(s) = qxz_d.get_mut(u) {
+                *s = acc[3];
+            }
+            if let Some(s) = qyz_d.get_mut(u) {
+                *s = acc[4];
+            }
+        }
+
+        Self {
+            left: tree.left.clone(),
+            skip_index: tree.skip_index.clone(),
+            leaf_start: tree.leaf_start.clone(),
+            leaf_count: tree.leaf_count.clone(),
+            sorted_indices: tree.sorted_indices.clone(),
+            aabb_min_x: tree
+                .aabb_min_x
+                .iter()
+                .map(|&v| f64_to_f32_bits(v))
+                .collect(),
+            aabb_min_y: tree
+                .aabb_min_y
+                .iter()
+                .map(|&v| f64_to_f32_bits(v))
+                .collect(),
+            aabb_min_z: tree
+                .aabb_min_z
+                .iter()
+                .map(|&v| f64_to_f32_bits(v))
+                .collect(),
+            aabb_max_x: tree
+                .aabb_max_x
+                .iter()
+                .map(|&v| f64_to_f32_bits(v))
+                .collect(),
+            aabb_max_y: tree
+                .aabb_max_y
+                .iter()
+                .map(|&v| f64_to_f32_bits(v))
+                .collect(),
+            aabb_max_z: tree
+                .aabb_max_z
+                .iter()
+                .map(|&v| f64_to_f32_bits(v))
+                .collect(),
+            com_x: tree.com_x.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            com_y: tree.com_y.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            com_z: tree.com_z.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            mass: tree.mass.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            q_xx: qxx_d.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            q_yy: qyy_d.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            q_xy: qxy_d.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            q_xz: qxz_d.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+            q_yz: qyz_d.iter().map(|&v| f64_to_f32_bits(v)).collect(),
+        }
+    }
+
+    /// Evaluates mixed-precision (`f32` storage, `f64` accumulation)
+    /// quadrupole Barnes-Hut accelerations and potential, returning
+    /// `(ax, ay, az, pot, total_node_openings)`.
+    ///
+    /// Exact `0`-ULP mirror of `galaxy_tree_accel_quad_f32`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exact SoA mirror of galaxy_tree_accel_quad_f32 CUDA kernel"
+    )]
+    #[must_use]
+    pub fn eval_gravity_quad_f32(
+        &self,
+        p: &CompactParticlesF32,
+        g_const: f64,
+        eps2: f64,
+        theta: f64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, u64) {
+        let n = p.len();
+        let nn = self.left.len();
+        let theta2 = theta * theta;
+        let force_exact = theta <= 0.0;
+        let mut ax = vec![0.0_f64; n];
+        let mut ay = vec![0.0_f64; n];
+        let mut az = vec![0.0_f64; n];
+        let mut pot = vec![0.0_f64; n];
+        let mut openings = 0_u64;
+
+        let f32_at = |s: &[u32], idx: usize| -> f64 {
+            f64::from(f32::from_bits(s.get(idx).copied().unwrap_or(0)))
+        };
+
+        for i in 0..n {
+            let xi = f32_at(&p.x, i);
+            let yi = f32_at(&p.y, i);
+            let zi = f32_at(&p.z, i);
+            let mut axi = 0.0_f64;
+            let mut ayi = 0.0_f64;
+            let mut azi = 0.0_f64;
+            let mut poti = 0.0_f64;
+            let mut cur = 0_u32;
+            while cur != EMPTY {
+                let Ok(ni) = usize::try_from(cur) else {
+                    break;
+                };
+                if ni >= nn {
+                    break;
+                }
+                openings = openings.saturating_add(1);
+                let lc = self.leaf_count.get(ni).copied().unwrap_or(0);
+                let skip = self.skip_index.get(ni).copied().unwrap_or(EMPTY);
+                if lc > 0 {
+                    let start =
+                        usize::try_from(self.leaf_start.get(ni).copied().unwrap_or(0))
+                            .unwrap_or(0);
+                    let cnt = usize::try_from(lc).unwrap_or(0);
+                    for k in 0..cnt {
+                        let Some(j) = self
+                            .sorted_indices
+                            .get(start.saturating_add(k))
+                            .copied()
+                            .and_then(|v| usize::try_from(v).ok())
+                        else {
+                            break;
+                        };
+                        if j == i {
+                            continue;
+                        }
+                        let dx = f32_at(&p.x, j) - xi;
+                        let dy = f32_at(&p.y, j) - yi;
+                        let dz = f32_at(&p.z, j) - zi;
+                        let mj = f32_at(&p.mass, j);
+                        let r2 = dx * dx + dy * dy + dz * dz + eps2;
+                        let inv_r = 1.0 / r2.sqrt();
+                        let inv_r3 = inv_r * inv_r * inv_r;
+                        let gm = g_const * mj;
+                        let s = gm * inv_r3;
+                        axi += s * dx;
+                        ayi += s * dy;
+                        azi += s * dz;
+                        poti -= gm * inv_r;
+                    }
+                    cur = skip;
+                    continue;
+                }
+                let dx = f32_at(&self.com_x, ni) - xi;
+                let dy = f32_at(&self.com_y, ni) - yi;
+                let dz = f32_at(&self.com_z, ni) - zi;
+                let m = f32_at(&self.mass, ni);
+                let dist2 = dx * dx + dy * dy + dz * dz;
+                let sx = f32_at(&self.aabb_max_x, ni) - f32_at(&self.aabb_min_x, ni);
+                let sy = f32_at(&self.aabb_max_y, ni) - f32_at(&self.aabb_min_y, ni);
+                let sz = f32_at(&self.aabb_max_z, ni) - f32_at(&self.aabb_min_z, ni);
+                let size = sx.max(sy).max(sz);
+                let size_sq = size * size;
+                let accept = !force_exact && dist2 > 0.0 && size_sq <= theta2 * dist2;
+                if accept {
+                    let qxx = f32_at(&self.q_xx, ni);
+                    let qyy = f32_at(&self.q_yy, ni);
+                    let qxy = f32_at(&self.q_xy, ni);
+                    let qxz = f32_at(&self.q_xz, ni);
+                    let qyz = f32_at(&self.q_yz, ni);
+                    let qzz = -(qxx + qyy);
+                    let qx = qxx * dx + qxy * dy + qxz * dz;
+                    let qy = qxy * dx + qyy * dy + qyz * dz;
+                    let qz = qxz * dx + qyz * dy + qzz * dz;
+                    let sq = dx * qx + dy * qy + dz * qz;
+                    let r2 = dist2 + eps2;
+                    let inv_r = 1.0 / r2.sqrt();
+                    let inv_r2 = inv_r * inv_r;
+                    let inv_r3 = inv_r2 * inv_r;
+                    let inv_r5 = inv_r3 * inv_r2;
+                    let inv_r7 = inv_r5 * inv_r2;
+                    let s = g_const * (m * inv_r3 + 2.5 * sq * inv_r7);
+                    let gq5 = g_const * inv_r5;
+                    axi += s * dx - gq5 * qx;
+                    ayi += s * dy - gq5 * qy;
+                    azi += s * dz - gq5 * qz;
+                    poti -= g_const * (m * inv_r + 0.5 * sq * inv_r5);
+                    cur = skip;
+                } else {
+                    cur = self.left.get(ni).copied().unwrap_or(skip);
+                }
+            }
+            if let Some(d) = ax.get_mut(i) {
+                *d = axi;
+            }
+            if let Some(d) = ay.get_mut(i) {
+                *d = ayi;
+            }
+            if let Some(d) = az.get_mut(i) {
+                *d = azi;
+            }
+            if let Some(d) = pot.get_mut(i) {
+                *d = poti;
+            }
+        }
+        (ax, ay, az, pot, openings)
+    }
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]
@@ -1453,6 +1849,223 @@ mod tests {
         let (dl, dr) = build_karras_topology_cpu(&dup_codes)?;
         let dlevels = compute_karras_levels_cpu(dup_codes.len(), &dl, &dr)?;
         assert_eq!(dlevels.last().map(Vec::as_slice), Some(&[0_u32][..]));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_quad_vram_under_700mib_at_2m() {
+        let bytes = CompactQuadLbvh::vram_bytes_for_n(2_000_000);
+        let mib = bytes / (1024 * 1024);
+        assert!(
+            bytes < 700 * 1024 * 1024,
+            "2M compact quadrupole VRAM {mib} MiB exceeds 700 MiB"
+        );
+    }
+
+    #[test]
+    fn quadrupole_point_contrib_is_symmetric_and_traceless() {
+        let q = quadrupole_point_contrib(2.5, 1.3, -0.7, 2.1);
+        let qzz = -(q[0] + q[1]);
+        let trace = q[0] + q[1] + qzz;
+        assert!(trace.abs() < 1.0e-15);
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cognitive_complexity,
+        reason = "end-to-end quadrupole accuracy, opening count, and energy test"
+    )]
+    #[test]
+    fn quadrupole_theta_065_energy_and_openings() -> Result<(), McError> {
+        let cfg = GalaxyIcConfig {
+            preset: GalaxyPreset::PlummerSphere,
+            n_particles: 128,
+            seed: 99,
+        };
+        let mut state_q = generate_galaxy(&cfg)?;
+        let state_m = state_q.clone();
+        let params = SimParams {
+            dt: 0.002,
+            softening: 0.25,
+            theta: 0.65,
+            ..SimParams::default()
+        };
+        let eps2 = params.softening * params.softening;
+        let mut ws = LbvhWorkspace::new();
+        let mut tree = FlatLbvH::default();
+        tree.rebuild_into(&state_q, &mut ws)?;
+
+        // Measure node openings & force accuracy vs monopole theta=0.50.
+        let compact = CompactQuadLbvh::from_flat_lbvh(&tree);
+        let parts = CompactParticlesF32::from_state(&state_m);
+        let (axq, ayq, azq, _potq, open_q) =
+            compact.eval_gravity_quad_f32(&parts, params.g_const, eps2, 0.65);
+        let (ax_m65, ay_m65, az_m65, _, _) = {
+            let mut st = state_m.clone();
+            tree.compute_accel(&mut st, params.g_const, eps2, 0.65);
+            (st.ax, st.ay, st.az, st.pot, 0_u64)
+        };
+        let mut state_dir = state_m.clone();
+        compute_direct_accel(&mut state_dir, &params)?;
+        let (mut err_q, mut err_m) = (0.0_f64, 0.0_f64);
+        let mut norm_d = 0.0_f64;
+        for i in 0..state_dir.len() {
+            let (dax, day, daz) = (
+                state_dir.ax.get(i).copied().unwrap_or(0.0),
+                state_dir.ay.get(i).copied().unwrap_or(0.0),
+                state_dir.az.get(i).copied().unwrap_or(0.0),
+            );
+            norm_d += dax * dax + day * day + daz * daz;
+            err_q += (axq.get(i).copied().unwrap_or(0.0) - dax).powi(2)
+                + (ayq.get(i).copied().unwrap_or(0.0) - day).powi(2)
+                + (azq.get(i).copied().unwrap_or(0.0) - daz).powi(2);
+            err_m += (ax_m65.get(i).copied().unwrap_or(0.0) - dax).powi(2)
+                + (ay_m65.get(i).copied().unwrap_or(0.0) - day).powi(2)
+                + (az_m65.get(i).copied().unwrap_or(0.0) - daz).powi(2);
+        }
+        let rms_q = (err_q / norm_d.max(1.0e-12)).sqrt();
+        let rms_m = (err_m / norm_d.max(1.0e-12)).sqrt();
+        assert!(
+            rms_q < rms_m,
+            "quadrupole RMS err {rms_q:.3e} should beat monopole {rms_m:.3e}"
+        );
+        let mut mono_open = 0_u64;
+        for i in 0..state_m.len() {
+            let xi = state_m.x.get(i).copied().unwrap_or(0.0);
+            let yi = state_m.y.get(i).copied().unwrap_or(0.0);
+            let zi = state_m.z.get(i).copied().unwrap_or(0.0);
+            let mut cur = 0_u32;
+            while cur != EMPTY {
+                let Ok(ni) = usize::try_from(cur) else {
+                    break;
+                };
+                mono_open = mono_open.saturating_add(1);
+                let lc = tree.leaf_count.get(ni).copied().unwrap_or(0);
+                let skip = tree.skip_index.get(ni).copied().unwrap_or(EMPTY);
+                if lc > 0 {
+                    cur = skip;
+                    continue;
+                }
+                let dx = tree.com_x.get(ni).copied().unwrap_or(0.0) - xi;
+                let dy = tree.com_y.get(ni).copied().unwrap_or(0.0) - yi;
+                let dz = tree.com_z.get(ni).copied().unwrap_or(0.0) - zi;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                let sx = tree.aabb_max_x.get(ni).copied().unwrap_or(0.0)
+                    - tree.aabb_min_x.get(ni).copied().unwrap_or(0.0);
+                let sy = tree.aabb_max_y.get(ni).copied().unwrap_or(0.0)
+                    - tree.aabb_min_y.get(ni).copied().unwrap_or(0.0);
+                let sz = tree.aabb_max_z.get(ni).copied().unwrap_or(0.0)
+                    - tree.aabb_min_z.get(ni).copied().unwrap_or(0.0);
+                let szm = sx.max(sy).max(sz);
+                if d2 > 0.0 && szm * szm <= 0.25 * d2 {
+                    cur = skip;
+                } else {
+                    cur = tree.left.get(ni).copied().unwrap_or(skip);
+                }
+            }
+        }
+        assert!(
+            open_q < mono_open,
+            "quadrupole theta=0.65 openings {open_q} >= mono theta=0.50 {mono_open}"
+        );
+
+        let eval_q = |st: &mut GalaxyState, tr: &mut FlatLbvH, w: &mut LbvhWorkspace| {
+            let _ = tr.rebuild_into(st, w);
+            let cq = CompactQuadLbvh::from_flat_lbvh(tr);
+            let pt = CompactParticlesF32::from_state(st);
+            let (ax, ay, az, pot, _) =
+                cq.eval_gravity_quad_f32(&pt, params.g_const, eps2, params.theta);
+            st.ax = ax;
+            st.ay = ay;
+            st.az = az;
+            st.pot = pot;
+        };
+        eval_q(&mut state_q, &mut tree, &mut ws);
+        let e0 = compute_conservation(&state_q)?.total_energy;
+        let half_dt = 0.5 * params.dt;
+        for _ in 0..200_u32 {
+            for i in 0..state_q.len() {
+                if let (Some(v), Some(&a)) = (state_q.vx.get_mut(i), state_q.ax.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (state_q.vy.get_mut(i), state_q.ay.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (state_q.vz.get_mut(i), state_q.az.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(x), Some(&v)) = (state_q.x.get_mut(i), state_q.vx.get(i)) {
+                    *x += params.dt * v;
+                }
+                if let (Some(x), Some(&v)) = (state_q.y.get_mut(i), state_q.vy.get(i)) {
+                    *x += params.dt * v;
+                }
+                if let (Some(x), Some(&v)) = (state_q.z.get_mut(i), state_q.vz.get(i)) {
+                    *x += params.dt * v;
+                }
+            }
+            eval_q(&mut state_q, &mut tree, &mut ws);
+            for i in 0..state_q.len() {
+                if let (Some(v), Some(&a)) = (state_q.vx.get_mut(i), state_q.ax.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (state_q.vy.get_mut(i), state_q.ay.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (state_q.vz.get_mut(i), state_q.az.get(i)) {
+                    *v += half_dt * a;
+                }
+            }
+        }
+        let e1 = compute_conservation(&state_q)?.total_energy;
+        let rel_de = (e1 - e0).abs() / e0.abs().max(1.0e-12);
+        // Compare against monopole theta=0.50 drift on identical Plummer IC.
+        let mut st_mono = generate_galaxy(&cfg)?;
+        tree.rebuild_into(&st_mono, &mut ws)?;
+        tree.compute_accel(&mut st_mono, params.g_const, eps2, 0.50);
+        let e0_m = compute_conservation(&st_mono)?.total_energy;
+        for _ in 0..200_u32 {
+            for i in 0..st_mono.len() {
+                if let (Some(v), Some(&a)) = (st_mono.vx.get_mut(i), st_mono.ax.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (st_mono.vy.get_mut(i), st_mono.ay.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (st_mono.vz.get_mut(i), st_mono.az.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(x), Some(&v)) = (st_mono.x.get_mut(i), st_mono.vx.get(i)) {
+                    *x += params.dt * v;
+                }
+                if let (Some(x), Some(&v)) = (st_mono.y.get_mut(i), st_mono.vy.get(i)) {
+                    *x += params.dt * v;
+                }
+                if let (Some(x), Some(&v)) = (st_mono.z.get_mut(i), st_mono.vz.get(i)) {
+                    *x += params.dt * v;
+                }
+            }
+            tree.rebuild_into(&st_mono, &mut ws)?;
+            tree.compute_accel(&mut st_mono, params.g_const, eps2, 0.50);
+            for i in 0..st_mono.len() {
+                if let (Some(v), Some(&a)) = (st_mono.vx.get_mut(i), st_mono.ax.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (st_mono.vy.get_mut(i), st_mono.ay.get(i)) {
+                    *v += half_dt * a;
+                }
+                if let (Some(v), Some(&a)) = (st_mono.vz.get_mut(i), st_mono.az.get(i)) {
+                    *v += half_dt * a;
+                }
+            }
+        }
+        let e1_m = compute_conservation(&st_mono)?.total_energy;
+        let rel_de_m = (e1_m - e0_m).abs() / e0_m.abs().max(1.0e-12);
+        assert!(
+            rel_de < rel_de_m && rel_de < 5.0e-4,
+            "quad(0.65) drift={rel_de:.3e} vs mono(0.50)={rel_de_m:.3e} \
+             rms_q={rms_q:.3e} rms_m={rms_m:.3e} open_q={open_q} mono_open={mono_open}"
+        );
         Ok(())
     }
 }

@@ -285,6 +285,11 @@ EmulatedResult render_kerr_tile(const bool     reversed_cta,
                             active_in.data(), ray_err.data());
     });
 
+    const double scene_f64[12] = {
+        sc.mass, sc.spin, sc.r_outer, sc.rho_in, sc.rho_out,
+        sc.disk_sigma0, sc.corona_sigma0, sc.albedo, sc.hg_asymmetry,
+        sc.t_peak_k, sc.r_cam, sc.disk_time};
+
     uint32_t n_active = total_rays, done = 0U;
     while (done < max_steps && n_active > 0U) {
         const uint32_t rem      = max_steps - done;
@@ -298,11 +303,7 @@ EmulatedResult render_kerr_tile(const bool     reversed_cta,
                            rad_r.data(), rad_g.data(), rad_b.data(),
                            rng_origin.data(), rng_counter.data(), stride,
                            keep_flags.data(), escaped_flags.data(),
-                           ray_err.data(), sc.mass, sc.spin,
-                           sc.r_outer, sc.rho_in, sc.rho_out, sc.disk_sigma0,
-                           sc.corona_sigma0, sc.albedo, sc.hg_asymmetry,
-                           sc.t_peak_k, sc.r_cam, sc.disk_time, sub,
-                           n_active);
+                           ray_err.data(), scene_f64, sub, n_active);
         });
         std::vector<uint32_t> bt(n_blocks), bo(n_blocks), go(n_active + 1U);
         uint32_t kept = 0U, sst = 0U;
