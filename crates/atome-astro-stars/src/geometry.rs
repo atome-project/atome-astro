@@ -7,7 +7,11 @@
 //! background skies, and the Nancy Grace Roman Space Telescope (WFI) 12-point
 //! diffraction pattern matching `kernels/stars_rt.cu` bit-for-bit.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use atome_astro_kernel::checked_shell_index;
+use atome_astro_rt::ppm::{HdrImage, f64_to_f32};
 
 // - constants section                                                                - //
 
@@ -418,6 +422,102 @@ pub fn stars_sky_and_roman_foreground(
     out
 }
 
+// - parallel render section                                                          - //
+
+static CPU_THREADS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets a process-wide CPU thread-count override for `atome-astro-stars` renderers.
+pub fn set_cpu_threads_override(threads: usize) {
+    CPU_THREADS_OVERRIDE.store(threads.clamp(1, 64), Ordering::Relaxed);
+}
+
+/// Returns the default CPU thread count for parallel pixel evaluation.
+#[must_use]
+pub fn default_cpu_threads() -> usize {
+    let over = CPU_THREADS_OVERRIDE.load(Ordering::Relaxed);
+    if over > 0 {
+        return over;
+    }
+    if let Ok(raw) = std::env::var("ATOME_STARS_THREADS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.clamp(1, 64);
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16)
+}
+
+/// Evaluates `eval(px, py, width, full_height)` across a row tile using
+/// `std::thread::scope` dynamic row-strip work-stealing (zero `unsafe`,
+/// bit-identical `0`-ULP output vs single-threaded execution).
+#[must_use]
+pub fn render_tile_parallel_rows<F>(
+    width: usize,
+    full_height: usize,
+    row_start: usize,
+    tile_rows: usize,
+    threads: usize,
+    eval: F,
+) -> HdrImage
+where
+    F: Fn(u32, u32, u32, u32) -> [f64; 3] + Sync,
+{
+    let mut img = HdrImage::zeros(width, tile_rows);
+    if width == 0 || tile_rows == 0 {
+        return img;
+    }
+    let w_u32 = u32::try_from(width).unwrap_or(1);
+    let h_u32 = u32::try_from(full_height).unwrap_or(1);
+    let n_threads = threads.max(1).min(tile_rows);
+    if n_threads == 1 || tile_rows < 8 {
+        for (ly, row) in img.rgb_f32.chunks_mut(width).enumerate() {
+            let py_u = u32::try_from(row_start + ly).unwrap_or(0);
+            for (px, slot) in row.iter_mut().enumerate() {
+                let px_u = u32::try_from(px).unwrap_or(0);
+                let rgb = eval(px_u, py_u, w_u32, h_u32);
+                *slot = [f64_to_f32(rgb[0]), f64_to_f32(rgb[1]), f64_to_f32(rgb[2])];
+            }
+        }
+        return img;
+    }
+
+    let strip_rows = (tile_rows / (n_threads * 16)).clamp(1, 16);
+    let queue = Mutex::new(img.rgb_f32.chunks_mut(strip_rows * width).enumerate());
+    let eval_ref = &eval;
+    std::thread::scope(|scope| {
+        for _ in 0..n_threads {
+            let queue_ref = &queue;
+            scope.spawn(move || {
+                loop {
+                    let next_item = match queue_ref.lock() {
+                        Ok(mut guard) => guard.next(),
+                        Err(poisoned) => poisoned.into_inner().next(),
+                    };
+                    let Some((strip_idx, strip_buf)) = next_item else {
+                        break;
+                    };
+                    let base_y = row_start + strip_idx * strip_rows;
+                    for (sy, row) in strip_buf.chunks_mut(width).enumerate() {
+                        let py_u = u32::try_from(base_y + sy).unwrap_or(0);
+                        for (px, slot) in row.iter_mut().enumerate() {
+                            let px_u = u32::try_from(px).unwrap_or(0);
+                            let rgb = eval_ref(px_u, py_u, w_u32, h_u32);
+                            *slot = [
+                                f64_to_f32(rgb[0]),
+                                f64_to_f32(rgb[1]),
+                                f64_to_f32(rgb[2]),
+                            ];
+                        }
+                    }
+                }
+            });
+        }
+    });
+    img
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]
@@ -462,5 +562,26 @@ mod tests {
         assert_eq!(prof.find_shell(2.5), Some(2));
         assert_eq!(prof.find_shell(4.0), None);
         assert!(prof.radial_tau_from(0.0) > 0.6);
+    }
+
+    #[test]
+    fn parallel_row_render_matches_single_thread_bit_exact() {
+        let f = |px: u32, py: u32, w: u32, h: u32| -> [f64; 3] {
+            let fx = f64::from(px) / f64::from(w.max(1));
+            let fy = f64::from(py) / f64::from(h.max(1));
+            [
+                (fx * 3.1 + fy).sin(),
+                (fy * 2.7 - fx).cos(),
+                hash_u01(u64::from(py) * 1009 + u64::from(px)),
+            ]
+        };
+        let a = render_tile_parallel_rows(37, 64, 5, 29, 1, f);
+        let b = render_tile_parallel_rows(37, 64, 5, 29, 6, f);
+        assert_eq!(a.rgb_f32.len(), b.rgb_f32.len());
+        for (pa, pb) in a.rgb_f32.iter().zip(b.rgb_f32.iter()) {
+            assert_eq!(pa[0].to_bits(), pb[0].to_bits());
+            assert_eq!(pa[1].to_bits(), pb[1].to_bits());
+            assert_eq!(pa[2].to_bits(), pb[2].to_bits());
+        }
     }
 }

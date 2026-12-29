@@ -16,7 +16,8 @@ use crate::cram::{
     ni56_heating_erg_g_s, rprocess_heating_erg_g_s, solve_ni56_decay_cram16,
 };
 use crate::geometry::{
-    cross3, dot3, fbm_vnoise3, hash_u01, norm3, stars_sky_and_roman_foreground,
+    cross3, default_cpu_threads, dot3, fbm_vnoise3, hash_u01, norm3,
+    render_tile_parallel_rows, roman_psf_12_axis_sum, stars_sky_and_roman_foreground,
 };
 
 // - presets and sobolev escape section                                               - //
@@ -356,7 +357,7 @@ pub fn eval_supernova_pixel(
         let sd = disc.sqrt();
         let t0 = (-b - sd).max(0.0);
         let t1 = (-b + sd).max(t0);
-        let n_steps = 128_u32;
+        let n_steps = if sn_mode < 0.5 { 192_u32 } else { 128_u32 };
         let dt = (t1 - t0) / f64::from(n_steps);
         let mut tr = 1.0_f64;
         let mut tg = 1.0_f64;
@@ -402,96 +403,92 @@ pub fn eval_supernova_pixel(
             let finger3 = f_b * f_b;
 
             let (er, eg, eb, kr, kg, kb) = if sn_mode > 1.5 {
-                // Mode 2: Type II core-collapse (Crab / Cas A lacy 3D spiderweb).
-                let r_lobe = 0.88 + 0.32 * n_coarse + 0.14 * n_mid;
+                // Mode 2: Type II core-collapse (hollow lacy 1D spiderweb cage).
+                let r_lobe = 0.90 + 0.28 * n_coarse + 0.14 * n_mid;
                 let fa = fbm_vnoise3(
-                    px_w * 1.45 + 0.4 * n_coarse,
-                    py_w * 1.45 - 0.5 * n_coarse,
-                    pz_w * 1.45 + 0.3 * n_coarse,
+                    px_w * 2.35 + 0.45 * n_coarse,
+                    py_w * 2.35 - 0.50 * n_coarse,
+                    pz_w * 2.35 + 0.35 * n_coarse,
                 );
                 let fb = fbm_vnoise3(
-                    px_w * 1.65 + 4.1 - 0.35 * n_mid,
-                    py_w * 1.65 - 2.7 + 0.45 * n_mid,
-                    pz_w * 1.65 + 1.9 + 0.30 * n_mid,
+                    px_w * 2.75 + 4.1 - 0.40 * n_mid,
+                    py_w * 2.75 - 2.7 + 0.45 * n_mid,
+                    pz_w * 2.75 + 1.9 + 0.30 * n_mid,
                 );
                 let fc = fbm_vnoise3(
-                    px_w * 3.10 - 3.3 + 0.50 * n_mid,
-                    py_w * 3.10 + 5.2 - 0.40 * n_mid,
-                    pz_w * 3.10 - 1.7 + 0.45 * n_mid,
+                    px_w * 5.20 - 3.3 + 0.45 * n_mid,
+                    py_w * 5.20 + 5.2 - 0.40 * n_mid,
+                    pz_w * 5.20 - 1.7 + 0.45 * n_mid,
                 );
-                let qa1 = fa / 0.058;
-                let qb1 = fb / 0.082;
-                let qc2 = fc / 0.088;
-                let qa2 = fa / 0.052;
+                let qa1 = fa / 0.026;
+                let qb1 = fb / 0.034;
+                let qa2 = fa / 0.022;
+                let qc2 = fc / 0.038;
                 let web1 = (-(qa1 * qa1)).exp() * (-(qb1 * qb1)).exp();
                 let web2 = (-(qa2 * qa2)).exp() * (-(qc2 * qc2)).exp();
 
-                let ds_in = (rn - 0.62 * r_lobe) / 0.12;
-                let ds_out = (rn - 0.94 * r_lobe) / 0.11;
-                let sh_in = (-(ds_in * ds_in)).exp() * env;
-                let sh_out = (-(ds_out * ds_out)).exp() * env;
-                let int_cav = if rn < 0.72 * r_lobe {
-                    let cw = (1.0 - rn / (0.72 * r_lobe).max(0.1)).clamp(0.0, 1.0);
+                // World-fixed 3D bipolar breakout chimney along pulsar axis.
+                let u_chim = (0.58 * nx_d + 0.74 * ny_d + 0.34 * nz_d).abs();
+                let c_open = (1.0 - u_chim * u_chim).max(0.0);
+                let chim_w = 0.12 + 0.88 * c_open * c_open;
+
+                let ds_in = (rn - 0.68 * r_lobe) / 0.052;
+                let ds_out = (rn - 0.96 * r_lobe) / 0.044;
+                let sh_in = (-(ds_in * ds_in)).exp() * env * chim_w;
+                let sh_out = (-(ds_out * ds_out)).exp() * env * chim_w;
+                let int_cav = if rn < 0.62 * r_lobe {
+                    let cw = (1.0 - rn / (0.62 * r_lobe).max(0.1)).clamp(0.0, 1.0);
                     cw * cw
                 } else {
                     0.0
                 };
 
-                // Tiny central pulsar + tilted pulsar-wind torus/jet inside cavity.
-                let dp_c = rn / 0.036;
-                let psr_pt = (-(dp_c * dp_c)).exp();
+                // Razor-thin tilted pulsar-wind torus + needle jets inside cavity.
                 let z_p = (0.82 * nz_d - 0.48 * nx_d + 0.31 * ny_d) * rn;
-                let d_pt = (rn - 0.25) / 0.044;
-                let z_pt = z_p / 0.026;
+                let d_pt = (rn - 0.24) / 0.015;
+                let z_pt = z_p / 0.009;
                 let pwn_tor = (-(d_pt * d_pt)).exp() * (-(z_pt * z_pt)).exp();
                 let r_jp = ((rn * rn) - (z_p * z_p)).max(0.0).sqrt();
-                let j_w = r_jp / (0.020 + 0.06 * z_p.abs());
-                let pwn_jet = (-(j_w * j_w)).exp() * (-z_p.abs() * 2.5).exp() * int_cav;
+                let j_w = r_jp / (0.009 + 0.030 * z_p.abs());
+                let pwn_jet = (-(j_w * j_w)).exp() * (-z_p.abs() * 3.2).exp() * int_cav;
 
-                let d_arc = (rn - 1.06 * r_lobe) / 0.012;
-                let arc_gate = if n_mid > 0.02 { 1.0 } else { 0.0 };
-                let shock_arc = (-(d_arc * d_arc)).exp() * env * arc_gate;
+                let d_arc = (rn - 1.08 * r_lobe) / 0.0075;
+                let arc_gate = if n_mid > 0.05 { 1.0 } else { 0.0 };
+                let shock_arc = (-(d_arc * d_arc)).exp() * env * arc_gate * chim_w;
 
-                let out_red = (web1 * 1.25 + web2 * 0.85) * sh_out;
-                let out_gold = (web2 * 1.30 + web1 * 0.48 * finger3) * sh_out;
-                let in_oiii = (web1 * 0.90 + web2 * 0.72) * sh_in;
-                let in_ar = (web2 * 0.78 * finger3) * sh_in;
-                let core_web = (web1 * 0.30 + web2 * 0.22) * int_cav * env;
-                let pwn_mist = 0.055 * int_cav * (0.40 + 0.60 * n_coarse.max(0.0)) * env;
+                let out_red = (web1 * 1.45 + web2 * 0.95) * sh_out;
+                let out_gold = (web2 * 1.55 + web1 * 0.55 * finger3) * sh_out;
+                let in_oiii = (web1 * 1.05 + web2 * 0.85) * sh_in;
+                let in_ar = (web2 * 0.90 * finger3) * sh_in;
+                let pwn_mist = 0.012 * int_cav * (0.35 + 0.65 * n_coarse.max(0.0)) * env;
+                let pwn_sum = pwn_mist + 4.80 * pwn_tor + 4.20 * pwn_jet;
 
-                let kap_fil =
-                    3.0 * out_red + 2.4 * out_gold + 1.5 * in_oiii + 0.9 * core_web;
-                let er_v = 16.5 * out_red * 2.25
-                    + 14.5 * out_gold * 2.05
-                    + 11.0 * in_oiii * 0.10
-                    + 8.5 * in_ar * 0.18
-                    + 4.2 * core_web * 0.22
-                    + (pwn_mist + 2.60 * pwn_tor + 2.20 * pwn_jet) * 0.22
-                    + psr_pt * 14.0
-                    + 7.5 * shock_arc * 0.18;
-                let eg_v = 16.5 * out_red * 0.20
-                    + 14.5 * out_gold * 1.08
-                    + 11.0 * in_oiii * 1.72
-                    + 8.5 * in_ar * 1.82
-                    + 4.2 * core_web * 1.28
-                    + (pwn_mist + 2.60 * pwn_tor + 2.20 * pwn_jet) * 0.82
-                    + psr_pt * 16.0
-                    + 7.5 * shock_arc * 0.92;
-                let eb_v = 16.5 * out_red * 0.08
-                    + 14.5 * out_gold * 0.14
-                    + 11.0 * in_oiii * 2.20
-                    + 8.5 * in_ar * 1.15
-                    + 4.2 * core_web * 1.90
-                    + (pwn_mist + 2.60 * pwn_tor + 2.20 * pwn_jet) * 2.05
-                    + psr_pt * 22.0
-                    + 7.5 * shock_arc * 2.25;
+                let kap_fil = 1.6 * out_red + 1.2 * out_gold + 0.8 * in_oiii;
+                let er_v = 44.0 * out_red * 2.30
+                    + 38.0 * out_gold * 2.05
+                    + 30.0 * in_oiii * 0.08
+                    + 22.0 * in_ar * 0.16
+                    + pwn_sum * 0.24
+                    + 18.0 * shock_arc * 0.16;
+                let eg_v = 44.0 * out_red * 0.18
+                    + 38.0 * out_gold * 1.06
+                    + 30.0 * in_oiii * 1.75
+                    + 22.0 * in_ar * 1.85
+                    + pwn_sum * 0.85
+                    + 18.0 * shock_arc * 0.95;
+                let eb_v = 44.0 * out_red * 0.06
+                    + 38.0 * out_gold * 0.12
+                    + 30.0 * in_oiii * 2.25
+                    + 22.0 * in_ar * 1.15
+                    + pwn_sum * 2.15
+                    + 18.0 * shock_arc * 2.30;
                 (
                     er_v,
                     eg_v,
                     eb_v,
-                    kap_fil * 0.65,
-                    kap_fil * 1.05,
-                    kap_fil * 1.45,
+                    kap_fil * 0.55,
+                    kap_fil * 0.90,
+                    kap_fil * 1.25,
                 )
             } else if sn_mode >= 0.5 {
                 // Mode 1: GW170817 kilonova — opaque core + warped lanthanide belt
@@ -581,8 +578,8 @@ pub fn eval_supernova_pixel(
                     ny_d * 4.2 + 1.7 + rn * 0.40,
                     nz_d * 4.2 - 0.9,
                 );
-                let q1 = a1 / 0.088;
-                let q2 = a2 / 0.102;
+                let q1 = a1 / 0.064;
+                let q2 = a2 / 0.074;
                 let ray_core = (-(q1 * q1)).exp() * (-(q2 * q2)).exp();
                 let r_reach = 0.72 + 0.76 * (0.5 + n_coarse).clamp(0.0, 1.0);
                 let r_in = ((rn - 0.04) / 0.18).clamp(0.0, 1.0);
@@ -597,8 +594,8 @@ pub fn eval_supernova_pixel(
                 let cool = (rn / 1.10).clamp(0.0, 1.0);
 
                 let z_t = (0.78 * nz_d + 0.52 * nx_d - 0.34 * ny_d) * rn;
-                let d_ring = (rn - (0.64 + 0.10 * n_coarse)) / 0.032;
-                let z_ring = z_t / 0.028;
+                let d_ring = (rn - (0.64 + 0.10 * n_coarse)) / 0.018;
+                let z_ring = z_t / 0.016;
                 let ring = (-(d_ring * d_ring)).exp()
                     * (-(z_ring * z_ring)).exp()
                     * (0.28 + 1.95 * ridge2)
@@ -606,16 +603,16 @@ pub fn eval_supernova_pixel(
 
                 let er_v = flash * 9.5 * 1.9
                     + halo * 1.1 * 0.85
-                    + ray_val * 22.0 * (0.78 + 1.50 * cool)
-                    + ring * 9.2 * (0.65 + 1.15 * ridge1);
+                    + ray_val * 30.0 * (0.78 + 1.50 * cool)
+                    + ring * 13.5 * (0.65 + 1.15 * ridge1);
                 let eg_v = flash * 9.5 * 2.3
                     + halo * 1.1 * 1.15
-                    + ray_val * 22.0 * (1.28 - 0.88 * cool)
-                    + ring * 9.2 * 1.28;
+                    + ray_val * 30.0 * (1.28 - 0.88 * cool)
+                    + ring * 13.5 * 1.28;
                 let eb_v = flash * 9.5 * 3.1
                     + halo * 1.1 * 1.75
-                    + ray_val * 22.0 * (1.88 - 1.65 * cool)
-                    + ring * 9.2 * 1.60;
+                    + ray_val * 30.0 * (1.88 - 1.65 * cool)
+                    + ring * 13.5 * 1.60;
                 (
                     er_v,
                     eg_v,
@@ -662,7 +659,7 @@ pub fn eval_supernova_pixel(
                 let d2 = (cx - px_k) * (cx - px_k)
                     + (cy - py_k) * (cy - py_k)
                     + (cz - pz_k) * (cz - pz_k);
-                let knot_r = 0.055 + 0.045 * hash_u01(hk ^ 0x4444);
+                let knot_r = 0.018 + 0.018 * hash_u01(hk ^ 0x4444);
                 let knot = (-d2 / (knot_r * knot_r)).exp();
                 let s_along = cx * kx + cy * ky + cz * kz;
                 let wake = if s_along > 0.18 * r_ej && s_along < rk {
@@ -670,14 +667,14 @@ pub fn eval_supernova_pixel(
                     let wp_y = cy - s_along * ky;
                     let wp_z = cz - s_along * kz;
                     let wp2 = wp_x * wp_x + wp_y * wp_y + wp_z * wp_z;
-                    let w_w = 0.022 + 0.030 * (s_along / rk);
+                    let w_w = 0.008 + 0.012 * (s_along / rk);
                     let tail_f = (s_along / rk).clamp(0.0, 1.0);
                     (-wp2 / (w_w * w_w)).exp() * tail_f * tail_f
                 } else {
                     0.0
                 };
                 let hot = hash_u01(hk ^ 0x5555);
-                let br = 1.65 * knot + 0.85 * wake;
+                let br = 2.40 * knot + 1.15 * wake;
                 out[0] += br * (1.25 + 0.55 * (1.0 - hot));
                 out[1] += br * (0.72 + 0.55 * hot);
                 out[2] += br * (0.28 + 1.05 * hot);
@@ -693,7 +690,7 @@ pub fn eval_supernova_pixel(
             let ky = s_xy * phi_u.sin();
             let kz = z_u;
             let l_n = 0.88 + 0.32 * fbm_vnoise3(kx * 2.1, ky * 2.1, kz * 2.1);
-            let rk = r_ej * l_n * (0.76 + 0.52 * hash_u01(hk ^ 0x3333));
+            let rk = r_ej * l_n * (0.82 + 0.42 * hash_u01(hk ^ 0x3333));
             let px_k = kx * rk;
             let py_k = ky * rk;
             let pz_k = kz * rk;
@@ -707,7 +704,7 @@ pub fn eval_supernova_pixel(
                 let d2 = (cx - px_k) * (cx - px_k)
                     + (cy - py_k) * (cy - py_k)
                     + (cz - pz_k) * (cz - pz_k);
-                let kr_w = 0.048 + 0.042 * hash_u01(hk ^ 0x4444);
+                let kr_w = 0.014 + 0.014 * hash_u01(hk ^ 0x4444);
                 let knot = (-d2 / (kr_w * kr_w)).exp();
                 let elem = hash_u01(hk ^ 0x5555);
                 if elem < 0.36 {
@@ -725,6 +722,28 @@ pub fn eval_supernova_pixel(
                 }
             }
         }
+        // Blazing analytic central neutron star + compact 12-point Roman glint.
+        let r_ca = (dot3(origin, origin) - b * b).max(0.0).sqrt();
+        let ns_core = (-(r_ca * r_ca) / 0.000_65).exp();
+        let ns_halo = (-(r_ca * r_ca) / 0.0055).exp();
+        out[0] += 24.0 * ns_core * 0.92 + 3.2 * ns_halo * 0.35;
+        out[1] += 24.0 * ns_core * 1.00 + 3.2 * ns_halo * 0.82;
+        out[2] += 24.0 * ns_core * 1.38 + 3.2 * ns_halo * 1.55;
+        let sp = roman_psf_12_axis_sum(
+            f64::from(px) - wf * 0.5,
+            f64::from(py) - hf * 0.5,
+            (hf / 1_080.0).max(0.45) * 0.55,
+            0.014 / (hf / 540.0).max(0.6),
+        );
+        let dx_c = (f64::from(px) - wf * 0.5) / hf;
+        let dy_c = (f64::from(py) - hf * 0.5) / hf;
+        let r_c2 = dx_c * dx_c + dy_c * dy_c;
+        let r_c = r_c2.sqrt();
+        let fd = (1.0 - r_c / 0.24).clamp(0.0, 1.0);
+        let fd3 = fd * fd * fd;
+        out[0] += 0.95 * fd3 * sp * 0.85;
+        out[1] += 0.95 * fd3 * sp * 0.96;
+        out[2] += 0.95 * fd3 * sp * 1.28;
     }
 
     // Center Roman spikes intentionally omitted so transient ejecta stays clean.
@@ -745,23 +764,16 @@ pub fn render_supernova_cpu(
 ) -> Result<(HdrImage, LightCurveReport), McError> {
     let lc = compute_supernova_lightcurve_mc(preset, seed)?;
     let u = pack_supernova_uniforms(preset, day);
-    let mut img = HdrImage::zeros(width, height);
-    let w_u32 = u32::try_from(width).unwrap_or(1);
-    let h_u32 = u32::try_from(height).unwrap_or(1);
-    for py in 0..height {
-        let py_u = u32::try_from(py).unwrap_or(0);
-        for px in 0..width {
-            let px_u = u32::try_from(px).unwrap_or(0);
-            let rgb = eval_supernova_pixel(&u, px_u, py_u, w_u32, h_u32, seed);
-            if let Some(slot) = img.rgb_f32.get_mut(py * width + px) {
-                *slot = [
-                    atome_astro_rt::ppm::f64_to_f32(rgb[0]),
-                    atome_astro_rt::ppm::f64_to_f32(rgb[1]),
-                    atome_astro_rt::ppm::f64_to_f32(rgb[2]),
-                ];
-            }
-        }
-    }
+    let img = render_tile_parallel_rows(
+        width,
+        height,
+        0,
+        height,
+        default_cpu_threads(),
+        |px_u, py_u, w_u32, h_u32| {
+            eval_supernova_pixel(&u, px_u, py_u, w_u32, h_u32, seed)
+        },
+    );
     Ok((img, lc))
 }
 

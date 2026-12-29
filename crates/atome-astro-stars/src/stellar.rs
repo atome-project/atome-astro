@@ -15,8 +15,9 @@ use atome_mc_kernel::error::McError;
 
 use crate::cram::{evolve_stellar_burn_cram16, stellar_fusion_rates};
 use crate::geometry::{
-    SphericalShellProfile, cross3, dot3, fbm_vnoise3, hash_u01, intersect_sphere, norm3,
-    roman_psf_12_axis_sum, star_blackbody_tint, stars_sky_and_roman_foreground,
+    SphericalShellProfile, cross3, default_cpu_threads, dot3, fbm_vnoise3, hash_u01,
+    intersect_sphere, norm3, render_tile_parallel_rows, roman_psf_12_axis_sum,
+    star_blackbody_tint, stars_sky_and_roman_foreground,
 };
 
 // - presets and opacity section                                                      - //
@@ -682,23 +683,16 @@ pub fn render_star_cpu(
 ) -> Result<(HdrImage, StellarModel), McError> {
     let model = solve_stellar_structure(preset)?;
     let u = pack_star_uniforms(preset, 0.35);
-    let mut img = HdrImage::zeros(width, height);
-    let w_u32 = u32::try_from(width).unwrap_or(1);
-    let h_u32 = u32::try_from(height).unwrap_or(1);
-    for py in 0..height {
-        let py_u = u32::try_from(py).unwrap_or(0);
-        for px in 0..width {
-            let px_u = u32::try_from(px).unwrap_or(0);
-            let rgb = eval_photosphere_pixel(&u, px_u, py_u, w_u32, h_u32, seed);
-            if let Some(slot) = img.rgb_f32.get_mut(py * width + px) {
-                *slot = [
-                    atome_astro_rt::ppm::f64_to_f32(rgb[0]),
-                    atome_astro_rt::ppm::f64_to_f32(rgb[1]),
-                    atome_astro_rt::ppm::f64_to_f32(rgb[2]),
-                ];
-            }
-        }
-    }
+    let img = render_tile_parallel_rows(
+        width,
+        height,
+        0,
+        height,
+        default_cpu_threads(),
+        |px_u, py_u, w_u32, h_u32| {
+            eval_photosphere_pixel(&u, px_u, py_u, w_u32, h_u32, seed)
+        },
+    );
     Ok((img, model))
 }
 

@@ -14,10 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use atome_astro_rt::ppm::{
-    HdrImage, ToneMapMode, f64_to_f32, write_hdr_downsampled_preview_ppm_mode,
-    write_hdr_ppm_p6_streaming_mode,
+    HdrImage, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance,
+    write_hdr_downsampled_preview_ppm_mode, write_hdr_ppm_p6_streaming_mode,
 };
 use atome_astro_stars::cram::{bateman_ni56_exact, solve_ni56_decay_cram16};
+use atome_astro_stars::geometry::{
+    default_cpu_threads, render_tile_parallel_rows, set_cpu_threads_override,
+};
 use atome_astro_stars::neutron_star::{
     NuclearEos, PulsarConfig, compute_mass_radius_curve, eval_pulsar_pixel,
     pack_pulsar_uniforms, render_pulsar_cpu, run_nicer_pulse_benchmark,
@@ -68,8 +71,11 @@ struct CliOpts {
     imax: bool,
     tile_height: usize,
     resume: bool,
+    threads: Option<usize>,
     tonemaps: Vec<ToneMapMode>,
     bloom: bool,
+    telescope: bool,
+    sharpen: f64,
     gpu: bool,
     seed: u64,
     out_dir: PathBuf,
@@ -96,8 +102,11 @@ impl Default for CliOpts {
             imax: false,
             tile_height: DEFAULT_TILE_HEIGHT,
             resume: false,
+            threads: None,
             tonemaps: vec![ToneMapMode::LuptonAsinh],
             bloom: true,
+            telescope: true,
+            sharpen: 1.25,
             gpu: false,
             seed: 0x57A4_2026_u64,
             out_dir: PathBuf::from("."),
@@ -243,12 +252,29 @@ fn parse_args() -> Result<CliOpts, String> {
                 i += 1;
             }
             "--resume" => opts.resume = true,
+            "--threads" => {
+                let t = next(i)?.parse::<usize>().map_err(|e| format!("{e}"))?;
+                if t == 0 {
+                    return Err("--threads must be positive".to_owned());
+                }
+                opts.threads = Some(t);
+                i += 1;
+            }
             "--tonemap" => {
                 opts.tonemaps = parse_tonemaps(next(i)?)?;
                 i += 1;
             }
             "--bloom" => opts.bloom = true,
             "--no-bloom" => opts.bloom = false,
+            "--telescope" => opts.telescope = true,
+            "--no-telescope" => opts.telescope = false,
+            "--sharpen" => {
+                opts.sharpen = next(i)?
+                    .parse::<f64>()
+                    .map_err(|e| format!("{e}"))?
+                    .clamp(0.0, 3.0);
+                i += 1;
+            }
             "--gpu" => opts.gpu = true,
             "--seed" => {
                 opts.seed = parse_u64_hex_or_dec(next(i)?)?;
@@ -378,26 +404,40 @@ fn save_tile_checkpoint(
 }
 
 fn save_hdr_tonemaps(
-    img: &HdrImage,
+    img: HdrImage,
     out_dir: &Path,
     stem: &str,
     modes: &[ToneMapMode],
     bloom: bool,
+    telescope: bool,
+    sharpen: f64,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let bloom_s = if bloom { 0.16 } else { 0.0 };
+    let owned = if telescope && sharpen > 0.0 {
+        let enh = apply_telescope_hdr_enhance(&img, TelescopeParams::telescope(sharpen));
+        drop(img);
+        enh
+    } else {
+        img
+    };
+    let src = &owned;
+    let bloom_s = if bloom {
+        if telescope { 0.06 } else { 0.16 }
+    } else {
+        0.0
+    };
     for &m in modes {
         let tag = tonemap_tag(m);
-        if img.width > 4_096 {
+        if src.width > 4_096 {
             let full_name = format!("{stem}_18k_{tag}.ppm");
             let full_path = out_dir.join(full_name);
-            let _ = write_hdr_ppm_p6_streaming_mode(&full_path, img, bloom_s, m)
+            let _ = write_hdr_ppm_p6_streaming_mode(&full_path, src, bloom_s, m)
                 .map_err(|e| format!("write ppm failed: {e}"))?;
             write_line(&format!("SAVED {}", full_path.display()));
             let prev_name = format!("{stem}_preview_4k_{tag}.ppm");
             let prev_path = out_dir.join(prev_name);
             let _ = write_hdr_downsampled_preview_ppm_mode(
-                &prev_path, img, bloom_s, 4_096, m,
+                &prev_path, src, bloom_s, 4_096, m,
             )
             .map_err(|e| format!("write preview ppm failed: {e}"))?;
             write_line(&format!("SAVED {}", prev_path.display()));
@@ -408,7 +448,7 @@ fn save_hdr_tonemaps(
                 format!("{stem}_{tag}.ppm")
             };
             let path = out_dir.join(name);
-            let _ = write_hdr_ppm_p6_streaming_mode(&path, img, bloom_s, m)
+            let _ = write_hdr_ppm_p6_streaming_mode(&path, src, bloom_s, m)
                 .map_err(|e| format!("write ppm failed: {e}"))?;
             write_line(&format!("SAVED {}", path.display()));
         }
@@ -767,21 +807,15 @@ fn render_cpu_tile(
     row_start: usize,
     tile_rows: usize,
 ) -> HdrImage {
-    let width = opts.width;
-    let w_u32 = u32::try_from(opts.width).unwrap_or(1);
-    let h_u32 = u32::try_from(opts.height).unwrap_or(1);
-    let mut tile = HdrImage::zeros(width, tile_rows);
-    for ly in 0..tile_rows {
-        let py_u = u32::try_from(row_start + ly).unwrap_or(0);
-        for px in 0..width {
-            let px_u = u32::try_from(px).unwrap_or(0);
-            let rgb = cpu_eval(u, px_u, py_u, w_u32, h_u32, opts.seed);
-            if let Some(slot) = tile.rgb_f32.get_mut(ly * width + px) {
-                *slot = [f64_to_f32(rgb[0]), f64_to_f32(rgb[1]), f64_to_f32(rgb[2])];
-            }
-        }
-    }
-    tile
+    let n_threads = opts.threads.unwrap_or_else(default_cpu_threads);
+    render_tile_parallel_rows(
+        opts.width,
+        opts.height,
+        row_start,
+        tile_rows,
+        n_threads,
+        |px_u, py_u, w_u32, h_u32| cpu_eval(u, px_u, py_u, w_u32, h_u32, opts.seed),
+    )
 }
 
 #[allow(clippy::too_many_lines, reason = "top-level CLI mode dispatch")]
@@ -817,7 +851,15 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                     Ok(cpu_img)
                 },
             )?;
-            save_hdr_tonemaps(&img, &opts.out_dir, stem, &opts.tonemaps, opts.bloom)
+            save_hdr_tonemaps(
+                img,
+                &opts.out_dir,
+                stem,
+                &opts.tonemaps,
+                opts.bloom,
+                opts.telescope,
+                opts.sharpen,
+            )
         }
         "pulsar" => {
             let cfg = PulsarConfig {
@@ -847,7 +889,15 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                     Ok(cpu_img)
                 },
             )?;
-            save_hdr_tonemaps(&img, &opts.out_dir, &stem, &opts.tonemaps, opts.bloom)
+            save_hdr_tonemaps(
+                img,
+                &opts.out_dir,
+                &stem,
+                &opts.tonemaps,
+                opts.bloom,
+                opts.telescope,
+                opts.sharpen,
+            )
         }
         "star" => {
             let u = pack_star_uniforms(opts.star_type, 0.35);
@@ -876,7 +926,15 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                     Ok(cpu_img)
                 },
             )?;
-            save_hdr_tonemaps(&img, &opts.out_dir, &stem, &opts.tonemaps, opts.bloom)
+            save_hdr_tonemaps(
+                img,
+                &opts.out_dir,
+                &stem,
+                &opts.tonemaps,
+                opts.bloom,
+                opts.telescope,
+                opts.sharpen,
+            )
         }
         "supernova" => {
             let u = pack_supernova_uniforms(opts.sn_type, opts.day);
@@ -910,7 +968,15 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                     Ok(cpu_img)
                 },
             )?;
-            save_hdr_tonemaps(&img, &opts.out_dir, stem, &opts.tonemaps, opts.bloom)
+            save_hdr_tonemaps(
+                img,
+                &opts.out_dir,
+                stem,
+                &opts.tonemaps,
+                opts.bloom,
+                opts.telescope,
+                opts.sharpen,
+            )
         }
         "stars-parity" => {
             run_parity_mode();
@@ -938,6 +1004,9 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if let Some(t) = opts.threads {
+        set_cpu_threads_override(t);
+    }
     match render_dispatch(&opts) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(msg) => {

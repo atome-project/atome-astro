@@ -20,8 +20,8 @@ use atome_mc_kernel::error::McError;
 use atome_mc_kernel::rng::{CounterRng, SplitMix64};
 
 use crate::geometry::{
-    cross3, dot3, norm3, roman_psf_12_axis_sum, star_blackbody_tint,
-    stars_sky_and_roman_foreground,
+    cross3, default_cpu_threads, dot3, norm3, render_tile_parallel_rows,
+    roman_psf_12_axis_sum, star_blackbody_tint, stars_sky_and_roman_foreground,
 };
 
 // - lane-emden polytrope section                                                     - //
@@ -582,6 +582,7 @@ pub fn eval_tde_pixel(
     height: u32,
     seed: u64,
 ) -> [f64; 3] {
+    const N_STREAM_NODES: usize = 72;
     let wf = f64::from(width.max(1));
     let hf = f64::from(height.max(1));
     let aspect = wf / hf;
@@ -616,6 +617,26 @@ pub fn eval_tde_pixel(
     let mut eb = 0.0_f64;
     let mut captured = false;
     let max_steps = 150_u32;
+
+    let stream_nodes: [([f64; 3], f64, f64); N_STREAM_NODES] =
+        std::array::from_fn(|kn_idx| {
+            let kn = u32::try_from(kn_idx).unwrap_or(0);
+            let s = -0.35 + 2.55 * (f64::from(kn) / 71.0);
+            let phi_s = -1.65 + s * 2.15 + 0.14 * spin * (1.0 / (1.0 + s * s));
+            let r_s_node = if s < 0.85 {
+                let t = (s + 0.35) / 1.2;
+                2.5 + 3.2 * (1.0 - (t * std::f64::consts::PI).sin() * 0.55)
+            } else {
+                let t = s - 0.85;
+                5.1 + 7.2 * t + 2.1 * t * t
+            };
+            let z_s_node = 0.35 * (phi_s * 1.1).sin() * (s + 0.2).max(0.0);
+            let nx_p = r_s_node * phi_s.cos();
+            let ny_p = r_s_node * phi_s.sin();
+            let w_stream = (0.28 + 0.22 * (s + 0.35).max(0.0)) * (1.0 + 0.06 * beta);
+            let heat = (-0.56 * (s + 0.35).max(0.0)).exp();
+            ([nx_p, ny_p, z_s_node], w_stream, heat)
+        });
 
     for _ in 0..max_steps {
         let r2 = x * x + y * y + z * z;
@@ -673,31 +694,15 @@ pub fn eval_tde_pixel(
         }
 
         // 2. Continuous curved parabolic tidal debris stream + outer tail (72 nodes).
-        let n_nodes = 72_u32;
-        for kn in 0..n_nodes {
-            let s = -0.35 + 2.55 * (f64::from(kn) / f64::from(n_nodes - 1));
-            // Bound return stream wraps tightly; unbound tail sweeps outward.
-            let phi_s = -1.65 + s * 2.15 + 0.14 * spin * (1.0 / (1.0 + s * s));
-            let r_s_node = if s < 0.85 {
-                let t = (s + 0.35) / 1.2;
-                2.5 + 3.2 * (1.0 - (t * std::f64::consts::PI).sin() * 0.55)
-            } else {
-                let t = s - 0.85;
-                5.1 + 7.2 * t + 2.1 * t * t
-            };
-            let z_s_node = 0.35 * (phi_s * 1.1).sin() * (s + 0.2).max(0.0);
-            let nx_p = r_s_node * phi_s.cos();
-            let ny_p = r_s_node * phi_s.sin();
-            let ddx = xm - nx_p;
-            let ddy = ym - ny_p;
-            let ddz = zm - z_s_node;
+        for &(node_pos, w_stream, heat) in &stream_nodes {
+            let ddx = xm - node_pos[0];
+            let ddy = ym - node_pos[1];
+            let ddz = zm - node_pos[2];
             let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-            let w_stream = (0.28 + 0.22 * (s + 0.35).max(0.0)) * (1.0 + 0.06 * beta);
             if d2 < w_stream * w_stream * 8.0 {
                 let core = (-d2 / (w_stream * w_stream)).exp();
                 let turb = 0.78 + 0.22 * ((xm * 2.3 - ym * 1.9 + zm * 2.7).sin());
                 // Shock-heated blue-white inner stream cooling to amber tail.
-                let heat = (-0.56 * (s + 0.35).max(0.0)).exp();
                 let em = (0.052 + 0.105 * heat) * core * turb * ds;
                 er += em * (0.98 + 0.42 * (1.0 - heat));
                 eg += em * (0.56 + 0.52 * heat);
@@ -763,23 +768,14 @@ pub fn render_tde_cpu(
     }
     let diag = compute_tde_fallback_diagnostics(&state, cfg);
     let u = pack_tde_uniforms(cfg, state.time * 0.08);
-    let mut img = HdrImage::zeros(width, height);
-    let w_u32 = u32::try_from(width).unwrap_or(1);
-    let h_u32 = u32::try_from(height).unwrap_or(1);
-    for py in 0..height {
-        let py_u = u32::try_from(py).unwrap_or(0);
-        for px in 0..width {
-            let px_u = u32::try_from(px).unwrap_or(0);
-            let rgb = eval_tde_pixel(&u, px_u, py_u, w_u32, h_u32, cfg.seed);
-            if let Some(slot) = img.rgb_f32.get_mut(py * width + px) {
-                *slot = [
-                    atome_astro_rt::ppm::f64_to_f32(rgb[0]),
-                    atome_astro_rt::ppm::f64_to_f32(rgb[1]),
-                    atome_astro_rt::ppm::f64_to_f32(rgb[2]),
-                ];
-            }
-        }
-    }
+    let img = render_tile_parallel_rows(
+        width,
+        height,
+        0,
+        height,
+        default_cpu_threads(),
+        |px_u, py_u, w_u32, h_u32| eval_tde_pixel(&u, px_u, py_u, w_u32, h_u32, cfg.seed),
+    );
     Ok((img, diag))
 }
 

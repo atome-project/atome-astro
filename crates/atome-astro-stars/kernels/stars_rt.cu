@@ -349,7 +349,12 @@ __device__ __forceinline__ void s_blackbody_tint(
     }
 }
 
-[[nodiscard]] __device__ __forceinline__ f64 s_roman_psf_12(
+#ifdef __CUDACC__
+[[nodiscard]] __device__ __noinline__ f64
+#else
+[[nodiscard]] inline f64
+#endif
+s_roman_psf_12(
     const f64 dx,
     const f64 dy,
     const f64 spike_w,
@@ -1306,10 +1311,11 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
         const f64 sd = s_sqrt(disc);
         const f64 t0 = s_max(-b - sd, 0.0);
         const f64 t1 = s_max(-b + sd, t0);
-        const f64 dt = (t1 - t0) / 128.0;
+        const uint32_t n_steps = (sn_mode < 0.5) ? 192U : 128U;
+        const f64 dt = (t1 - t0) / static_cast<f64>(n_steps);
         f64 tr = 1.0, tg = 1.0, tb = 1.0;
         f64 ar = 0.0, ag = 0.0, ab = 0.0;
-        for (uint32_t s = 0U; s < 128U; ++s) {
+        for (uint32_t s = 0U; s < n_steps; ++s) {
             const f64 t = t0 + (static_cast<f64>(s) + 0.5) * dt;
             const f64 pw_x = ox + t * dx;
             const f64 pw_y = oy + t * dy;
@@ -1349,73 +1355,70 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
             f64 er_v = 0.0, eg_v = 0.0, eb_v = 0.0;
             f64 kr = 0.0, kg = 0.0, kb = 0.0;
             if (sn_mode > 1.5) {
-                const f64 rlb = 0.88 + 0.32 * nco + 0.14 * nmd;
+                const f64 rlb = 0.90 + 0.28 * nco + 0.14 * nmd;
                 const f64 fa = s_fbm_vnoise3(
-                    pw_x * 1.45 + 0.4 * nco,
-                    pw_y * 1.45 - 0.5 * nco,
-                    pw_z * 1.45 + 0.3 * nco);
+                    pw_x * 2.35 + 0.45 * nco,
+                    pw_y * 2.35 - 0.50 * nco,
+                    pw_z * 2.35 + 0.35 * nco);
                 const f64 fbv = s_fbm_vnoise3(
-                    pw_x * 1.65 + 4.1 - 0.35 * nmd,
-                    pw_y * 1.65 - 2.7 + 0.45 * nmd,
-                    pw_z * 1.65 + 1.9 + 0.30 * nmd);
+                    pw_x * 2.75 + 4.1 - 0.40 * nmd,
+                    pw_y * 2.75 - 2.7 + 0.45 * nmd,
+                    pw_z * 2.75 + 1.9 + 0.30 * nmd);
                 const f64 fcv = s_fbm_vnoise3(
-                    pw_x * 3.10 - 3.3 + 0.50 * nmd,
-                    pw_y * 3.10 + 5.2 - 0.40 * nmd,
-                    pw_z * 3.10 - 1.7 + 0.45 * nmd);
-                const f64 qa1 = fa / 0.058;
-                const f64 qb1 = fbv / 0.082;
-                const f64 qc2 = fcv / 0.088;
-                const f64 qa2 = fa / 0.052;
+                    pw_x * 5.20 - 3.3 + 0.45 * nmd,
+                    pw_y * 5.20 + 5.2 - 0.40 * nmd,
+                    pw_z * 5.20 - 1.7 + 0.45 * nmd);
+                const f64 qa1 = fa / 0.026;
+                const f64 qb1 = fbv / 0.034;
+                const f64 qa2 = fa / 0.022;
+                const f64 qc2 = fcv / 0.038;
                 const f64 wb1 = s_exp(-(qa1 * qa1)) * s_exp(-(qb1 * qb1));
                 const f64 wb2 = s_exp(-(qa2 * qa2)) * s_exp(-(qc2 * qc2));
-                const f64 dsi = (rn - 0.62 * rlb) / 0.12;
-                const f64 dso = (rn - 0.94 * rlb) / 0.11;
-                const f64 sin_ = s_exp(-(dsi * dsi)) * env;
-                const f64 sou = s_exp(-(dso * dso)) * env;
+                const f64 uchm = s_abs(
+                    0.58 * nxd + 0.74 * nyd + 0.34 * nzd);
+                const f64 copn = s_max(1.0 - uchm * uchm, 0.0);
+                const f64 chmw = 0.12 + 0.88 * copn * copn;
+                const f64 dsi = (rn - 0.68 * rlb) / 0.052;
+                const f64 dso = (rn - 0.96 * rlb) / 0.044;
+                const f64 sin_ = s_exp(-(dsi * dsi)) * env * chmw;
+                const f64 sou = s_exp(-(dso * dso)) * env * chmw;
                 f64 icv = 0.0;
-                if (rn < 0.72 * rlb) {
+                if (rn < 0.62 * rlb) {
                     const f64 cw = s_clamp(
-                        1.0 - rn / s_max(0.72 * rlb, 0.1), 0.0, 1.0);
+                        1.0 - rn / s_max(0.62 * rlb, 0.1), 0.0, 1.0);
                     icv = cw * cw;
                 }
-                const f64 dpc = rn / 0.036;
-                const f64 ppt = s_exp(-(dpc * dpc));
                 const f64 zp = (0.82 * nzd - 0.48 * nxd + 0.31 * nyd) * rn;
-                const f64 dpt = (rn - 0.25) / 0.044;
-                const f64 zpt = zp / 0.026;
+                const f64 dpt = (rn - 0.24) / 0.015;
+                const f64 zpt = zp / 0.009;
                 const f64 ptr = s_exp(-(dpt * dpt)) * s_exp(-(zpt * zpt));
                 const f64 rjp = s_sqrt(s_max(rn * rn - zp * zp, 0.0));
-                const f64 jw = rjp / (0.020 + 0.06 * s_abs(zp));
+                const f64 jw = rjp / (0.009 + 0.030 * s_abs(zp));
                 const f64 pjt = s_exp(-(jw * jw))
-                                * s_exp(-s_abs(zp) * 2.5) * icv;
-                const f64 da_ = (rn - 1.06 * rlb) / 0.012;
-                const f64 agt = (nmd > 0.02) ? 1.0 : 0.0;
-                const f64 sar = s_exp(-(da_ * da_)) * env * agt;
-                const f64 ored = (wb1 * 1.25 + wb2 * 0.85) * sou;
-                const f64 ogld = (wb2 * 1.30 + wb1 * 0.48 * fg3) * sou;
-                const f64 io3 = (wb1 * 0.90 + wb2 * 0.72) * sin_;
-                const f64 iar = (wb2 * 0.78 * fg3) * sin_;
-                const f64 cwb = (wb1 * 0.30 + wb2 * 0.22) * icv * env;
-                const f64 pwn = 0.055 * icv
-                                * (0.40 + 0.60 * s_max(nco, 0.0)) * env;
-                const f64 psum = pwn + 2.60 * ptr + 2.20 * pjt;
-                const f64 kfl = 3.0 * ored + 2.4 * ogld
-                                + 1.5 * io3 + 0.9 * cwb;
-                er_v = 16.5 * ored * 2.25 + 14.5 * ogld * 2.05
-                       + 11.0 * io3 * 0.10 + 8.5 * iar * 0.18
-                       + 4.2 * cwb * 0.22 + psum * 0.22
-                       + ppt * 14.0 + 7.5 * sar * 0.18;
-                eg_v = 16.5 * ored * 0.20 + 14.5 * ogld * 1.08
-                       + 11.0 * io3 * 1.72 + 8.5 * iar * 1.82
-                       + 4.2 * cwb * 1.28 + psum * 0.82
-                       + ppt * 16.0 + 7.5 * sar * 0.92;
-                eb_v = 16.5 * ored * 0.08 + 14.5 * ogld * 0.14
-                       + 11.0 * io3 * 2.20 + 8.5 * iar * 1.15
-                       + 4.2 * cwb * 1.90 + psum * 2.05
-                       + ppt * 22.0 + 7.5 * sar * 2.25;
-                kr = kfl * 0.65;
-                kg = kfl * 1.05;
-                kb = kfl * 1.45;
+                                * s_exp(-s_abs(zp) * 3.2) * icv;
+                const f64 da_ = (rn - 1.08 * rlb) / 0.0075;
+                const f64 agt = (nmd > 0.05) ? 1.0 : 0.0;
+                const f64 sar = s_exp(-(da_ * da_)) * env * agt * chmw;
+                const f64 ored = (wb1 * 1.45 + wb2 * 0.95) * sou;
+                const f64 ogld = (wb2 * 1.55 + wb1 * 0.55 * fg3) * sou;
+                const f64 io3 = (wb1 * 1.05 + wb2 * 0.85) * sin_;
+                const f64 iar = (wb2 * 0.90 * fg3) * sin_;
+                const f64 pwn = 0.012 * icv
+                                * (0.35 + 0.65 * s_max(nco, 0.0)) * env;
+                const f64 psum = pwn + 4.80 * ptr + 4.20 * pjt;
+                const f64 kfl = 1.6 * ored + 1.2 * ogld + 0.8 * io3;
+                er_v = 44.0 * ored * 2.30 + 38.0 * ogld * 2.05
+                       + 30.0 * io3 * 0.08 + 22.0 * iar * 0.16
+                       + psum * 0.24 + 18.0 * sar * 0.16;
+                eg_v = 44.0 * ored * 0.18 + 38.0 * ogld * 1.06
+                       + 30.0 * io3 * 1.75 + 22.0 * iar * 1.85
+                       + psum * 0.85 + 18.0 * sar * 0.95;
+                eb_v = 44.0 * ored * 0.06 + 38.0 * ogld * 0.12
+                       + 30.0 * io3 * 2.25 + 22.0 * iar * 1.15
+                       + psum * 2.15 + 18.0 * sar * 2.30;
+                kr = kfl * 0.55;
+                kg = kfl * 0.90;
+                kb = kfl * 1.25;
             } else if (sn_mode >= 0.5) {
                 const f64 rco = 0.30 + 0.025 * nco;
                 const f64 dco = rn / (rco * 0.88);
@@ -1488,8 +1491,8 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
                     nxd * 4.2 - 2.1 - rn * 0.30,
                     nyd * 4.2 + 1.7 + rn * 0.40,
                     nzd * 4.2 - 0.9);
-                const f64 q1 = a1 / 0.088;
-                const f64 q2 = a2 / 0.102;
+                const f64 q1 = a1 / 0.064;
+                const f64 q2 = a2 / 0.074;
                 const f64 rcr = s_exp(-(q1 * q1)) * s_exp(-(q2 * q2));
                 const f64 rch = 0.72 + 0.76 * s_clamp(0.5 + nco, 0.0, 1.0);
                 const f64 rin = s_clamp((rn - 0.04) / 0.18, 0.0, 1.0);
@@ -1500,20 +1503,20 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
                 const f64 cl_ = s_clamp(rn / 1.10, 0.0, 1.0);
 
                 const f64 zt = (0.78 * nzd + 0.52 * nxd - 0.34 * nyd) * rn;
-                const f64 drg = (rn - (0.64 + 0.10 * nco)) / 0.032;
-                const f64 zrg = zt / 0.028;
+                const f64 drg = (rn - (0.64 + 0.10 * nco)) / 0.018;
+                const f64 zrg = zt / 0.016;
                 const f64 rng = s_exp(-(drg * drg)) * s_exp(-(zrg * zrg))
                                 * (0.28 + 1.95 * rd2) * env;
 
                 er_v = fls * 9.5 * 1.9 + hlo * 1.1 * 0.85
-                       + rvl * 22.0 * (0.78 + 1.50 * cl_)
-                       + rng * 9.2 * (0.65 + 1.15 * rd1);
+                       + rvl * 30.0 * (0.78 + 1.50 * cl_)
+                       + rng * 13.5 * (0.65 + 1.15 * rd1);
                 eg_v = fls * 9.5 * 2.3 + hlo * 1.1 * 1.15
-                       + rvl * 22.0 * (1.28 - 0.88 * cl_)
-                       + rng * 9.2 * 1.28;
+                       + rvl * 30.0 * (1.28 - 0.88 * cl_)
+                       + rng * 13.5 * 1.28;
                 eb_v = fls * 9.5 * 3.1 + hlo * 1.1 * 1.75
-                       + rvl * 22.0 * (1.88 - 1.65 * cl_)
-                       + rng * 9.2 * 1.60;
+                       + rvl * 30.0 * (1.88 - 1.65 * cl_)
+                       + rng * 13.5 * 1.60;
                 kr = kco + rvl * 1.2;
                 kg = kco + rvl * 1.6;
                 kb = kco + rvl * 2.1;
@@ -1552,7 +1555,7 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
                 const f64 d2 = (cx - pxk) * (cx - pxk)
                                + (cy - pyk) * (cy - pyk)
                                + (cz - pzk) * (cz - pzk);
-                const f64 kw = 0.055 + 0.045 * s_hash_u01(hk ^ 0x4444ULL);
+                const f64 kw = 0.018 + 0.018 * s_hash_u01(hk ^ 0x4444ULL);
                 const f64 knt = s_exp(-d2 / (kw * kw));
                 const f64 sal = cx * kx + cy * ky + cz * kz;
                 f64 wk = 0.0;
@@ -1560,13 +1563,13 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
                     const f64 wx = cx - sal * kx;
                     const f64 wy = cy - sal * ky;
                     const f64 wz = cz - sal * kz;
-                    const f64 ww = 0.022 + 0.030 * (sal / rk);
+                    const f64 ww = 0.008 + 0.012 * (sal / rk);
                     const f64 tf = s_clamp(sal / rk, 0.0, 1.0);
                     wk = s_exp(-(wx * wx + wy * wy + wz * wz) / (ww * ww))
                          * tf * tf;
                 }
                 const f64 ht = s_hash_u01(hk ^ 0x5555ULL);
-                const f64 br = 1.65 * knt + 0.85 * wk;
+                const f64 br = 2.40 * knt + 1.15 * wk;
                 or_ += br * (1.25 + 0.55 * (1.0 - ht));
                 og_ += br * (0.72 + 0.55 * ht);
                 ob_ += br * (0.28 + 1.05 * ht);
@@ -1585,7 +1588,7 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
             const f64 ln = 0.88 + 0.32 * s_fbm_vnoise3(
                 kx * 2.1, ky * 2.1, kz * 2.1);
             const f64 rk = r_ej * ln
-                           * (0.76 + 0.52 * s_hash_u01(hk ^ 0x3333ULL));
+                           * (0.82 + 0.42 * s_hash_u01(hk ^ 0x3333ULL));
             const f64 pxk = kx * rk, pyk = ky * rk, pzk = kz * rk;
             const f64 tp = (pxk - ox) * dx + (pyk - oy) * dy
                            + (pzk - oz) * dz;
@@ -1596,7 +1599,7 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
                 const f64 d2 = (cx - pxk) * (cx - pxk)
                                + (cy - pyk) * (cy - pyk)
                                + (cz - pzk) * (cz - pzk);
-                const f64 kw = 0.048 + 0.042 * s_hash_u01(hk ^ 0x4444ULL);
+                const f64 kw = 0.014 + 0.014 * s_hash_u01(hk ^ 0x4444ULL);
                 const f64 knt = s_exp(-d2 / (kw * kw));
                 const f64 el = s_hash_u01(hk ^ 0x5555ULL);
                 if (el < 0.36) {
@@ -1614,6 +1617,26 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
                 }
             }
         }
+        const f64 rca = s_sqrt(s_max(
+            s_dot3(ox, oy, oz, ox, oy, oz) - b * b, 0.0));
+        const f64 nsc = s_exp(-(rca * rca) / 0.00065);
+        const f64 nsh = s_exp(-(rca * rca) / 0.0055);
+        or_ += 24.0 * nsc * 0.92 + 3.2 * nsh * 0.35;
+        og_ += 24.0 * nsc * 1.00 + 3.2 * nsh * 0.82;
+        ob_ += 24.0 * nsc * 1.38 + 3.2 * nsh * 1.55;
+        const f64 sp = s_roman_psf_12(
+            static_cast<f64>(px) - wf * 0.5,
+            static_cast<f64>(py) - hf * 0.5,
+            s_max(hf / 1080.0, 0.45) * 0.55,
+            0.014 / s_max(hf / 540.0, 0.6));
+        const f64 dxc = (static_cast<f64>(px) - wf * 0.5) / hf;
+        const f64 dyc = (static_cast<f64>(py) - hf * 0.5) / hf;
+        const f64 rc = s_sqrt(dxc * dxc + dyc * dyc);
+        const f64 fd = s_clamp(1.0 - rc / 0.24, 0.0, 1.0);
+        const f64 fd3 = fd * fd * fd;
+        or_ += 0.95 * fd3 * sp * 0.85;
+        og_ += 0.95 * fd3 * sp * 0.96;
+        ob_ += 0.95 * fd3 * sp * 1.28;
     }
     out_r[idx] = or_;
     out_g[idx] = og_;
