@@ -15,9 +15,9 @@ use atome_mc_kernel::error::McError;
 
 use crate::cram::{evolve_stellar_burn_cram16, stellar_fusion_rates};
 use crate::geometry::{
-    SphericalShellProfile, cross3, default_cpu_threads, dot3, fbm_vnoise3, hash_u01,
-    intersect_sphere, norm3, render_tile_parallel_rows, roman_psf_12_axis_sum,
-    star_blackbody_tint, stars_sky_and_roman_foreground,
+    SphericalShellProfile, cross3, default_cpu_threads, dot3, fbm_vnoise3,
+    fbm_vnoise3_fine, hash_u01, intersect_sphere, norm3, render_tile_parallel_rows,
+    roman_psf_12_axis_sum, star_blackbody_tint, stars_sky_and_roman_foreground,
 };
 
 // - presets and opacity section                                                      - //
@@ -250,10 +250,10 @@ pub fn pack_star_uniforms(preset: StarPreset, phase: f64) -> [f64; 24] {
     let right = norm3(cross3(fwd, [0.0, 0.0, 1.0]));
     let up = cross3(right, fwd);
     let (gran_scale, spot_amp, loop_amp) = match preset {
-        StarPreset::Solar => (16.0, 0.42, 0.95),
-        StarPreset::RedDwarf => (11.0, 0.56, 1.35),
-        StarPreset::BlueSupergiant => (22.0, 0.08, 0.55),
-        StarPreset::RedGiant => (5.2, 0.28, 0.72),
+        StarPreset::Solar => (20.0, 0.42, 0.95),
+        StarPreset::RedDwarf => (13.0, 0.56, 1.35),
+        StarPreset::BlueSupergiant => (26.0, 0.08, 0.55),
+        StarPreset::RedGiant => (6.5, 0.28, 0.72),
         StarPreset::WolfRayet => (18.0, 0.05, 1.65),
     };
     let u_limb_r = match preset {
@@ -271,14 +271,53 @@ pub fn pack_star_uniforms(preset: StarPreset, phase: f64) -> [f64; 24] {
     ]
 }
 
-/// Evaluates one pixel of a 3D photosphere + granulation + sunspots + arched
-/// coronal magnetic loops + radial streamers (mirrors `stars_photosphere_trace`).
+/// Precomputed Wolf-Rayet `WR 124` irradiated dust/gas globule descriptor.
+#[derive(Debug, Clone, Copy)]
+pub struct WrGlobule {
+    /// Unit radial direction vector from the central star.
+    pub dir: [f64; 3],
+    /// World-space globule head position (`dir * r_k`).
+    pub pos: [f64; 3],
+    /// Radial distance `r_k` from origin.
+    pub rk: f64,
+    /// Gaussian head radius.
+    pub kr_w: f64,
+    /// Cometary tail length extending outward from `rk`.
+    pub tail_len: f64,
+    /// Color tint parameter in `[0, 1)`.
+    pub tint: f64,
+}
+
+/// Precomputes the 48 deterministic `WR 124` cometary globules once per frame.
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    clippy::manual_midpoint,
-    reason = "exact 0-ULP expression mirror of stars_photosphere_trace in stars_rt.cu"
-)]
+pub fn pack_wr_globules(seed: u64) -> [WrGlobule; 48] {
+    std::array::from_fn(|ki| {
+        let k = u64::try_from(ki).unwrap_or(0);
+        let hk = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1240_0001;
+        let z_u = 2.0 * hash_u01(hk ^ 0x1111) - 1.0;
+        let phi_u = std::f64::consts::TAU * hash_u01(hk ^ 0x2222);
+        let s_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
+        let kx = s_xy * phi_u.cos();
+        let ky = s_xy * phi_u.sin();
+        let kz = z_u;
+        let rk = 0.55 + 1.60 * hash_u01(hk ^ 0x3333);
+        let kr_w = 0.009 + 0.009 * hash_u01(hk ^ 0x4444);
+        let tail_len = 0.18 + 0.22 * hash_u01(hk ^ 0x6666);
+        let tint = hash_u01(hk ^ 0x5555);
+        WrGlobule {
+            dir: [kx, ky, kz],
+            pos: [kx * rk, ky * rk, kz * rk],
+            rk,
+            kr_w,
+            tail_len,
+            tint,
+        }
+    })
+}
+
+/// Evaluates one pixel of a 3D photosphere + 6-octave granulation + sunspots +
+/// 72-step braided coronal loops (mirrors `stars_photosphere_trace`).
+#[must_use]
 pub fn eval_photosphere_pixel(
     u: &[f64; 24],
     px: u32,
@@ -286,6 +325,26 @@ pub fn eval_photosphere_pixel(
     width: u32,
     height: u32,
     seed: u64,
+) -> [f64; 3] {
+    let globs = (u[20] > 1.10).then(|| pack_wr_globules(seed));
+    eval_photosphere_pixel_cached(u, px, py, width, height, seed, globs.as_ref())
+}
+
+/// Fast-path pixel evaluator accepting frame-cached `WR 124` globules.
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    clippy::manual_midpoint,
+    reason = "exact 0-ULP expression mirror of stars_photosphere_trace in stars_rt.cu"
+)]
+pub fn eval_photosphere_pixel_cached(
+    u: &[f64; 24],
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    seed: u64,
+    wr_globs: Option<&[WrGlobule; 48]>,
 ) -> [f64; 3] {
     let wf = f64::from(width.max(1));
     let hf = f64::from(height.max(1));
@@ -320,7 +379,7 @@ pub fn eval_photosphere_pixel(
 
     // Dedicated JWST WR 124 Wolf-Rayet star + ejected circumstellar nebula.
     if wind > 1.10 {
-        let mut out = stars_sky_and_roman_foreground(px, py, width, height, seed);
+        let mut out = stars_sky_and_roman_foreground(dir, px, py, width, height, seed);
         let r_bound = 2.45_f64;
         let c_neb = dot3(origin, origin) - r_bound * r_bound;
         let d_neb = b * b - c_neb;
@@ -357,24 +416,24 @@ pub fn eval_photosphere_pixel(
                     pz_w * 2.15 + 1.7 + n_coarse * 0.70,
                 );
                 let fa = fbm_vnoise3(
-                    px_w * 1.55 + 0.5 * n_coarse,
-                    py_w * 1.55 - 0.4 * n_coarse,
-                    pz_w * 1.55 + 0.3 * n_coarse,
+                    px_w * 2.35 + 0.5 * n_coarse,
+                    py_w * 2.35 - 0.4 * n_coarse,
+                    pz_w * 2.35 + 0.3 * n_coarse,
                 );
                 let fb = fbm_vnoise3(
-                    px_w * 1.85 + 3.7 - 0.4 * n_mid,
-                    py_w * 1.85 - 2.3 + 0.5 * n_mid,
-                    pz_w * 1.85 + 1.5 + 0.3 * n_mid,
+                    px_w * 2.85 + 3.7 - 0.4 * n_mid,
+                    py_w * 2.85 - 2.3 + 0.5 * n_mid,
+                    pz_w * 2.85 + 1.5 + 0.3 * n_mid,
                 );
                 let fc = fbm_vnoise3(
-                    px_w * 3.45 - 2.9 + 0.5 * n_mid,
-                    py_w * 3.45 + 4.3 - 0.4 * n_mid,
-                    pz_w * 3.45 - 1.4 + 0.4 * n_mid,
+                    px_w * 5.40 - 2.9 + 0.5 * n_mid,
+                    py_w * 5.40 + 4.3 - 0.4 * n_mid,
+                    pz_w * 5.40 - 1.4 + 0.4 * n_mid,
                 );
-                let qa1 = fa / 0.068;
-                let qb1 = fb / 0.095;
-                let qa2 = fa / 0.060;
-                let qc2 = fc / 0.105;
+                let qa1 = fa / 0.038;
+                let qb1 = fb / 0.046;
+                let qa2 = fa / 0.034;
+                let qc2 = fc / 0.048;
                 let web1 = (-(qa1 * qa1)).exp() * (-(qb1 * qb1)).exp();
                 let web2 = (-(qa2 * qa2)).exp() * (-(qc2 * qc2)).exp();
 
@@ -409,18 +468,18 @@ pub fn eval_photosphere_pixel(
 
                 let kap_wr = 0.0;
                 let kap_dust = 3.6 * dust_clump;
-                let er_v = 13.5 * crim * 2.25
-                    + 11.5 * gold * 2.15
-                    + 9.5 * lav * 0.72
-                    + 4.5 * inner_rim * 1.85;
-                let eg_v = 13.5 * crim * 0.28
-                    + 11.5 * gold * 1.06
-                    + 9.5 * lav * 0.58
-                    + 4.5 * inner_rim * 1.15;
-                let eb_v = 13.5 * crim * 0.72
-                    + 11.5 * gold * 0.26
-                    + 9.5 * lav * 2.15
-                    + 4.5 * inner_rim * 1.55;
+                let er_v = 19.6 * crim * 2.25
+                    + 16.7 * gold * 2.15
+                    + 13.8 * lav * 0.72
+                    + 6.5 * inner_rim * 1.85;
+                let eg_v = 19.6 * crim * 0.28
+                    + 16.7 * gold * 1.06
+                    + 13.8 * lav * 0.58
+                    + 6.5 * inner_rim * 1.15;
+                let eb_v = 19.6 * crim * 0.72
+                    + 16.7 * gold * 0.26
+                    + 13.8 * lav * 2.15
+                    + 6.5 * inner_rim * 1.55;
                 ar += tr * er_v * dt;
                 ag += tg * eg_v * dt;
                 ab += tb * eb_v * dt;
@@ -434,48 +493,43 @@ pub fn eval_photosphere_pixel(
         }
 
         // 48 jewel-like irradiated dust/gas globules + outward cometary tails.
-        for k in 0_u64..48_u64 {
-            let hk = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1240_0001;
-            let z_u = 2.0 * hash_u01(hk ^ 0x1111) - 1.0;
-            let phi_u = std::f64::consts::TAU * hash_u01(hk ^ 0x2222);
-            let s_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
-            let kx = s_xy * phi_u.cos();
-            let ky = s_xy * phi_u.sin();
-            let kz = z_u;
-            let rk = 0.55 + 1.60 * hash_u01(hk ^ 0x3333);
-            let px_k = kx * rk;
-            let py_k = ky * rk;
-            let pz_k = kz * rk;
-            let tp = (px_k - origin[0]) * dir[0]
-                + (py_k - origin[1]) * dir[1]
-                + (pz_k - origin[2]) * dir[2];
-            if tp > 0.0 {
-                let cx = origin[0] + tp * dir[0];
-                let cy = origin[1] + tp * dir[1];
-                let cz = origin[2] + tp * dir[2];
-                let d2 = (cx - px_k) * (cx - px_k)
-                    + (cy - py_k) * (cy - py_k)
-                    + (cz - pz_k) * (cz - pz_k);
-                let kr_w = 0.015 + 0.015 * hash_u01(hk ^ 0x4444);
-                let glob = (-d2 / (kr_w * kr_w)).exp();
-                let s_al = cx * kx + cy * ky + cz * kz;
-                let tail_len = 0.18 + 0.22 * hash_u01(hk ^ 0x6666);
-                let tail = if s_al > rk && s_al < rk + tail_len {
-                    let wx = cx - s_al * kx;
-                    let wy = cy - s_al * ky;
-                    let wz = cz - s_al * kz;
-                    let u_t = (s_al - rk) / tail_len;
-                    let tw = 0.008 + 0.014 * u_t;
-                    let tf = (1.0 - u_t).max(0.0);
-                    (-(wx * wx + wy * wy + wz * wz) / (tw * tw)).exp() * tf * tf
-                } else {
-                    0.0
-                };
-                let tint = hash_u01(hk ^ 0x5555);
-                let br = 2.20 * glob + 1.05 * tail;
-                out[0] += br * (1.85 - 0.90 * tint);
-                out[1] += br * (0.48 + 0.65 * tint);
-                out[2] += br * (0.58 + 1.15 * tint);
+        if r_ca <= 2.55 {
+            let owned_globs;
+            let globs = if let Some(g) = wr_globs {
+                g
+            } else {
+                owned_globs = pack_wr_globules(seed);
+                &owned_globs
+            };
+            for g in globs {
+                let tp = (g.pos[0] - origin[0]) * dir[0]
+                    + (g.pos[1] - origin[1]) * dir[1]
+                    + (g.pos[2] - origin[2]) * dir[2];
+                if tp > 0.0 {
+                    let cx = origin[0] + tp * dir[0];
+                    let cy = origin[1] + tp * dir[1];
+                    let cz = origin[2] + tp * dir[2];
+                    let d2 = (cx - g.pos[0]) * (cx - g.pos[0])
+                        + (cy - g.pos[1]) * (cy - g.pos[1])
+                        + (cz - g.pos[2]) * (cz - g.pos[2]);
+                    let glob = (-d2 / (g.kr_w * g.kr_w)).exp();
+                    let s_al = cx * g.dir[0] + cy * g.dir[1] + cz * g.dir[2];
+                    let tail = if s_al > g.rk && s_al < g.rk + g.tail_len {
+                        let wx = cx - s_al * g.dir[0];
+                        let wy = cy - s_al * g.dir[1];
+                        let wz = cz - s_al * g.dir[2];
+                        let u_t = (s_al - g.rk) / g.tail_len;
+                        let tw = 0.005 + 0.008 * u_t;
+                        let tf = (1.0 - u_t).max(0.0);
+                        (-(wx * wx + wy * wy + wz * wz) / (tw * tw)).exp() * tf * tf
+                    } else {
+                        0.0
+                    };
+                    let br = 2.60 * glob + 1.15 * tail;
+                    out[0] += br * (1.85 - 0.90 * g.tint);
+                    out[1] += br * (0.48 + 0.65 * g.tint);
+                    out[2] += br * (0.58 + 1.15 * g.tint);
+                }
             }
         }
 
@@ -518,7 +572,7 @@ pub fn eval_photosphere_pixel(
         let lg = (1.0 - 0.5 * (u_lr + u_lb) * (1.0 - mu)).max(0.08);
         let lb = (1.0 - u_lb * (1.0 - mu)).max(0.06);
 
-        // Multi-octave organic convective granulation cells (zero sine banding).
+        // Multi-octave (6-oct) organic solar granulation with dark lanes.
         let wx = n[0] * gran_scale * 0.45 + phase * 0.3;
         let wy = n[1] * gran_scale * 0.45;
         let wz = n[2] * gran_scale * 0.45;
@@ -528,18 +582,26 @@ pub fn eval_photosphere_pixel(
             n[1] * gran_scale * 0.72 - warp * 1.10,
             n[2] * gran_scale * 0.72 + warp * 0.85,
         );
-        let p2 = fbm_vnoise3(
-            n[0] * gran_scale * 1.55 - 1.3 + warp * 0.8,
-            n[1] * gran_scale * 1.55 + 0.7,
-            n[2] * gran_scale * 1.55 + warp * 0.6,
+        let p2 = fbm_vnoise3_fine(
+            n[0] * gran_scale * 1.65 - 1.3 + warp * 0.8,
+            n[1] * gran_scale * 1.65 + 0.7,
+            n[2] * gran_scale * 1.65 + warp * 0.6,
         );
-        let cell = (1.0 - p2.abs()).max(0.0);
-        let gran = (0.58 + 0.42 * p1 + 0.38 * cell).clamp(0.22, 1.48);
+        let p3 = fbm_vnoise3(
+            n[0] * gran_scale * 6.4 - 4.2,
+            n[1] * gran_scale * 6.4 + 2.9,
+            n[2] * gran_scale * 6.4 - 1.7,
+        );
+        let lane = (1.0 - p2.abs()).max(0.0);
+        let cell = lane * lane;
+        let gran = (0.48 + 0.34 * p1 + 0.44 * cell + 0.16 * p3).clamp(0.18, 1.56);
         let faculae = ((p1 - 0.18).max(0.0) * 1.65) * (1.0 - mu * 0.62);
 
-        // Active-region sunspot pairs with dark umbra & warm penumbra.
+        // Active-region sunspot pairs with dark umbra & fibrous penumbra.
         let mut spot_mask = 1.0_f64;
         if spot_amp > 0.01 {
+            let pen_fib =
+                0.72 + 0.28 * fbm_vnoise3(n[0] * 38.0, n[1] * 38.0, n[2] * 38.0);
             let spots: [[f64; 4]; 3] = [
                 [0.86, 0.22, 0.36, 0.16],
                 [0.82, -0.34, -0.28, 0.12],
@@ -551,7 +613,7 @@ pub fn eval_photosphere_pixel(
                 let ddz = n[2] - sp[2];
                 let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
                 let w2 = sp[3] * sp[3];
-                let dip = (-d2 / (w2 * 0.55)).exp();
+                let dip = (-d2 / (w2 * 0.55)).exp() * pen_fib;
                 let umbra = (-d2 / (w2 * 0.14)).exp();
                 spot_mask *=
                     (1.0 - spot_amp * (0.72 * dip + 0.58 * umbra)).clamp(0.12, 1.0);
@@ -570,10 +632,10 @@ pub fn eval_photosphere_pixel(
             intensity * lb * cb_b + rim * (0.72 * cb_b + 0.02),
         ]
     } else {
-        stars_sky_and_roman_foreground(px, py, width, height, seed)
+        stars_sky_and_roman_foreground(dir, px, py, width, height, seed)
     };
 
-    // Volumetric radial corona + streamer rays + arched magnetic prominence loops.
+    // Volumetric radial corona + streamer rays + 72-step braided loops.
     if r_ca < 2.65 * r_star {
         let t_lim = if disc >= 0.0 && -b - disc.sqrt() > 0.0 {
             -b - disc.sqrt()
@@ -582,7 +644,7 @@ pub fn eval_photosphere_pixel(
         };
         let t_start = (-b - 2.2 * r_star).max(0.0);
         if t_lim > t_start {
-            let n_steps = 36_u32;
+            let n_steps = 72_u32;
             let dt = (t_lim - t_start) / f64::from(n_steps);
             let mut cr = 0.0_f64;
             let mut cg = 0.0_f64;
@@ -625,18 +687,18 @@ pub fn eval_photosphere_pixel(
                             + (nw[2] - ar[2]) * (nw[2] - ar[2]);
                         let h_arch = (ar[3] * (1.0 - (d_arc / 0.12).min(1.0))).max(0.0);
                         let dh = (alt - h_arch).abs();
-                        if d_arc < 0.12 && dh < 0.055 {
+                        if d_arc < 0.12 && dh < 0.034 {
                             let wisp = (0.45
                                 + 0.75
                                     * fbm_vnoise3(
-                                        nw[0] * 14.0,
-                                        nw[1] * 14.0,
-                                        nw[2] * 14.0,
+                                        nw[0] * 24.0,
+                                        nw[1] * 24.0,
+                                        nw[2] * 24.0,
                                     ))
                             .clamp(0.0, 1.2);
                             let lp = 1.45
                                 * loop_amp
-                                * (-(dh * dh) / 0.000_42).exp()
+                                * (-(dh * dh) / 0.000_18).exp()
                                 * wisp
                                 * dt;
                             cr += lp * (1.15 * base[0] + 0.14);
@@ -683,6 +745,7 @@ pub fn render_star_cpu(
 ) -> Result<(HdrImage, StellarModel), McError> {
     let model = solve_stellar_structure(preset)?;
     let u = pack_star_uniforms(preset, 0.35);
+    let globs = (u[20] > 1.10).then(|| pack_wr_globules(seed));
     let img = render_tile_parallel_rows(
         width,
         height,
@@ -690,7 +753,15 @@ pub fn render_star_cpu(
         height,
         default_cpu_threads(),
         |px_u, py_u, w_u32, h_u32| {
-            eval_photosphere_pixel(&u, px_u, py_u, w_u32, h_u32, seed)
+            eval_photosphere_pixel_cached(
+                &u,
+                px_u,
+                py_u,
+                w_u32,
+                h_u32,
+                seed,
+                globs.as_ref(),
+            )
         },
     );
     Ok((img, model))

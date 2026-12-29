@@ -316,14 +316,80 @@ pub fn pack_supernova_uniforms(preset: SupernovaPreset, day: f64) -> [f64; 24] {
     ]
 }
 
+/// Precomputed supersonic shrapnel bullet (`snia-w7`) or ejecta knot (`type-ii`).
+#[derive(Debug, Clone, Copy)]
+pub struct SnKnot {
+    /// Unit radial direction vector from explosion center.
+    pub dir: [f64; 3],
+    /// World-space knot center position (`dir * rk`).
+    pub pos: [f64; 3],
+    /// Radial distance `rk` from origin.
+    pub rk: f64,
+    /// Gaussian knot radius.
+    pub kw: f64,
+    /// Element/color selector in `[0, 1)`.
+    pub elem: f64,
+}
+
+/// Frame-cached supernova knot arrays (avoids recomputing hashes per pixel).
+#[derive(Debug, Clone)]
+pub struct SupernovaKnotCache {
+    /// 36 supersonic shrapnel bullets for `snia-w7` (`sn_mode < 0.5`).
+    pub snia: [SnKnot; 36],
+    /// 40 ejecta knots for `type-ii` (`sn_mode > 1.5`).
+    pub type_ii: [SnKnot; 40],
+}
+
+/// Builds frame-cached supernova knot positions once per frame or tile.
+#[must_use]
+pub fn pack_supernova_knots(r_ej: f64, seed: u64) -> SupernovaKnotCache {
+    let snia = std::array::from_fn(|ki| {
+        let k = u64::try_from(ki).unwrap_or(0);
+        let hk = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51A7_0001;
+        let z_u = 2.0 * hash_u01(hk ^ 0x1111) - 1.0;
+        let phi_u = std::f64::consts::TAU * hash_u01(hk ^ 0x2222);
+        let s_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
+        let kx = s_xy * phi_u.cos();
+        let ky = s_xy * phi_u.sin();
+        let kz = z_u;
+        let rk = r_ej * (0.32 + 0.96 * hash_u01(hk ^ 0x3333));
+        let kw = 0.018 + 0.018 * hash_u01(hk ^ 0x4444);
+        let elem = hash_u01(hk ^ 0x5555);
+        SnKnot {
+            dir: [kx, ky, kz],
+            pos: [kx * rk, ky * rk, kz * rk],
+            rk,
+            kw,
+            elem,
+        }
+    });
+    let type_ii = std::array::from_fn(|ki| {
+        let k = u64::try_from(ki).unwrap_or(0);
+        let hk = seed ^ k.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0xCA5A_0002;
+        let z_u = 2.0 * hash_u01(hk ^ 0x1111) - 1.0;
+        let phi_u = std::f64::consts::TAU * hash_u01(hk ^ 0x2222);
+        let s_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
+        let kx = s_xy * phi_u.cos();
+        let ky = s_xy * phi_u.sin();
+        let kz = z_u;
+        let l_n = 0.88 + 0.32 * fbm_vnoise3(kx * 2.1, ky * 2.1, kz * 2.1);
+        let rk = r_ej * l_n * (0.82 + 0.42 * hash_u01(hk ^ 0x3333));
+        let kw = 0.014 + 0.014 * hash_u01(hk ^ 0x4444);
+        let elem = hash_u01(hk ^ 0x5555);
+        SnKnot {
+            dir: [kx, ky, kz],
+            pos: [kx * rk, ky * rk, kz * rk],
+            rk,
+            kw,
+            elem,
+        }
+    });
+    SupernovaKnotCache { snia, type_ii }
+}
+
 /// Evaluates one pixel of the 3D homologous supernova/kilonova volumetric
 /// ejecta (mirrors `stars_supernova_trace` in `kernels/stars_rt.cu` bit-for-bit).
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    clippy::imprecise_flops,
-    reason = "exact 0-ULP expression mirror of stars_supernova_trace in stars_rt.cu"
-)]
 pub fn eval_supernova_pixel(
     u: &[f64; 24],
     px: u32,
@@ -331,6 +397,26 @@ pub fn eval_supernova_pixel(
     width: u32,
     height: u32,
     seed: u64,
+) -> [f64; 3] {
+    let cache = pack_supernova_knots(u[14], seed);
+    eval_supernova_pixel_cached(u, px, py, width, height, seed, &cache)
+}
+
+/// Fast-path pixel evaluator accepting frame-cached supernova knot arrays.
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    clippy::imprecise_flops,
+    reason = "exact 0-ULP expression mirror of stars_supernova_trace in stars_rt.cu"
+)]
+pub fn eval_supernova_pixel_cached(
+    u: &[f64; 24],
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    seed: u64,
+    knots: &SupernovaKnotCache,
 ) -> [f64; 3] {
     let wf = f64::from(width.max(1));
     let hf = f64::from(height.max(1));
@@ -351,8 +437,9 @@ pub fn eval_supernova_pixel(
     let b = dot3(origin, dir);
     let c = dot3(origin, origin) - r_bound * r_bound;
     let disc = b * b - c;
+    let r_ca = (dot3(origin, origin) - b * b).max(0.0).sqrt();
 
-    let mut out = stars_sky_and_roman_foreground(px, py, width, height, seed);
+    let mut out = stars_sky_and_roman_foreground(dir, px, py, width, height, seed);
     if disc > 0.0 {
         let sd = disc.sqrt();
         let t0 = (-b - sd).max(0.0);
@@ -405,28 +492,6 @@ pub fn eval_supernova_pixel(
             let (er, eg, eb, kr, kg, kb) = if sn_mode > 1.5 {
                 // Mode 2: Type II core-collapse (hollow lacy 1D spiderweb cage).
                 let r_lobe = 0.90 + 0.28 * n_coarse + 0.14 * n_mid;
-                let fa = fbm_vnoise3(
-                    px_w * 2.35 + 0.45 * n_coarse,
-                    py_w * 2.35 - 0.50 * n_coarse,
-                    pz_w * 2.35 + 0.35 * n_coarse,
-                );
-                let fb = fbm_vnoise3(
-                    px_w * 2.75 + 4.1 - 0.40 * n_mid,
-                    py_w * 2.75 - 2.7 + 0.45 * n_mid,
-                    pz_w * 2.75 + 1.9 + 0.30 * n_mid,
-                );
-                let fc = fbm_vnoise3(
-                    px_w * 5.20 - 3.3 + 0.45 * n_mid,
-                    py_w * 5.20 + 5.2 - 0.40 * n_mid,
-                    pz_w * 5.20 - 1.7 + 0.45 * n_mid,
-                );
-                let qa1 = fa / 0.026;
-                let qb1 = fb / 0.034;
-                let qa2 = fa / 0.022;
-                let qc2 = fc / 0.038;
-                let web1 = (-(qa1 * qa1)).exp() * (-(qb1 * qb1)).exp();
-                let web2 = (-(qa2 * qa2)).exp() * (-(qc2 * qc2)).exp();
-
                 // World-fixed 3D bipolar breakout chimney along pulsar axis.
                 let u_chim = (0.58 * nx_d + 0.74 * ny_d + 0.34 * nz_d).abs();
                 let c_open = (1.0 - u_chim * u_chim).max(0.0);
@@ -441,6 +506,35 @@ pub fn eval_supernova_pixel(
                     cw * cw
                 } else {
                     0.0
+                };
+
+                // Skip 3 heavy fBM fields in empty central cavity & outer halo.
+                let (web1, web2) = if sh_in > 1.0e-7 || sh_out > 1.0e-7 {
+                    let fa = fbm_vnoise3(
+                        px_w * 2.35 + 0.45 * n_coarse,
+                        py_w * 2.35 - 0.50 * n_coarse,
+                        pz_w * 2.35 + 0.35 * n_coarse,
+                    );
+                    let fb = fbm_vnoise3(
+                        px_w * 2.75 + 4.1 - 0.40 * n_mid,
+                        py_w * 2.75 - 2.7 + 0.45 * n_mid,
+                        pz_w * 2.75 + 1.9 + 0.30 * n_mid,
+                    );
+                    let fc = fbm_vnoise3(
+                        px_w * 5.20 - 3.3 + 0.45 * n_mid,
+                        py_w * 5.20 + 5.2 - 0.40 * n_mid,
+                        pz_w * 5.20 - 1.7 + 0.45 * n_mid,
+                    );
+                    let qa1 = fa / 0.026;
+                    let qb1 = fb / 0.034;
+                    let qa2 = fa / 0.022;
+                    let qc2 = fc / 0.038;
+                    (
+                        (-(qa1 * qa1)).exp() * (-(qb1 * qb1)).exp(),
+                        (-(qa2 * qa2)).exp() * (-(qc2 * qc2)).exp(),
+                    )
+                } else {
+                    (0.0, 0.0)
                 };
 
                 // Razor-thin tilted pulsar-wind torus + needle jets inside cavity.
@@ -568,29 +662,28 @@ pub fn eval_supernova_pixel(
                 let d_halo = rn / 0.24;
                 let halo = (-(d_halo * d_halo)).exp();
 
-                let a1 = fbm_vnoise3(
-                    nx_d * 3.8 + rn * 0.45,
-                    ny_d * 3.8 - rn * 0.35,
-                    nz_d * 3.8 + 1.2,
-                );
-                let a2 = fbm_vnoise3(
-                    nx_d * 4.2 - 2.1 - rn * 0.30,
-                    ny_d * 4.2 + 1.7 + rn * 0.40,
-                    nz_d * 4.2 - 0.9,
-                );
-                let q1 = a1 / 0.064;
-                let q2 = a2 / 0.074;
-                let ray_core = (-(q1 * q1)).exp() * (-(q2 * q2)).exp();
-                let r_reach = 0.72 + 0.76 * (0.5 + n_coarse).clamp(0.0, 1.0);
-                let r_in = ((rn - 0.04) / 0.18).clamp(0.0, 1.0);
-                let u_r = (rn / r_reach).clamp(0.0, 1.0);
-                let fade_r = (1.0 - u_r).max(0.0);
-                let ray_env = if rn <= 1.48 {
-                    r_in * r_in * fade_r * fade_r
+                let ray_val = if (0.04..=1.48).contains(&rn) {
+                    let a1 = fbm_vnoise3(
+                        nx_d * 3.8 + rn * 0.45,
+                        ny_d * 3.8 - rn * 0.35,
+                        nz_d * 3.8 + 1.2,
+                    );
+                    let a2 = fbm_vnoise3(
+                        nx_d * 4.2 - 2.1 - rn * 0.30,
+                        ny_d * 4.2 + 1.7 + rn * 0.40,
+                        nz_d * 4.2 - 0.9,
+                    );
+                    let q1 = a1 / 0.064;
+                    let q2 = a2 / 0.074;
+                    let ray_core = (-(q1 * q1)).exp() * (-(q2 * q2)).exp();
+                    let r_reach = 0.72 + 0.76 * (0.5 + n_coarse).clamp(0.0, 1.0);
+                    let r_in = ((rn - 0.04) / 0.18).clamp(0.0, 1.0);
+                    let u_r = (rn / r_reach).clamp(0.0, 1.0);
+                    let fade_r = (1.0 - u_r).max(0.0);
+                    ray_core * (r_in * r_in * fade_r * fade_r) * (0.60 + 1.20 * ridge2)
                 } else {
                     0.0
                 };
-                let ray_val = ray_core * ray_env * (0.60 + 1.20 * ridge2);
                 let cool = (rn / 1.10).clamp(0.0, 1.0);
 
                 let z_t = (0.78 * nz_d + 0.52 * nx_d - 0.34 * ny_d) * rn;
@@ -635,95 +728,70 @@ pub fn eval_supernova_pixel(
         out[2] = out[2] * tb + ab;
     }
 
-    // Analytic supersonic shrapnel knots & fast ejecta bullets (zero step aliasing).
-    if sn_mode < 0.5 {
-        for k in 0_u64..36_u64 {
-            let hk = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x51A7_0001;
-            let z_u = 2.0 * hash_u01(hk ^ 0x1111) - 1.0;
-            let phi_u = std::f64::consts::TAU * hash_u01(hk ^ 0x2222);
-            let s_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
-            let kx = s_xy * phi_u.cos();
-            let ky = s_xy * phi_u.sin();
-            let kz = z_u;
-            let rk = r_ej * (0.32 + 0.96 * hash_u01(hk ^ 0x3333));
-            let px_k = kx * rk;
-            let py_k = ky * rk;
-            let pz_k = kz * rk;
-            let t_proj = (px_k - origin[0]) * dir[0]
-                + (py_k - origin[1]) * dir[1]
-                + (pz_k - origin[2]) * dir[2];
+    // Analytic supersonic shrapnel knots & fast ejecta bullets (frame-cached).
+    let _ = seed;
+    if sn_mode < 0.5 && r_ca <= r_ej * 1.75 {
+        for kn in &knots.snia {
+            let t_proj = (kn.pos[0] - origin[0]) * dir[0]
+                + (kn.pos[1] - origin[1]) * dir[1]
+                + (kn.pos[2] - origin[2]) * dir[2];
             if t_proj > 0.0 {
                 let cx = origin[0] + t_proj * dir[0];
                 let cy = origin[1] + t_proj * dir[1];
                 let cz = origin[2] + t_proj * dir[2];
-                let d2 = (cx - px_k) * (cx - px_k)
-                    + (cy - py_k) * (cy - py_k)
-                    + (cz - pz_k) * (cz - pz_k);
-                let knot_r = 0.018 + 0.018 * hash_u01(hk ^ 0x4444);
-                let knot = (-d2 / (knot_r * knot_r)).exp();
-                let s_along = cx * kx + cy * ky + cz * kz;
-                let wake = if s_along > 0.18 * r_ej && s_along < rk {
-                    let wp_x = cx - s_along * kx;
-                    let wp_y = cy - s_along * ky;
-                    let wp_z = cz - s_along * kz;
+                let d2 = (cx - kn.pos[0]) * (cx - kn.pos[0])
+                    + (cy - kn.pos[1]) * (cy - kn.pos[1])
+                    + (cz - kn.pos[2]) * (cz - kn.pos[2]);
+                let knot = (-d2 / (kn.kw * kn.kw)).exp();
+                let s_along = cx * kn.dir[0] + cy * kn.dir[1] + cz * kn.dir[2];
+                let wake = if s_along > 0.18 * r_ej && s_along < kn.rk {
+                    let wp_x = cx - s_along * kn.dir[0];
+                    let wp_y = cy - s_along * kn.dir[1];
+                    let wp_z = cz - s_along * kn.dir[2];
                     let wp2 = wp_x * wp_x + wp_y * wp_y + wp_z * wp_z;
-                    let w_w = 0.008 + 0.012 * (s_along / rk);
-                    let tail_f = (s_along / rk).clamp(0.0, 1.0);
+                    let w_w = 0.008 + 0.012 * (s_along / kn.rk);
+                    let tail_f = (s_along / kn.rk).clamp(0.0, 1.0);
                     (-wp2 / (w_w * w_w)).exp() * tail_f * tail_f
                 } else {
                     0.0
                 };
-                let hot = hash_u01(hk ^ 0x5555);
                 let br = 2.40 * knot + 1.15 * wake;
-                out[0] += br * (1.25 + 0.55 * (1.0 - hot));
-                out[1] += br * (0.72 + 0.55 * hot);
-                out[2] += br * (0.28 + 1.05 * hot);
+                out[0] += br * (1.25 + 0.55 * (1.0 - kn.elem));
+                out[1] += br * (0.72 + 0.55 * kn.elem);
+                out[2] += br * (0.28 + 1.05 * kn.elem);
             }
         }
     } else if sn_mode > 1.5 {
-        for k in 0_u64..40_u64 {
-            let hk = seed ^ k.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0xCA5A_0002;
-            let z_u = 2.0 * hash_u01(hk ^ 0x1111) - 1.0;
-            let phi_u = std::f64::consts::TAU * hash_u01(hk ^ 0x2222);
-            let s_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
-            let kx = s_xy * phi_u.cos();
-            let ky = s_xy * phi_u.sin();
-            let kz = z_u;
-            let l_n = 0.88 + 0.32 * fbm_vnoise3(kx * 2.1, ky * 2.1, kz * 2.1);
-            let rk = r_ej * l_n * (0.82 + 0.42 * hash_u01(hk ^ 0x3333));
-            let px_k = kx * rk;
-            let py_k = ky * rk;
-            let pz_k = kz * rk;
-            let t_proj = (px_k - origin[0]) * dir[0]
-                + (py_k - origin[1]) * dir[1]
-                + (pz_k - origin[2]) * dir[2];
-            if t_proj > 0.0 {
-                let cx = origin[0] + t_proj * dir[0];
-                let cy = origin[1] + t_proj * dir[1];
-                let cz = origin[2] + t_proj * dir[2];
-                let d2 = (cx - px_k) * (cx - px_k)
-                    + (cy - py_k) * (cy - py_k)
-                    + (cz - pz_k) * (cz - pz_k);
-                let kr_w = 0.014 + 0.014 * hash_u01(hk ^ 0x4444);
-                let knot = (-d2 / (kr_w * kr_w)).exp();
-                let elem = hash_u01(hk ^ 0x5555);
-                if elem < 0.36 {
-                    out[0] += knot * 2.35;
-                    out[1] += knot * 0.32;
-                    out[2] += knot * 0.14;
-                } else if elem < 0.72 {
-                    out[0] += knot * 2.15;
-                    out[1] += knot * 1.18;
-                    out[2] += knot * 0.22;
-                } else {
-                    out[0] += knot * 0.16;
-                    out[1] += knot * 1.80;
-                    out[2] += knot * 2.20;
+        if r_ca <= r_ej * 1.75 {
+            for kn in &knots.type_ii {
+                let t_proj = (kn.pos[0] - origin[0]) * dir[0]
+                    + (kn.pos[1] - origin[1]) * dir[1]
+                    + (kn.pos[2] - origin[2]) * dir[2];
+                if t_proj > 0.0 {
+                    let cx = origin[0] + t_proj * dir[0];
+                    let cy = origin[1] + t_proj * dir[1];
+                    let cz = origin[2] + t_proj * dir[2];
+                    let d2 = (cx - kn.pos[0]) * (cx - kn.pos[0])
+                        + (cy - kn.pos[1]) * (cy - kn.pos[1])
+                        + (cz - kn.pos[2]) * (cz - kn.pos[2]);
+                    let knot = (-d2 / (kn.kw * kn.kw)).exp();
+                    if kn.elem < 0.36 {
+                        out[0] += knot * 2.35;
+                        out[1] += knot * 0.32;
+                        out[2] += knot * 0.14;
+                    } else if kn.elem < 0.72 {
+                        out[0] += knot * 2.15;
+                        out[1] += knot * 1.18;
+                        out[2] += knot * 0.22;
+                    } else {
+                        out[0] += knot * 0.16;
+                        out[1] += knot * 1.80;
+                        out[2] += knot * 2.20;
+                    }
                 }
             }
         }
         // Blazing analytic central neutron star + compact 12-point Roman glint.
-        let r_ca = (dot3(origin, origin) - b * b).max(0.0).sqrt();
         let ns_core = (-(r_ca * r_ca) / 0.000_65).exp();
         let ns_halo = (-(r_ca * r_ca) / 0.0055).exp();
         out[0] += 24.0 * ns_core * 0.92 + 3.2 * ns_halo * 0.35;
@@ -764,6 +832,7 @@ pub fn render_supernova_cpu(
 ) -> Result<(HdrImage, LightCurveReport), McError> {
     let lc = compute_supernova_lightcurve_mc(preset, seed)?;
     let u = pack_supernova_uniforms(preset, day);
+    let knots = pack_supernova_knots(u[14], seed);
     let img = render_tile_parallel_rows(
         width,
         height,
@@ -771,7 +840,7 @@ pub fn render_supernova_cpu(
         height,
         default_cpu_threads(),
         |px_u, py_u, w_u32, h_u32| {
-            eval_supernova_pixel(&u, px_u, py_u, w_u32, h_u32, seed)
+            eval_supernova_pixel_cached(&u, px_u, py_u, w_u32, h_u32, seed, &knots)
         },
     );
     Ok((img, lc))

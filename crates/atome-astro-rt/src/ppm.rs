@@ -1444,15 +1444,57 @@ fn downsample_scalar_2x(src: &[f32], sw: usize, sh: usize) -> (usize, usize, Vec
     (dw, dh, dst)
 }
 
+/// Dynamically dispatches disjoint mutable chunks across up to `threads`
+/// scoped worker threads (zero `unsafe`, poisoned-mutex safe).
+pub fn parallel_chunks_worksteal<T: Send, F>(
+    buf: &mut [T],
+    chunk_len: usize,
+    threads: usize,
+    work: F,
+) where
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let step = chunk_len.max(1);
+    if buf.is_empty() {
+        return;
+    }
+    let n_threads = threads.max(1);
+    if n_threads == 1 || buf.len() <= step {
+        for (ci, slice) in buf.chunks_mut(step).enumerate() {
+            work(ci, slice);
+        }
+        return;
+    }
+    let queue = std::sync::Mutex::new(buf.chunks_mut(step).enumerate());
+    let work_ref = &work;
+    std::thread::scope(|scope| {
+        for _ in 0..n_threads {
+            let queue_ref = &queue;
+            scope.spawn(move || {
+                loop {
+                    let next_item = match queue_ref.lock() {
+                        Ok(mut guard) => guard.next(),
+                        Err(poisoned) => poisoned.into_inner().next(),
+                    };
+                    let Some((ci, slice)) = next_item else {
+                        break;
+                    };
+                    work_ref(ci, slice);
+                }
+            });
+        }
+    });
+}
+
 /// Applies telescope-grade multi-scale HDR local contrast (`HDRMT`), wavelet
-/// unsharp sharpening (`MLT`), low-haze clarity toe, and midtone vibrance in
-/// log-luminance space while preserving chromaticity and star pinpoints.
+/// unsharp sharpening (`MLT`), low-haze clarity toe, and midtone vibrance
+/// **in-place** in `img.rgb_f32` (saves one full `width * height * 12 B`
+/// buffer — `~2.72 GiB` at 18K IMAX).
 #[allow(
     clippy::too_many_lines,
-    reason = "scalar log-luminance pyramid build and parallel reconstruction"
+    reason = "scalar log-luminance pyramid build and in-place parallel update"
 )]
-#[must_use]
-pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> HdrImage {
+pub fn apply_telescope_hdr_enhance_in_place(img: &mut HdrImage, params: TelescopeParams) {
     let w = img.width;
     let h = img.height;
     let n = w.saturating_mul(h);
@@ -1462,7 +1504,7 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
         || h == 0
         || img.rgb_f32.len() != n
     {
-        return img.clone();
+        return;
     }
     let k_log = if params.log_scale.is_finite() && params.log_scale > 0.1 {
         params.log_scale
@@ -1544,8 +1586,7 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
         (w4, h4, b4.clone())
     };
 
-    // Reconstruct enhanced linear HDR RGB in parallel.
-    let mut out_rgb = vec![[0.0_f32; 3]; n];
+    // Reconstruct enhanced linear HDR RGB in-place in parallel.
     let wf = f64::from(u32::try_from(w).unwrap_or(1));
     let hf = f64::from(u32::try_from(h).unwrap_or(1));
     let l_ref: &[f32] = &l_full;
@@ -1555,7 +1596,6 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
     let b3_ref: &[f32] = &b3;
     let b4_ref: &[f32] = &b4;
     let b5_ref: &[f32] = &b5;
-    let src_rgb: &[[f32; 3]] = &img.rgb_f32;
     let sky_lo = params.sky_lo;
     let sky_hi = params.sky_hi.max(sky_lo + 1.0e-5);
     let env_pivot = (k_log * 0.28).ln_1p();
@@ -1565,7 +1605,7 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
         let row_off = y * w;
         for (x, dst) in dst_row.iter_mut().enumerate() {
             let idx = row_off + x;
-            let px = src_rgb.get(idx).copied().unwrap_or([0.0; 3]);
+            let px = *dst;
             let r = if px[0] > 0.0 && px[0].is_finite() {
                 f64::from(px[0])
             } else {
@@ -1602,9 +1642,6 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
             let d4 = v3 - v4;
             let env = v5;
 
-            // Asymmetric halo guard on D0: tighten bright star cores with zero
-            // dark ringing around isolated point stars while keeping dark dust
-            // veins strong in D1/D2/D3.
             let g0 = if d0 >= 0.0 {
                 params.detail_fine
             } else {
@@ -1615,8 +1652,6 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
                 + params.detail_coarse * soft_sat_f64(d2, 0.80)
                 + params.detail_broad * soft_sat_f64(d3 + 0.5 * d4, 0.90);
 
-            // Macro HDRMT envelope compression reveals coiled inner dust lanes
-            // inside bright bulges without clipping them into flat white fog.
             if env > env_pivot && params.hdr_compress > 0.0 {
                 delta -= params.hdr_compress * (env - env_pivot);
             }
@@ -1625,8 +1660,6 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
             let l_new = (l0 + w_sky * delta).max(0.0);
             let mut lum_new = l_new.exp_m1() / k_log;
 
-            // Smooth low-luminance haze cut melts milky outer fog while keeping
-            // pinpoint background stars (strong positive D0) untouched.
             if params.haze_cut > 0.0 {
                 let star_keep = smoothstep_f64(0.08, 0.30, d0);
                 let haze_w =
@@ -1640,7 +1673,6 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
             let sg = g * scale;
             let sb = b * scale;
 
-            // Subtle midtone chromaticity vibrance preserving deep sky & cores.
             let sat_w = smoothstep_f64(0.004, 0.035, lum_new)
                 * (1.0 - 0.55 * smoothstep_f64(2.0, 10.0, lum_new));
             let sat = 1.0 + params.vibrance * sat_w;
@@ -1651,32 +1683,31 @@ pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> H
         }
     };
 
-    if h >= 64 && threads > 1 {
-        let rows_per = h.div_ceil(threads).max(1);
-        std::thread::scope(|s| {
-            for (ci, chunk) in out_rgb.chunks_mut(rows_per * w).enumerate() {
-                let y_start = ci * rows_per;
-                s.spawn(move || {
-                    for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
-                        let y = y_start + ry;
-                        if y < h {
-                            process_row(y, dst_row);
-                        }
-                    }
-                });
+    let strip_rows = if h >= 64 { 16_usize } else { h.max(1) };
+    parallel_chunks_worksteal(
+        &mut img.rgb_f32,
+        strip_rows.saturating_mul(w),
+        if h >= 64 { threads } else { 1 },
+        |ci, chunk| {
+            let y_start = ci.saturating_mul(strip_rows);
+            for (ry, dst_row) in chunk.chunks_mut(w).enumerate() {
+                let y = y_start + ry;
+                if y < h {
+                    process_row(y, dst_row);
+                }
             }
-        });
-    } else {
-        for (y, dst_row) in out_rgb.chunks_mut(w).enumerate() {
-            process_row(y, dst_row);
-        }
-    }
+        },
+    );
+}
 
-    HdrImage {
-        width: w,
-        height: h,
-        rgb_f32: out_rgb,
-    }
+/// Applies telescope-grade multi-scale HDR local contrast (`HDRMT`), wavelet
+/// unsharp sharpening (`MLT`), low-haze clarity toe, and midtone vibrance in
+/// log-luminance space while preserving chromaticity and star pinpoints.
+#[must_use]
+pub fn apply_telescope_hdr_enhance(img: &HdrImage, params: TelescopeParams) -> HdrImage {
+    let mut out = img.clone();
+    apply_telescope_hdr_enhance_in_place(&mut out, params);
+    out
 }
 
 /// Streams a tone-mapped [`HdrImage`] with optional telescope HDR sharpening,
@@ -2438,5 +2469,54 @@ mod tests {
         // Neighbor of isolated star has no negative/NaN ringing artifact.
         assert!(lum(&out.rgb_f32, 5, 6) >= 0.0);
         assert!(lum(&out.rgb_f32, 6, 6) >= lum(&img.rgb_f32, 6, 6));
+    }
+
+    #[test]
+    fn parallel_chunks_worksteal_matches_serial() {
+        let mut a: Vec<u64> = (0..1_000_u64).collect();
+        let mut b = a.clone();
+        parallel_chunks_worksteal(&mut a, 17, 1, |ci, sl| {
+            for (j, x) in sl.iter_mut().enumerate() {
+                *x = (*x).wrapping_add(u64::try_from(ci * 31 + j).unwrap_or(0));
+            }
+        });
+        parallel_chunks_worksteal(&mut b, 17, 6, |ci, sl| {
+            for (j, x) in sl.iter_mut().enumerate() {
+                *x = (*x).wrapping_add(u64::try_from(ci * 31 + j).unwrap_or(0));
+            }
+        });
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn telescope_in_place_matches_allocating_bit_exact() {
+        let w = 72_usize;
+        let h = 72_usize;
+        let mut rgb = vec![[0.001_f32, 0.0015, 0.002]; w * h];
+        for y in 20..52_usize {
+            for x in 20..52_usize {
+                if let Some(p) = rgb.get_mut(y * w + x) {
+                    *p = if x == 36 {
+                        [0.05, 0.04, 0.03]
+                    } else {
+                        [0.65, 0.52, 0.39]
+                    };
+                }
+            }
+        }
+        let img = HdrImage {
+            width: w,
+            height: h,
+            rgb_f32: rgb,
+        };
+        let params = TelescopeParams::telescope(1.25);
+        let a = apply_telescope_hdr_enhance(&img, params);
+        let mut b = img;
+        apply_telescope_hdr_enhance_in_place(&mut b, params);
+        for (pa, pb) in a.rgb_f32.iter().zip(b.rgb_f32.iter()) {
+            assert_eq!(pa[0].to_bits(), pb[0].to_bits());
+            assert_eq!(pa[1].to_bits(), pb[1].to_bits());
+            assert_eq!(pa[2].to_bits(), pb[2].to_bits());
+        }
     }
 }

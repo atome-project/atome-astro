@@ -7,11 +7,11 @@
 //! background skies, and the Nancy Grace Roman Space Telescope (WFI) 12-point
 //! diffraction pattern matching `kernels/stars_rt.cu` bit-for-bit.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atome_astro_kernel::checked_shell_index;
-use atome_astro_rt::ppm::{HdrImage, f64_to_f32};
+use atome_astro_rt::metric::background_sky_rgb_xyz;
+use atome_astro_rt::ppm::{HdrImage, f64_to_f32, parallel_chunks_worksteal};
 
 // - constants section                                                                - //
 
@@ -138,6 +138,16 @@ pub fn fbm_vnoise3(x: f64, y: f64, z: f64) -> f64 {
     let n2 = vnoise3(x * 2.03 + 7.1, y * 2.03 - 3.7, z * 2.03 + 5.3);
     let n3 = vnoise3(x * 4.11 - 2.9, y * 4.11 + 8.3, z * 4.11 - 4.7);
     (0.56 * n1 + 0.30 * n2 + 0.14 * n3) * 2.0 - 1.0
+}
+
+/// Six-octave domain-shifted value-noise fBM in `[-1, 1]` for crisp 4K/18K
+/// micro-granulation, crustal bands, and shock filaments.
+#[inline]
+#[must_use]
+pub fn fbm_vnoise3_fine(x: f64, y: f64, z: f64) -> f64 {
+    let base = fbm_vnoise3(x, y, z);
+    let hi = fbm_vnoise3(x * 7.85 + 11.4, y * 7.85 - 6.8, z * 7.85 + 3.9);
+    (base + 0.24 * hi) / 1.24
 }
 
 /// Evaluates a warm-to-blue Planckian display tint for temperatures in Kelvin.
@@ -349,47 +359,23 @@ pub fn roman_psf_12_axis_sum(dx: f64, dy: f64, spike_w: f64, inv_decay: f64) -> 
     sp
 }
 
-/// Evaluates subtle background starfield and 2 resolution-proportional corner
+/// Evaluates the shared deep-space astronomical sky (`atome_astro_rt::metric`)
+/// along unit direction `dir`, plus 2 subtle resolution-proportional corner
 /// foreground stars with Nancy Grace Roman 12-point diffraction spikes.
 #[must_use]
 pub fn stars_sky_and_roman_foreground(
+    dir: [f64; 3],
     px: u32,
     py: u32,
     width: u32,
     height: u32,
-    seed: u64,
+    _seed: u64,
 ) -> [f64; 3] {
     let wf = f64::from(width.max(1));
     let hf = f64::from(height.max(1));
     let fx = f64::from(px) + 0.5;
     let fy = f64::from(py) + 0.5;
-    // Deep-space starfield from resolution-scaled hash cells (cell=8 for h<=1080).
-    let cell = (height / 135).max(8);
-    let cell_f = f64::from(cell);
-    let gx = px / cell;
-    let gy = py / cell;
-    let cell_h = seed
-        ^ (u64::from(gx).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        ^ (u64::from(gy).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    let mut out = [0.002_2, 0.002_8, 0.004_6];
-    let pick = hash_u01(cell_h);
-    if pick > 0.90 {
-        let sx =
-            f64::from(gx * cell) + cell_f * (0.187_5 + 0.625 * hash_u01(cell_h ^ 0x1111));
-        let sy =
-            f64::from(gy * cell) + cell_f * (0.187_5 + 0.625 * hash_u01(cell_h ^ 0x2222));
-        let d2 = (fx - sx) * (fx - sx) + (fy - sy) * (fy - sy);
-        let r_st = (cell_f * 0.125).sqrt() * 0.55 + (cell_f * 0.125) * 0.45;
-        let d2_n = d2 / (r_st * r_st);
-        if d2_n < 6.0 {
-            let br = (pick - 0.90) * 9.5;
-            let val = br * (-d2_n * 1.85).exp();
-            let tint = hash_u01(cell_h ^ 0x3333);
-            out[0] += val * (0.72 + 0.36 * tint);
-            out[1] += val * (0.86 + 0.06 * tint);
-            out[2] += val * (1.06 - 0.34 * tint);
-        }
-    }
+    let mut out = background_sky_rgb_xyz(dir[0], dir[1], dir[2]);
     // 2 subtle corner foreground stars with Roman 12-point spikes.
     let scale = ((hf / 1_080.0).ln() * 0.85).exp().clamp(0.24, 9.5);
     let corner_pal: [[f64; 3]; 2] = [[0.86, 0.93, 1.00], [1.00, 0.92, 0.78]];
@@ -484,37 +470,22 @@ where
     }
 
     let strip_rows = (tile_rows / (n_threads * 16)).clamp(1, 16);
-    let queue = Mutex::new(img.rgb_f32.chunks_mut(strip_rows * width).enumerate());
-    let eval_ref = &eval;
-    std::thread::scope(|scope| {
-        for _ in 0..n_threads {
-            let queue_ref = &queue;
-            scope.spawn(move || {
-                loop {
-                    let next_item = match queue_ref.lock() {
-                        Ok(mut guard) => guard.next(),
-                        Err(poisoned) => poisoned.into_inner().next(),
-                    };
-                    let Some((strip_idx, strip_buf)) = next_item else {
-                        break;
-                    };
-                    let base_y = row_start + strip_idx * strip_rows;
-                    for (sy, row) in strip_buf.chunks_mut(width).enumerate() {
-                        let py_u = u32::try_from(base_y + sy).unwrap_or(0);
-                        for (px, slot) in row.iter_mut().enumerate() {
-                            let px_u = u32::try_from(px).unwrap_or(0);
-                            let rgb = eval_ref(px_u, py_u, w_u32, h_u32);
-                            *slot = [
-                                f64_to_f32(rgb[0]),
-                                f64_to_f32(rgb[1]),
-                                f64_to_f32(rgb[2]),
-                            ];
-                        }
-                    }
+    parallel_chunks_worksteal(
+        &mut img.rgb_f32,
+        strip_rows.saturating_mul(width),
+        n_threads,
+        |strip_idx, strip_buf| {
+            let base_y = row_start + strip_idx * strip_rows;
+            for (sy, row) in strip_buf.chunks_mut(width).enumerate() {
+                let py_u = u32::try_from(base_y + sy).unwrap_or(0);
+                for (px, slot) in row.iter_mut().enumerate() {
+                    let px_u = u32::try_from(px).unwrap_or(0);
+                    let rgb = eval(px_u, py_u, w_u32, h_u32);
+                    *slot = [f64_to_f32(rgb[0]), f64_to_f32(rgb[1]), f64_to_f32(rgb[2])];
                 }
-            });
-        }
-    });
+            }
+        },
+    );
     img
 }
 

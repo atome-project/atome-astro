@@ -121,3 +121,28 @@ fn kani_auto_chunk_and_grmhd_header() {
         assert!(idx >= n_shells);
     }
 }
+
+// - sky cubemap and workstealing harnesses section                                   - //
+
+#[kani::proof]
+fn kani_cubemap_face_and_worksteal_bounds() {
+    let face: u64 = kani::any();
+    let checked = crate::cubemap_face_index_checked(face);
+    assert!(checked < 6);
+    if face < 6 {
+        assert!(u64::try_from(checked).ok() == Some(face));
+    } else {
+        assert!(checked == 5);
+    }
+
+    let len: usize = kani::any();
+    let chunk_len: usize = kani::any();
+    kani::assume(chunk_len >= 1);
+    let n_chunks = crate::worksteal_chunk_count(len, chunk_len);
+    if len == 0 {
+        assert!(n_chunks == 0);
+    } else {
+        assert!(n_chunks >= 1);
+        assert!(n_chunks <= len);
+    }
+}

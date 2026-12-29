@@ -1468,17 +1468,11 @@ impl CompactQuadLbvh {
         let nn = self.left.len();
         let theta2 = theta * theta;
         let force_exact = theta <= 0.0;
-        let mut ax = vec![0.0_f64; n];
-        let mut ay = vec![0.0_f64; n];
-        let mut az = vec![0.0_f64; n];
-        let mut pot = vec![0.0_f64; n];
-        let mut openings = 0_u64;
-
         let f32_at = |s: &[u32], idx: usize| -> f64 {
             f64::from(f32::from_bits(s.get(idx).copied().unwrap_or(0)))
         };
 
-        for i in 0..n {
+        let eval_one = |i: usize| -> ([f64; 4], u64) {
             let xi = f32_at(&p.x, i);
             let yi = f32_at(&p.y, i);
             let zi = f32_at(&p.z, i);
@@ -1486,6 +1480,7 @@ impl CompactQuadLbvh {
             let mut ayi = 0.0_f64;
             let mut azi = 0.0_f64;
             let mut poti = 0.0_f64;
+            let mut local_open = 0_u64;
             let mut cur = 0_u32;
             while cur != EMPTY {
                 let Ok(ni) = usize::try_from(cur) else {
@@ -1494,7 +1489,7 @@ impl CompactQuadLbvh {
                 if ni >= nn {
                     break;
                 }
-                openings = openings.saturating_add(1);
+                local_open = local_open.saturating_add(1);
                 let lc = self.leaf_count.get(ni).copied().unwrap_or(0);
                 let skip = self.skip_index.get(ni).copied().unwrap_or(EMPTY);
                 if lc > 0 {
@@ -1570,18 +1565,54 @@ impl CompactQuadLbvh {
                     cur = self.left.get(ni).copied().unwrap_or(skip);
                 }
             }
-            if let Some(d) = ax.get_mut(i) {
-                *d = axi;
+            ([axi, ayi, azi, poti], local_open)
+        };
+
+        let mut rows = vec![([0.0_f64; 4], 0_u64); n];
+        let chunk_len = 64_usize;
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(16);
+        if threads == 1 || n <= chunk_len {
+            for (i, dst) in rows.iter_mut().enumerate() {
+                *dst = eval_one(i);
             }
-            if let Some(d) = ay.get_mut(i) {
-                *d = ayi;
-            }
-            if let Some(d) = az.get_mut(i) {
-                *d = azi;
-            }
-            if let Some(d) = pot.get_mut(i) {
-                *d = poti;
-            }
+        } else {
+            let queue = std::sync::Mutex::new(rows.chunks_mut(chunk_len).enumerate());
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    let qref = &queue;
+                    let eval_ref = &eval_one;
+                    scope.spawn(move || {
+                        loop {
+                            let next = match qref.lock() {
+                                Ok(mut g) => g.next(),
+                                Err(poisoned) => poisoned.into_inner().next(),
+                            };
+                            let Some((ci, slice)) = next else {
+                                break;
+                            };
+                            let base = ci.saturating_mul(chunk_len);
+                            for (loc, dst) in slice.iter_mut().enumerate() {
+                                *dst = eval_ref(base + loc);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        let mut ax = Vec::with_capacity(n);
+        let mut ay = Vec::with_capacity(n);
+        let mut az = Vec::with_capacity(n);
+        let mut pot = Vec::with_capacity(n);
+        let mut openings = 0_u64;
+        for (vals, op) in rows {
+            ax.push(vals[0]);
+            ay.push(vals[1]);
+            az.push(vals[2]);
+            pot.push(vals[3]);
+            openings = openings.saturating_add(op);
         }
         (ax, ay, az, pot, openings)
     }

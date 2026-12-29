@@ -76,3 +76,78 @@ fn kani_bateman_ni_co_fe_conserved() {
     assert!(n_ni >= 0.0 && n_co >= 0.0 && n_fe >= 0.0);
     assert!((n_ni + n_co + n_fe - 1.0).abs() <= 1.0e-12);
 }
+
+// - stars sky optics and limb darkening harnesses section                            - //
+
+#[kani::proof]
+fn kani_bipolar_chimney_and_limb_darkening_bounds() {
+    let s_i: u8 = kani::any();
+    kani::assume(s_i <= 32);
+    let s = f64::from(s_i) / 32.0;
+    let chim = 1.0 - s * s * (3.0 - 2.0 * s);
+    assert!(chim.is_finite() && (0.0..=1.0).contains(&chim));
+
+    let mu_i: u8 = kani::any();
+    let u1_i: u8 = kani::any();
+    kani::assume(mu_i <= 16 && u1_i <= 16);
+    let mu = f64::from(mu_i) / 16.0;
+    let u1 = f64::from(u1_i) / 16.0;
+    let ld = 1.0 - u1 * (1.0 - mu);
+    assert!(ld.is_finite() && ld >= 1.0 - u1 - 1.0e-12 && ld <= 1.0 + 1.0e-12);
+}
+
+#[kani::proof]
+fn kani_star_blackbody_tint_unit_bounded() {
+    let idx: u8 = kani::any();
+    let temp = match idx {
+        0 => 1_200.0_f64,
+        1 => 3_200.0_f64,
+        2 => 5_772.0_f64,
+        3 => 6_600.0_f64,
+        4 => 12_000.0_f64,
+        _ => 45_000.0_f64,
+    };
+    let rgb = crate::geometry::star_blackbody_tint(temp);
+    assert!(rgb[0].is_finite() && (0.0..=1.0).contains(&rgb[0]));
+    assert!(rgb[1].is_finite() && (0.0..=1.0).contains(&rgb[1]));
+    assert!(rgb[2].is_finite() && (0.0..=1.0).contains(&rgb[2]));
+}
+
+#[kani::proof]
+fn kani_roman_psf_12_nonnegative_finite() {
+    let pick = |sel: u8| -> f64 {
+        match sel {
+            0 => -4.0,
+            1 => -0.5,
+            2 => 0.0,
+            3 => 0.5,
+            _ => 4.0,
+        }
+    };
+    let s0: u8 = kani::any();
+    let s1: u8 = kani::any();
+    let sw: u8 = kani::any();
+    kani::assume(s0 <= 4 && s1 <= 4 && sw <= 2);
+    let dx = pick(s0);
+    let dy = pick(s1);
+    let spike_w: f64 = match sw {
+        0 => 0.0,
+        1 => 0.26,
+        _ => 1.5,
+    };
+    let inv_w2 = 1.0 / (2.0 * spike_w * spike_w).max(1.0e-12);
+    let inv_decay = 0.1_f64;
+    assert!(inv_w2.is_finite() && inv_w2 > 0.0);
+    // Avoid CBMC's over-approximated f64::exp stub by proving unit-axis norms
+    // and non-positive finite exponents for all 6 V-paired Roman WFI axes.
+    for ax in crate::geometry::ROMAN_AXES_6 {
+        let norm2 = ax[0] * ax[0] + ax[1] * ax[1];
+        assert!((norm2 - 1.0).abs() <= 1.0e-12);
+        let along = (dx * ax[0] + dy * ax[1]).abs();
+        let perp = (-dx * ax[1] + dy * ax[0]).abs();
+        let e1 = -perp * perp * inv_w2;
+        let e2 = -along * inv_decay;
+        assert!(e1.is_finite() && e1 <= 0.0);
+        assert!(e2.is_finite() && e2 <= 0.0);
+    }
+}

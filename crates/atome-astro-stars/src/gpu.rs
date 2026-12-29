@@ -67,13 +67,82 @@ pub const STARS_RT_DESCRIPTORS: [KernelDescriptor; 4] = [
     STARS_SN_TRACE_DESCRIPTOR,
 ];
 
+/// Summary statistics returned by pure-kernel Track E GPU microbenchmarks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StarsKernelMicroStats {
+    /// Minimum kernel execution time in milliseconds.
+    pub min_ms: f64,
+    /// Median kernel execution time in milliseconds.
+    pub median_ms: f64,
+    /// Arithmetic mean kernel execution time in milliseconds.
+    pub mean_ms: f64,
+    /// 95th-percentile kernel execution time in milliseconds.
+    pub p95_ms: f64,
+    /// Standalone device-to-host RGB triple copy latency in milliseconds.
+    pub d2h_ms: f64,
+    /// Effective PCIe/NVLink device-to-host bandwidth in GB/s (`24 B/px`).
+    pub d2h_gb_s: f64,
+}
+
+/// Computes sorted percentile statistics and D2H bandwidth from raw samples.
+#[must_use]
+pub fn summarize_micro_samples(
+    samples_ms: &[f64],
+    d2h_ms: f64,
+    n_px: usize,
+) -> StarsKernelMicroStats {
+    let bytes = f64::from(u32::try_from(n_px).unwrap_or(0)) * 24.0;
+    let d2h_gb_s = (bytes / 1.0e9) / (d2h_ms / 1_000.0).max(1.0e-9);
+    if samples_ms.is_empty() {
+        return StarsKernelMicroStats {
+            min_ms: 0.0,
+            median_ms: 0.0,
+            mean_ms: 0.0,
+            p95_ms: 0.0,
+            d2h_ms,
+            d2h_gb_s,
+        };
+    }
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let min_ms = sorted.first().copied().unwrap_or(0.0);
+    let sum: f64 = sorted.iter().copied().sum();
+    let mean_ms = sum / f64::from(u32::try_from(n).unwrap_or(1));
+    let mid = n / 2;
+    let median_ms = if n % 2 == 1 {
+        sorted.get(mid).copied().unwrap_or(min_ms)
+    } else {
+        let lo = sorted.get(mid.saturating_sub(1)).copied().unwrap_or(min_ms);
+        let hi = sorted.get(mid).copied().unwrap_or(lo);
+        f64::midpoint(lo, hi)
+    };
+    let p95_idx = n
+        .saturating_mul(95)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(n.saturating_sub(1));
+    let p95_ms = sorted.get(p95_idx).copied().unwrap_or(min_ms);
+    StarsKernelMicroStats {
+        min_ms,
+        median_ms,
+        mean_ms,
+        p95_ms,
+        d2h_ms,
+        d2h_gb_s,
+    }
+}
+
 // - live gpu renderer section                                                        - //
 
 #[cfg(feature = "cuda")]
 mod live {
     use std::sync::Arc;
+    use std::time::Instant;
 
-    use super::{KernelDescriptor, STARS_RT_SRC};
+    use super::{
+        KernelDescriptor, STARS_RT_SRC, StarsKernelMicroStats, summarize_micro_samples,
+    };
     use atome_astro_rt::ppm::{HdrImage, f64_to_f32};
     use atome_mc_cuda::driver::{
         CudaModule, CudaRuntime, CudaStream, GpuLaunch, PtxDiskCache,
@@ -187,6 +256,90 @@ mod live {
             seed: u64,
         ) -> Result<HdrImage, McError> {
             self.render_tile(desc, uniforms, width, height, 0, height, seed)
+        }
+
+        /// Microbenchmarks pure GPU kernel execution time (reusing device
+        /// buffers across `warmup` and `iters`) plus one standalone D2H copy.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`McError`] on allocation, launch, sync, or download failure.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "mirrors launch dimensions plus warmup and iteration counts"
+        )]
+        pub fn bench_kernel_only(
+            &self,
+            desc: &KernelDescriptor,
+            uniforms: &[f64; 24],
+            width: usize,
+            height: usize,
+            seed: u64,
+            warmup: u32,
+            iters: u32,
+        ) -> Result<StarsKernelMicroStats, McError> {
+            let n_px = width.saturating_mul(height);
+            let w_u32 = u32::try_from(width)
+                .map_err(|_| McError::Geometry("width overflows u32".into()))?;
+            let h_u32 = u32::try_from(height)
+                .map_err(|_| McError::Geometry("height overflows u32".into()))?;
+            let rs_u32 = 0_u32;
+            let n_u32 = u32::try_from(n_px)
+                .map_err(|_| McError::Geometry("n_px overflows u32".into()))?;
+            let s = &self.stream;
+            let mut d_u = self.rt.alloc_zeros::<f64>(s, 24)?;
+            self.rt.htod_into(s, uniforms, &mut d_u)?;
+            let mut d_r = self.rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_g = self.rt.alloc_zeros::<f64>(s, n_px)?;
+            let mut d_b = self.rt.alloc_zeros::<f64>(s, n_px)?;
+            let func = CudaRuntime::load_function(&self.module, desc.name)?;
+            let grid = n_u32.div_ceil(256).max(1);
+
+            for _ in 0..warmup {
+                GpuLaunch::new(s, &func, desc)
+                    .const_f64(&d_u, 24)
+                    .mut_f64(&mut d_r, n_px)
+                    .mut_f64(&mut d_g, n_px)
+                    .mut_f64(&mut d_b, n_px)
+                    .u32(&w_u32)
+                    .u32(&h_u32)
+                    .u32(&rs_u32)
+                    .u32(&h_u32)
+                    .u64(&seed)
+                    .launch_1d(grid, 256)?;
+            }
+            CudaRuntime::sync(s)?;
+
+            let n_iters = iters.max(1);
+            let mut samples_ms =
+                Vec::with_capacity(usize::try_from(n_iters).unwrap_or(1));
+            for _ in 0..n_iters {
+                let t0 = Instant::now();
+                GpuLaunch::new(s, &func, desc)
+                    .const_f64(&d_u, 24)
+                    .mut_f64(&mut d_r, n_px)
+                    .mut_f64(&mut d_g, n_px)
+                    .mut_f64(&mut d_b, n_px)
+                    .u32(&w_u32)
+                    .u32(&h_u32)
+                    .u32(&rs_u32)
+                    .u32(&h_u32)
+                    .u64(&seed)
+                    .launch_1d(grid, 256)?;
+                CudaRuntime::sync(s)?;
+                samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            }
+
+            let mut hr = vec![0.0_f64; n_px];
+            let mut hg = vec![0.0_f64; n_px];
+            let mut hb = vec![0.0_f64; n_px];
+            let t_d2h = Instant::now();
+            self.rt.dtoh_into(s, &d_r, &mut hr)?;
+            self.rt.dtoh_into(s, &d_g, &mut hg)?;
+            self.rt.dtoh_into(s, &d_b, &mut hb)?;
+            let d2h_ms = t_d2h.elapsed().as_secs_f64() * 1_000.0;
+
+            Ok(summarize_micro_samples(&samples_ms, d2h_ms, n_px))
         }
     }
 }
@@ -425,5 +578,20 @@ mod tests {
         assert_eq!(full.rgb_f32.get(..w * half), Some(top.rgb_f32.as_slice()));
         assert_eq!(full.rgb_f32.get(w * half..), Some(bot.rgb_f32.as_slice()));
         Ok(())
+    }
+
+    #[test]
+    fn summarize_micro_samples_computes_percentiles_and_bw() {
+        let stats =
+            super::summarize_micro_samples(&[5.0, 1.0, 3.0, 2.0, 4.0], 2.0, 1_000_000);
+        assert!((stats.min_ms - 1.0).abs() < 1.0e-12);
+        assert!((stats.median_ms - 3.0).abs() < 1.0e-12);
+        assert!((stats.mean_ms - 3.0).abs() < 1.0e-12);
+        assert!((stats.p95_ms - 5.0).abs() < 1.0e-12);
+        assert!((stats.d2h_gb_s - 12.0).abs() < 1.0e-9);
+
+        let even = super::summarize_micro_samples(&[4.0, 2.0], 1.0, 0);
+        assert!((even.median_ms - 3.0).abs() < 1.0e-12);
+        assert!(even.d2h_gb_s.abs() < 1.0e-12);
     }
 }

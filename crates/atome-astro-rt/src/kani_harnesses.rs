@@ -48,3 +48,28 @@ fn kani_auto_chunk_spp_nonzero() {
         assert!(chunk <= total_spp);
     }
 }
+
+// - shared sky cubemap harnesses section                                             - //
+
+#[kani::proof]
+fn kani_cubemap_project_valid_face_and_uv() {
+    let pick = |sel: u8| -> f64 {
+        match sel {
+            0 => -10.0,
+            1 => -1.0,
+            2 => -0.25,
+            3 => 0.0,
+            4 => 0.25,
+            5 => 1.0,
+            _ => 10.0,
+        }
+    };
+    let s0: u8 = kani::any();
+    let s1: u8 = kani::any();
+    let s2: u8 = kani::any();
+    kani::assume(s0 <= 6 && s1 <= 6 && s2 <= 6);
+    let (face, u_f, v_f) = crate::metric::cubemap_project(pick(s0), pick(s1), pick(s2));
+    assert!(face < 6);
+    assert!(u_f.is_finite() && (-1.0..=1.0).contains(&u_f));
+    assert!(v_f.is_finite() && (-1.0..=1.0).contains(&v_f));
+}

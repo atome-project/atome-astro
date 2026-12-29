@@ -13,8 +13,9 @@ use atome_astro_kernel::stars_phase_bin_index;
 use atome_astro_rt::ppm::HdrImage;
 
 use crate::geometry::{
-    OblateSurface, cross3, default_cpu_threads, dot3, norm3, render_tile_parallel_rows,
-    roman_psf_12_axis_sum, star_blackbody_tint, stars_sky_and_roman_foreground,
+    OblateSurface, cross3, default_cpu_threads, dot3, fbm_vnoise3, fbm_vnoise3_fine,
+    norm3, render_tile_parallel_rows, roman_psf_12_axis_sum, star_blackbody_tint,
+    stars_sky_and_roman_foreground,
 };
 
 // - physical constants section                                                       - //
@@ -443,7 +444,7 @@ pub fn eval_pulsar_pixel(
     let mut hit_pos = [0.0_f64; 3];
     let mut hit_dir = [vx, vy, vz];
     let r_escape = r_eq * 10.5;
-    let max_steps = 160_u32;
+    let max_steps = 300_u32;
 
     // Build orthonormal basis around magnetic dipole axis `m`.
     let m_ref = if mz.abs() < 0.9 {
@@ -460,7 +461,7 @@ pub fn eval_pulsar_pixel(
         if r <= 1.02 || r > r_escape {
             break;
         }
-        let ds = (0.065 * r).clamp(0.05, 0.85);
+        let ds = (0.034 * r).clamp(0.025, 0.36);
         let ir5_1 = 1.0 / (r2 * r2 * r);
         let ax1 = -1.5 * h2 * x * ir5_1;
         let ay1 = -1.5 * h2 * y * ir5_1;
@@ -610,11 +611,15 @@ pub fn eval_pulsar_pixel(
         let dot_m = dot3(p_n, [mx, my, mz]).abs().clamp(0.0, 1.0);
         let theta_m = dot_m.acos();
         let cap = (-((theta_m / cap_half) * (theta_m / cap_half)) * 1.45).exp();
+        let aur_n =
+            0.78 + 0.28 * fbm_vnoise3(p_n[0] * 18.0, p_n[1] * 18.0, p_n[2] * 18.0);
         let ring = (-(((theta_m - cap_half * 0.92) / 0.085)
             * ((theta_m - cap_half * 0.92) / 0.085)))
-            .exp();
-        // Subtle dipolar latitude bands + crustal temperature gradient.
-        let grid_tex = 0.86 + 0.14 * ((p_n[0] * 14.0).sin() * (p_n[1] * 14.0).cos());
+            .exp()
+            * aur_n;
+        // 6-octave magnetized neutron-star crust texture.
+        let crust_n = fbm_vnoise3_fine(p_n[0] * 6.5, p_n[1] * 6.5, p_n[2] * 6.5);
+        let grid_tex = (0.76 + 0.28 * crust_n).clamp(0.35, 1.35);
         let limb = 0.36 + 0.64 * cos_alpha.sqrt();
         let crust = 0.38 * limb * grid_tex;
         let spot = 4.6 * cap + 1.8 * ring;
@@ -628,7 +633,9 @@ pub fn eval_pulsar_pixel(
             (c_b * 0.72 + c_b * tint[2] * 0.28) * boost * 0.55,
         ]
     } else {
-        stars_sky_and_roman_foreground(px, py, width, height, seed)
+        let dl_e = (vx * vx + vy * vy + vz * vz).sqrt().max(1.0e-12);
+        let esc_dir = [vx / dl_e, vy / dl_e, vz / dl_e];
+        stars_sky_and_roman_foreground(esc_dir, px, py, width, height, seed)
     };
 
     if !hit_surface && beam_r + beam_g + beam_b > 0.0 {

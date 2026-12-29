@@ -150,3 +150,53 @@ Proof.
     assert (Hge : 1 + (- tau) <= exp (- tau)) by apply exp_ineq1_le.
     lra.
 Qed.
+
+(* - bipolar chimney section                                                - *)
+
+Definition hermite_smooth (s : R) : R :=
+  s * s * (3 - 2 * s).
+
+Theorem bipolar_chimney_bounded :
+  forall (s : R),
+  0 <= s -> s <= 1 ->
+  0 <= 1 - hermite_smooth s /\ 1 - hermite_smooth s <= 1.
+Proof.
+  intros s Hs0 Hs1.
+  unfold hermite_smooth.
+  split; nra.
+Qed.
+
+(* - limb darkening section                                                 - *)
+
+Definition linear_limb_darkening (u1 mu : R) : R :=
+  1 - u1 * (1 - mu).
+
+Theorem limb_darkening_monotone_bounded :
+  forall (u1 mu1 mu2 : R),
+  0 <= u1 -> u1 <= 1 ->
+  0 <= mu1 -> mu1 <= mu2 -> mu2 <= 1 ->
+  1 - u1 <= linear_limb_darkening u1 mu1 /\
+  linear_limb_darkening u1 mu1 <= linear_limb_darkening u1 mu2 /\
+  linear_limb_darkening u1 mu2 <= 1.
+Proof.
+  intros u1 mu1 mu2 Hu0 Hu1 Hm0 Hm12 Hm1.
+  unfold linear_limb_darkening.
+  split; [nra | split; nra].
+Qed.
+
+(* - relativistic doppler section                                           - *)
+
+Definition doppler_factor (gamma beta mu : R) : R :=
+  / (gamma * (1 - beta * mu)).
+
+Theorem relativistic_doppler_factor_positive :
+  forall (gamma beta mu : R),
+  0 < gamma -> 0 <= beta -> beta < 1 ->
+  -1 <= mu -> mu <= 1 ->
+  0 < doppler_factor gamma beta mu.
+Proof.
+  intros gamma beta mu Hg Hb0 Hb1 Hmu0 Hmu1.
+  unfold doppler_factor.
+  apply Rinv_0_lt_compat.
+  apply Rmult_lt_0_compat; [exact Hg | nra].
+Qed.

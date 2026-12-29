@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use atome_astro_rt::ppm::{
-    HdrImage, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance,
+    HdrImage, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance_in_place,
     write_hdr_downsampled_preview_ppm_mode, write_hdr_ppm_p6_streaming_mode,
 };
 use atome_astro_stars::cram::{bateman_ni56_exact, solve_ni56_decay_cram16};
@@ -26,16 +26,19 @@ use atome_astro_stars::neutron_star::{
     pack_pulsar_uniforms, render_pulsar_cpu, run_nicer_pulse_benchmark,
 };
 use atome_astro_stars::stellar::{
-    StarPreset, eval_photosphere_pixel, pack_star_uniforms, render_star_cpu,
-    run_neckel_labs_benchmark, solve_stellar_structure,
+    StarPreset, eval_photosphere_pixel, eval_photosphere_pixel_cached,
+    pack_star_uniforms, pack_wr_globules, render_star_cpu, run_neckel_labs_benchmark,
+    solve_stellar_structure,
 };
 use atome_astro_stars::supernova::{
     SupernovaPreset, compute_supernova_lightcurve_mc, eval_supernova_pixel,
-    pack_supernova_uniforms, render_supernova_cpu, synthesize_pcygni_spectrum,
+    eval_supernova_pixel_cached, pack_supernova_knots, pack_supernova_uniforms,
+    render_supernova_cpu, synthesize_pcygni_spectrum,
 };
 use atome_astro_stars::tde::{
-    TdeConfig, compute_tde_fallback_diagnostics, eval_tde_pixel,
-    generate_tde_polytrope_ic, pack_tde_uniforms, render_tde_cpu, step_tde_sph,
+    TdeConfig, build_tde_stream_nodes, compute_tde_fallback_diagnostics, eval_tde_pixel,
+    eval_tde_pixel_with_nodes, generate_tde_polytrope_ic, pack_tde_uniforms,
+    render_tde_cpu, step_tde_sph,
 };
 
 // - cli options section                                                              - //
@@ -64,6 +67,8 @@ struct CliOpts {
     day: f64,
     particles: usize,
     steps: usize,
+    warmup: u32,
+    iters: u32,
     width: usize,
     height: usize,
     width_set: bool,
@@ -95,6 +100,8 @@ impl Default for CliOpts {
             day: 18.0,
             particles: 512,
             steps: 12,
+            warmup: 3,
+            iters: 10,
             width: 640,
             height: 360,
             width_set: false,
@@ -234,6 +241,14 @@ fn parse_args() -> Result<CliOpts, String> {
             }
             "--steps" => {
                 opts.steps = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                i += 1;
+            }
+            "--warmup" => {
+                opts.warmup = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                i += 1;
+            }
+            "--iters" => {
+                opts.iters = next(i)?.parse().map_err(|e| format!("{e}"))?;
                 i += 1;
             }
             "--width" => {
@@ -404,7 +419,7 @@ fn save_tile_checkpoint(
 }
 
 fn save_hdr_tonemaps(
-    img: HdrImage,
+    mut img: HdrImage,
     out_dir: &Path,
     stem: &str,
     modes: &[ToneMapMode],
@@ -413,14 +428,13 @@ fn save_hdr_tonemaps(
     sharpen: f64,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-    let owned = if telescope && sharpen > 0.0 {
-        let enh = apply_telescope_hdr_enhance(&img, TelescopeParams::telescope(sharpen));
-        drop(img);
-        enh
-    } else {
-        img
-    };
-    let src = &owned;
+    if telescope && sharpen > 0.0 {
+        apply_telescope_hdr_enhance_in_place(
+            &mut img,
+            TelescopeParams::telescope(sharpen),
+        );
+    }
+    let src = &img;
     let bloom_s = if bloom {
         if telescope { 0.06 } else { 0.16 }
     } else {
@@ -676,6 +690,21 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
                 pack_star_uniforms(StarPreset::Solar, 0.35),
             ),
             (
+                "star_wolf_rayet",
+                &atome_astro_stars::gpu::STARS_PHOTO_TRACE_DESCRIPTOR,
+                pack_star_uniforms(StarPreset::WolfRayet, 0.35),
+            ),
+            (
+                "type_ii_supernova",
+                &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
+                pack_supernova_uniforms(SupernovaPreset::TypeIiCoreCollapse, 18.0),
+            ),
+            (
+                "snia_w7",
+                &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
+                pack_supernova_uniforms(SupernovaPreset::SnIaW7, 18.0),
+            ),
+            (
                 "kilonova_gw170817",
                 &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
                 pack_supernova_uniforms(SupernovaPreset::KilonovaGw170817, 1.5),
@@ -697,17 +726,214 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "7-workload GPU/CPU microbench runner"
+)]
+fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
+    fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let imax_px = 226_584_000.0_f64;
+    let iters = opts.iters.max(1);
+    let workloads: [(&str, &atome_mc_cuda::launch::KernelDescriptor, [f64; 24]); 7] = [
+        (
+            "tde_stream",
+            &atome_astro_stars::gpu::STARS_TDE_TRACE_DESCRIPTOR,
+            pack_tde_uniforms(&TdeConfig::default(), 0.2),
+        ),
+        (
+            "pulsar_sly4",
+            &atome_astro_stars::gpu::STARS_PULSAR_TRACE_DESCRIPTOR,
+            pack_pulsar_uniforms(&PulsarConfig::default(), 11.8),
+        ),
+        (
+            "star_solar",
+            &atome_astro_stars::gpu::STARS_PHOTO_TRACE_DESCRIPTOR,
+            pack_star_uniforms(StarPreset::Solar, 0.35),
+        ),
+        (
+            "star_wolf_rayet",
+            &atome_astro_stars::gpu::STARS_PHOTO_TRACE_DESCRIPTOR,
+            pack_star_uniforms(StarPreset::WolfRayet, 0.35),
+        ),
+        (
+            "type_ii_supernova",
+            &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
+            pack_supernova_uniforms(SupernovaPreset::TypeIiCoreCollapse, 18.0),
+        ),
+        (
+            "snia_w7",
+            &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
+            pack_supernova_uniforms(SupernovaPreset::SnIaW7, 18.0),
+        ),
+        (
+            "kilonova_gw170817",
+            &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
+            pack_supernova_uniforms(SupernovaPreset::KilonovaGw170817, 1.5),
+        ),
+    ];
+
+    #[cfg(feature = "cuda")]
+    if opts.gpu {
+        let gw = if opts.width_set { opts.width } else { 1_920 };
+        let gh = if opts.height_set { opts.height } else { 1_080 };
+        let gn_f = f64::from(u32::try_from(gw.saturating_mul(gh)).unwrap_or(1));
+        let renderer = atome_astro_stars::gpu::GpuStarsRenderer::new()
+            .map_err(|e| format!("{e}"))?;
+        let csv_path = opts.out_dir.join("stars_gpu_microbench.csv");
+        let mut csv = String::from(
+            "name,kernel,width,height,warmup,iters,min_ms,median_ms,mean_ms,\
+             p95_ms,thr_mrays_s,d2h_ms,d2h_gb_s,est_18k_s\n",
+        );
+        for (name, desc, u) in &workloads {
+            let st = renderer
+                .bench_kernel_only(desc, u, gw, gh, opts.seed, opts.warmup, iters)
+                .map_err(|e| format!("{e}"))?;
+            let thr = (gn_f / 1.0e6) / (st.median_ms / 1_000.0).max(1.0e-9);
+            let est_18k_s = (st.median_ms / 1_000.0) * (imax_px / gn_f);
+            write_line(&format!(
+                "STARS_GPU_MICRO name={name} kernel={} dims={gw}x{gh} \
+                 warmup={} iters={iters} min_ms={:.3} median_ms={:.3} \
+                 mean_ms={:.3} p95_ms={:.3} thr={thr:.4} mrays/s \
+                 d2h_ms={:.3} d2h_gb_s={:.2} est_18k_s={est_18k_s:.2}",
+                desc.name,
+                opts.warmup,
+                st.min_ms,
+                st.median_ms,
+                st.mean_ms,
+                st.p95_ms,
+                st.d2h_ms,
+                st.d2h_gb_s
+            ));
+            let row = format!(
+                "{name},{},{gw},{gh},{},{iters},{:.3},{:.3},{:.3},{:.3},\
+                 {thr:.4},{:.3},{:.2},{est_18k_s:.2}\n",
+                desc.name,
+                opts.warmup,
+                st.min_ms,
+                st.median_ms,
+                st.mean_ms,
+                st.p95_ms,
+                st.d2h_ms,
+                st.d2h_gb_s
+            );
+            csv.push_str(&row);
+        }
+        fs::write(&csv_path, csv).map_err(|e| format!("write csv failed: {e}"))?;
+        return Ok(());
+    }
+
+    let cw = if opts.width_set { opts.width } else { 256 };
+    let ch = if opts.height_set { opts.height } else { 144 };
+    let cn_px = cw.saturating_mul(ch);
+    let cn_f = f64::from(u32::try_from(cn_px).unwrap_or(1));
+    let csv_path = opts.out_dir.join("stars_cpu_microbench.csv");
+    let mut csv = String::from(
+        "name,kernel,width,height,warmup,iters,min_ms,median_ms,mean_ms,\
+         p95_ms,thr_mrays_s,est_18k_s\n",
+    );
+    let run_cpu_one = |name: &str, u: &[f64; 24]| -> Result<(), String> {
+        match name {
+            "tde_stream" => {
+                let nodes = build_tde_stream_nodes(u[13], u[14]);
+                let _ = render_tile_parallel_rows(
+                    cw,
+                    ch,
+                    0,
+                    ch,
+                    opts.threads.unwrap_or_else(default_cpu_threads),
+                    |px, py, w32, h32| {
+                        eval_tde_pixel_with_nodes(u, px, py, w32, h32, opts.seed, &nodes)
+                    },
+                );
+            }
+            "pulsar_sly4" => {
+                let _ = render_pulsar_cpu(&PulsarConfig::default(), cw, ch);
+            }
+            "star_solar" => {
+                let _ = render_star_cpu(StarPreset::Solar, cw, ch, opts.seed)
+                    .map_err(|e| format!("{e}"))?;
+            }
+            "star_wolf_rayet" => {
+                let _ = render_star_cpu(StarPreset::WolfRayet, cw, ch, opts.seed)
+                    .map_err(|e| format!("{e}"))?;
+            }
+            "type_ii_supernova" => {
+                let _ = render_supernova_cpu(
+                    SupernovaPreset::TypeIiCoreCollapse,
+                    18.0,
+                    cw,
+                    ch,
+                    opts.seed,
+                )
+                .map_err(|e| format!("{e}"))?;
+            }
+            "snia_w7" => {
+                let _ = render_supernova_cpu(
+                    SupernovaPreset::SnIaW7,
+                    18.0,
+                    cw,
+                    ch,
+                    opts.seed,
+                )
+                .map_err(|e| format!("{e}"))?;
+            }
+            _ => {
+                let _ = render_supernova_cpu(
+                    SupernovaPreset::KilonovaGw170817,
+                    1.5,
+                    cw,
+                    ch,
+                    opts.seed,
+                )
+                .map_err(|e| format!("{e}"))?;
+            }
+        }
+        Ok(())
+    };
+    for (name, desc, u) in &workloads {
+        for _ in 0..opts.warmup {
+            run_cpu_one(name, u)?;
+        }
+        let mut samples = Vec::with_capacity(usize::try_from(iters).unwrap_or(1));
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            run_cpu_one(name, u)?;
+            samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        let st = atome_astro_stars::gpu::summarize_micro_samples(&samples, 0.0, cn_px);
+        let thr = (cn_f / 1.0e6) / (st.median_ms / 1_000.0).max(1.0e-9);
+        let est_18k_s = (st.median_ms / 1_000.0) * (imax_px / cn_f);
+        write_line(&format!(
+            "STARS_CPU_MICRO name={name} kernel={} dims={cw}x{ch} \
+             warmup={} iters={iters} min_ms={:.3} median_ms={:.3} \
+             mean_ms={:.3} p95_ms={:.3} thr={thr:.4} mrays/s est_18k_s={est_18k_s:.2}",
+            desc.name, opts.warmup, st.min_ms, st.median_ms, st.mean_ms, st.p95_ms
+        ));
+        let row = format!(
+            "{name},{},{cw},{ch},{},{iters},{:.3},{:.3},{:.3},{:.3},\
+             {thr:.4},{est_18k_s:.2}\n",
+            desc.name, opts.warmup, st.min_ms, st.median_ms, st.mean_ms, st.p95_ms
+        );
+        csv.push_str(&row);
+    }
+    fs::write(&csv_path, csv).map_err(|e| format!("write csv failed: {e}"))?;
+    Ok(())
+}
+
 // - main dispatch section                                                            - //
 
 #[allow(clippy::too_many_lines, reason = "resumable row-strip tiled renderer")]
-fn render_hdr_tiled_or_full(
+fn render_hdr_tiled_or_full<F>(
     opts: &CliOpts,
     stem: &str,
     desc: &atome_mc_cuda::launch::KernelDescriptor,
     u: &[f64; 24],
-    cpu_eval: PixelEvalFn,
+    cpu_eval: F,
     cpu_fallback_full: impl FnOnce() -> Result<HdrImage, String>,
-) -> Result<HdrImage, String> {
+) -> Result<HdrImage, String>
+where
+    F: Fn(u32, u32, u32, u32) -> [f64; 3] + Sync,
+{
     let n_px = opts.width.saturating_mul(opts.height);
     let use_tiles = opts.imax || opts.resume || n_px > TILE_AUTO_PIXELS;
     if !use_tiles {
@@ -719,7 +945,7 @@ fn render_hdr_tiled_or_full(
                 .render_kernel(desc, u, opts.width, opts.height, opts.seed)
                 .map_err(|e| format!("{e}"));
         }
-        let _ = (desc, u, cpu_eval);
+        let _ = (desc, u, &cpu_eval);
         return cpu_fallback_full();
     }
 
@@ -727,7 +953,9 @@ fn render_hdr_tiled_or_full(
     let n_tiles = opts.height.div_ceil(tile_h);
     let mut img = HdrImage::zeros(opts.width, opts.height);
     let tiles_dir = opts.out_dir.join("tiles");
-    fs::create_dir_all(&tiles_dir).map_err(|e| format!("mkdir tiles failed: {e}"))?;
+    if opts.resume {
+        fs::create_dir_all(&tiles_dir).map_err(|e| format!("mkdir tiles failed: {e}"))?;
+    }
 
     #[cfg(feature = "cuda")]
     let gpu_renderer = if opts.gpu {
@@ -777,18 +1005,20 @@ fn render_hdr_tiled_or_full(
                     )
                     .map_err(|e| format!("{e}"))?
                 } else {
-                    render_cpu_tile(cpu_eval, u, opts, row_start, th)
+                    render_cpu_tile(&cpu_eval, opts, row_start, th)
                 }
             }
             #[cfg(not(feature = "cuda"))]
             {
                 let _ = desc;
-                render_cpu_tile(cpu_eval, u, opts, row_start, th)
+                render_cpu_tile(&cpu_eval, opts, row_start, th)
             }
         };
         if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
             dst.copy_from_slice(&tile.rgb_f32);
-            save_tile_checkpoint(&ckpt, &hdr, dst)?;
+            if opts.resume {
+                save_tile_checkpoint(&ckpt, &hdr, dst)?;
+            }
         }
         write_line(&format!(
             "STARS_IMAX stem={stem} tile={:02}/{n_tiles:02} \
@@ -800,13 +1030,15 @@ fn render_hdr_tiled_or_full(
     Ok(img)
 }
 
-fn render_cpu_tile(
-    cpu_eval: PixelEvalFn,
-    u: &[f64; 24],
+fn render_cpu_tile<F>(
+    cpu_eval: &F,
     opts: &CliOpts,
     row_start: usize,
     tile_rows: usize,
-) -> HdrImage {
+) -> HdrImage
+where
+    F: Fn(u32, u32, u32, u32) -> [f64; 3] + Sync,
+{
     let n_threads = opts.threads.unwrap_or_else(default_cpu_threads);
     render_tile_parallel_rows(
         opts.width,
@@ -814,7 +1046,7 @@ fn render_cpu_tile(
         row_start,
         tile_rows,
         n_threads,
-        |px_u, py_u, w_u32, h_u32| cpu_eval(u, px_u, py_u, w_u32, h_u32, opts.seed),
+        cpu_eval,
     )
 }
 
@@ -834,12 +1066,23 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 f64::from(u32::try_from(opts.steps).unwrap_or(0)) * 0.004,
             );
             let stem = "tde_disruption";
+            let stream_nodes = build_tde_stream_nodes(u[13], u[14]);
             let img = render_hdr_tiled_or_full(
                 opts,
                 stem,
                 &atome_astro_stars::gpu::STARS_TDE_TRACE_DESCRIPTOR,
                 &u,
-                eval_tde_pixel,
+                |px_u, py_u, w_u32, h_u32| {
+                    eval_tde_pixel_with_nodes(
+                        &u,
+                        px_u,
+                        py_u,
+                        w_u32,
+                        h_u32,
+                        opts.seed,
+                        &stream_nodes,
+                    )
+                },
                 || {
                     let (cpu_img, d) =
                         render_tde_cpu(&cfg, opts.steps, opts.width, opts.height)
@@ -876,7 +1119,9 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 &stem,
                 &atome_astro_stars::gpu::STARS_PULSAR_TRACE_DESCRIPTOR,
                 &u,
-                eval_pulsar_pixel,
+                |px_u, py_u, w_u32, h_u32| {
+                    eval_pulsar_pixel(&u, px_u, py_u, w_u32, h_u32, opts.seed)
+                },
                 || {
                     let (cpu_img, sol) = render_pulsar_cpu(&cfg, opts.width, opts.height);
                     write_line(&format!(
@@ -902,12 +1147,23 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
         "star" => {
             let u = pack_star_uniforms(opts.star_type, 0.35);
             let stem = format!("star_{}", opts.star_type.name().replace('-', "_"));
+            let wr_globs = (u[20] > 1.10).then(|| pack_wr_globules(opts.seed));
             let img = render_hdr_tiled_or_full(
                 opts,
                 &stem,
                 &atome_astro_stars::gpu::STARS_PHOTO_TRACE_DESCRIPTOR,
                 &u,
-                eval_photosphere_pixel,
+                |px_u, py_u, w_u32, h_u32| {
+                    eval_photosphere_pixel_cached(
+                        &u,
+                        px_u,
+                        py_u,
+                        w_u32,
+                        h_u32,
+                        opts.seed,
+                        wr_globs.as_ref(),
+                    )
+                },
                 || {
                     let (cpu_img, m) = render_star_cpu(
                         opts.star_type,
@@ -943,12 +1199,17 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 SupernovaPreset::KilonovaGw170817 => "kilonova_gw170817",
                 SupernovaPreset::TypeIiCoreCollapse => "type_ii_supernova",
             };
+            let knots = pack_supernova_knots(u[14], opts.seed);
             let img = render_hdr_tiled_or_full(
                 opts,
                 stem,
                 &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
                 &u,
-                eval_supernova_pixel,
+                |px_u, py_u, w_u32, h_u32| {
+                    eval_supernova_pixel_cached(
+                        &u, px_u, py_u, w_u32, h_u32, opts.seed, &knots,
+                    )
+                },
                 || {
                     let (cpu_img, lc) = render_supernova_cpu(
                         opts.sn_type,
@@ -984,6 +1245,7 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
         }
         "stars-verify" => run_verify_mode(),
         "bench" => run_bench_mode(opts),
+        "microbench" => run_microbench_mode(opts),
         other => Err(format!("unknown --mode '{other}'")),
     }
 }
@@ -994,7 +1256,7 @@ fn main() -> std::process::ExitCode {
         Err(msg) if msg == "HELP" => {
             write_line(
                 "Usage: atome-stars --mode tde|pulsar|star|supernova|\
-                 stars-parity|stars-verify|bench [options]",
+                 stars-parity|stars-verify|bench|microbench [options]",
             );
             return std::process::ExitCode::SUCCESS;
         }

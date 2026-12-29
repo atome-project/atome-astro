@@ -20,6 +20,7 @@ use crate::metric::{
     adaptive_substep_raw, background_sky_rgb, bend_null_geodesic_direction,
     sample_henyey_greenstein,
 };
+use crate::ppm::parallel_chunks_worksteal;
 use crate::reduce::{REDUCTION_BLOCK_SIZE, canonical_reduce_f64, scheduled_reduce_f64};
 use atome_mc_kernel::compact::{Compact, Compactor};
 use atome_mc_kernel::error::McError;
@@ -509,7 +510,16 @@ pub fn render_frame_cpu(
     cfg: &RenderConfig,
     medium: &SchwarzschildDiskCorona,
 ) -> Result<FrameBuffer, McError> {
-    render_wavefront_tile(cfg, medium, 0, cfg.height, false)
+    if cfg
+        .width
+        .saturating_mul(cfg.height)
+        .saturating_mul(usize::try_from(cfg.spp).unwrap_or(1))
+        >= 256
+    {
+        render_schwarzschild_parallel_tile(cfg, medium, 0, cfg.height)
+    } else {
+        render_wavefront_tile(cfg, medium, 0, cfg.height, false)
+    }
 }
 
 /// Renders horizontal strip `[row_start, row_start + tile_height)` on CPU with
@@ -524,7 +534,89 @@ pub fn render_tile_cpu(
     row_start: usize,
     tile_height: usize,
 ) -> Result<FrameBuffer, McError> {
-    render_wavefront_tile(cfg, medium, row_start, tile_height, false)
+    if cfg
+        .width
+        .saturating_mul(tile_height)
+        .saturating_mul(usize::try_from(cfg.spp).unwrap_or(1))
+        >= 256
+    {
+        render_schwarzschild_parallel_tile(cfg, medium, row_start, tile_height)
+    } else {
+        render_wavefront_tile(cfg, medium, row_start, tile_height, false)
+    }
+}
+
+/// Parallel work-stealing ray-at-a-time Schwarzschild driver (`0`-ULP exact
+/// match with [`render_wavefront_tile`] under canonical reduction).
+fn render_schwarzschild_parallel_tile(
+    cfg: &RenderConfig,
+    medium: &SchwarzschildDiskCorona,
+    row_start: usize,
+    tile_height: usize,
+) -> Result<FrameBuffer, McError> {
+    let cam = build_camera(cfg)?;
+    let geo = medium.shell_geometry()?;
+    let mut rays = init_ray_wavefront_tile(cfg, &cam, row_start, tile_height)?;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let max_steps = cfg.max_steps;
+    let totals =
+        std::sync::Mutex::new((0_u64, 0_u64, 0_u64, 0_u64, Option::<McError>::None));
+
+    parallel_chunks_worksteal(&mut rays, 64, threads, |_ci, slice| {
+        let mut tr = DeltaTracker::new();
+        let mut horiz = 0_u64;
+        let mut local_err = None;
+        for ray in slice.iter_mut() {
+            for _step in 0..max_steps {
+                if !ray.active {
+                    break;
+                }
+                if let Err(e) = step_single_ray(ray, medium, &geo, &mut tr, &mut horiz) {
+                    local_err = Some(e);
+                    break;
+                }
+            }
+            if local_err.is_some() {
+                break;
+            }
+        }
+        let mut g = match totals.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        g.0 += u64::from(tr.real_collisions());
+        g.1 += u64::from(tr.virtual_collisions());
+        g.2 += u64::from(tr.boundary_events());
+        g.3 += horiz;
+        if g.4.is_none() {
+            g.4 = local_err;
+        }
+    });
+
+    let (real_c, virt_c, bound_c, horizon_absorptions, first_err) =
+        match totals.into_inner() {
+            Ok(v) => v,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    let mut frame = finalize_frame(
+        cfg.width,
+        tile_height,
+        cfg.spp,
+        &rays,
+        &DeltaTracker::new(),
+        horizon_absorptions,
+        false,
+    )?;
+    frame.real_collisions = real_c;
+    frame.virtual_collisions = virt_c;
+    frame.boundary_events = bound_c;
+    Ok(frame)
 }
 
 /// Renders one frame through the GPU wave-front emulation path (reversed CTA
@@ -816,6 +908,29 @@ mod tests {
             "grazing photon-sphere ray stalled at max_steps={}",
             cfg.max_steps
         );
+        Ok(())
+    }
+
+    #[test]
+    fn schwarzschild_parallel_matches_wavefront_zero_ulp() -> Result<(), McError> {
+        let medium = SchwarzschildDiskCorona::default();
+        let cfg = RenderConfig {
+            width: 16,
+            height: 16,
+            spp: 2,
+            max_steps: 128,
+            ..RenderConfig::default()
+        };
+        let par = render_frame_cpu(&cfg, &medium)?;
+        let ser = render_wavefront_tile(&cfg, &medium, 0, cfg.height, false)?;
+        let report = compare_frames_ulp(&ser, &par)?;
+        assert_eq!(report.max_ulp_diff, 0);
+        assert_eq!(report.mismatched_channels, 0);
+        assert_eq!(par.red_channel_sum.to_bits(), ser.red_channel_sum.to_bits());
+        assert_eq!(par.real_collisions, ser.real_collisions);
+        assert_eq!(par.virtual_collisions, ser.virtual_collisions);
+        assert_eq!(par.boundary_events, ser.boundary_events);
+        assert_eq!(par.horizon_absorptions, ser.horizon_absorptions);
         Ok(())
     }
 }

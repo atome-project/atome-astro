@@ -20,7 +20,7 @@ use atome_mc_kernel::error::McError;
 use atome_mc_kernel::rng::{CounterRng, SplitMix64};
 
 use crate::geometry::{
-    cross3, default_cpu_threads, dot3, norm3, render_tile_parallel_rows,
+    cross3, default_cpu_threads, dot3, fbm_vnoise3, norm3, render_tile_parallel_rows,
     roman_psf_12_axis_sum, star_blackbody_tint, stars_sky_and_roman_foreground,
 };
 
@@ -565,15 +565,31 @@ pub fn pack_tde_uniforms(cfg: &TdeConfig, phase: f64) -> [f64; 24] {
     ]
 }
 
-/// Evaluates one pixel of the lensed TDE tidal stream & newborn eccentric disk
-/// (mirrors `stars_tde_trace` in `kernels/stars_rt.cu` bit-for-bit).
+/// Precomputes the 72 curved parabolic TDE stream nodes once per frame.
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    clippy::manual_midpoint,
-    clippy::imprecise_flops,
-    reason = "exact 0-ULP expression mirror of stars_tde_trace in stars_rt.cu"
-)]
+pub fn build_tde_stream_nodes(spin: f64, beta: f64) -> [([f64; 3], f64, f64); 72] {
+    std::array::from_fn(|kn_idx| {
+        let kn = u32::try_from(kn_idx).unwrap_or(0);
+        let s = -0.35 + 2.55 * (f64::from(kn) / 71.0);
+        let phi_s = -1.65 + s * 2.15 + 0.14 * spin * (1.0 / (1.0 + s * s));
+        let r_s_node = if s < 0.85 {
+            let t = (s + 0.35) / 1.2;
+            2.5 + 3.2 * (1.0 - (t * std::f64::consts::PI).sin() * 0.55)
+        } else {
+            let t = s - 0.85;
+            5.1 + 7.2 * t + 2.1 * t * t
+        };
+        let z_s_node = 0.35 * (phi_s * 1.1).sin() * (s + 0.2).max(0.0);
+        let nx_p = r_s_node * phi_s.cos();
+        let ny_p = r_s_node * phi_s.sin();
+        let w_stream = (0.28 + 0.22 * (s + 0.35).max(0.0)) * (1.0 + 0.06 * beta);
+        let heat = (-0.56 * (s + 0.35).max(0.0)).exp();
+        ([nx_p, ny_p, z_s_node], w_stream, heat)
+    })
+}
+
+/// Evaluates one TDE pixel (convenience wrapper computing stream nodes).
+#[must_use]
 pub fn eval_tde_pixel(
     u: &[f64; 24],
     px: u32,
@@ -582,7 +598,27 @@ pub fn eval_tde_pixel(
     height: u32,
     seed: u64,
 ) -> [f64; 3] {
-    const N_STREAM_NODES: usize = 72;
+    let nodes = build_tde_stream_nodes(u[13], u[14]);
+    eval_tde_pixel_with_nodes(u, px, py, width, height, seed, &nodes)
+}
+
+/// Fast-path TDE pixel evaluator accepting frame-cached stream nodes.
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    clippy::manual_midpoint,
+    clippy::imprecise_flops,
+    reason = "exact 0-ULP expression mirror of stars_tde_trace in stars_rt.cu"
+)]
+pub fn eval_tde_pixel_with_nodes(
+    u: &[f64; 24],
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    seed: u64,
+    stream_nodes: &[([f64; 3], f64, f64); 72],
+) -> [f64; 3] {
     let wf = f64::from(width.max(1));
     let hf = f64::from(height.max(1));
     let aspect = wf / hf;
@@ -615,28 +651,9 @@ pub fn eval_tde_pixel(
     let mut er = 0.0_f64;
     let mut eg = 0.0_f64;
     let mut eb = 0.0_f64;
+    let _ = (spin, beta);
     let mut captured = false;
-    let max_steps = 150_u32;
-
-    let stream_nodes: [([f64; 3], f64, f64); N_STREAM_NODES] =
-        std::array::from_fn(|kn_idx| {
-            let kn = u32::try_from(kn_idx).unwrap_or(0);
-            let s = -0.35 + 2.55 * (f64::from(kn) / 71.0);
-            let phi_s = -1.65 + s * 2.15 + 0.14 * spin * (1.0 / (1.0 + s * s));
-            let r_s_node = if s < 0.85 {
-                let t = (s + 0.35) / 1.2;
-                2.5 + 3.2 * (1.0 - (t * std::f64::consts::PI).sin() * 0.55)
-            } else {
-                let t = s - 0.85;
-                5.1 + 7.2 * t + 2.1 * t * t
-            };
-            let z_s_node = 0.35 * (phi_s * 1.1).sin() * (s + 0.2).max(0.0);
-            let nx_p = r_s_node * phi_s.cos();
-            let ny_p = r_s_node * phi_s.sin();
-            let w_stream = (0.28 + 0.22 * (s + 0.35).max(0.0)) * (1.0 + 0.06 * beta);
-            let heat = (-0.56 * (s + 0.35).max(0.0)).exp();
-            ([nx_p, ny_p, z_s_node], w_stream, heat)
-        });
+    let max_steps = 280_u32;
 
     for _ in 0..max_steps {
         let r2 = x * x + y * y + z * z;
@@ -648,7 +665,7 @@ pub fn eval_tde_pixel(
         if r > 42.0 {
             break;
         }
-        let ds = (0.095 * r).clamp(0.11, 0.65);
+        let ds = (0.048 * r).clamp(0.055, 0.32);
         let ir5 = 1.0 / (r2 * r2 * r).max(1.0e-12);
         let ax = -1.5 * r_s * h2 * x * ir5;
         let ay = -1.5 * r_s * h2 * y * ir5;
@@ -675,9 +692,10 @@ pub fn eval_tde_pixel(
             let d_ring = ((r_ell - 4.1) / 2.3).abs();
             let h_scale = 0.22 + 0.08 * r_cyl;
             let vert = (-(zm * zm) / (2.0 * h_scale * h_scale)).exp();
-            let swirl =
-                0.65 + 0.35 * ((r_cyl * 1.9 + xm * 0.7 - ym * 0.6 - phase * 2.0).sin());
-            let disk_em = 0.34 * (-d_ring * d_ring).exp() * vert * swirl;
+            let swirl = 0.62
+                + 0.38 * ((r_cyl * 1.9 + xm * 0.7 - ym * 0.6 - phase * 2.0).sin())
+                + 0.22 * fbm_vnoise3(xm * 1.45, ym * 1.45, zm * 1.45);
+            let disk_em = 0.34 * (-d_ring * d_ring).exp() * vert * swirl.max(0.08);
             // Relativistic Doppler beaming of prograde orbit.
             let b_orb = (0.48 * (r_s / rm).sqrt()).min(0.62);
             let vtx = -ym / r_cyl.max(1.0e-6);
@@ -694,14 +712,17 @@ pub fn eval_tde_pixel(
         }
 
         // 2. Continuous curved parabolic tidal debris stream + outer tail (72 nodes).
-        for &(node_pos, w_stream, heat) in &stream_nodes {
+        for &(node_pos, w_stream, heat) in stream_nodes {
             let ddx = xm - node_pos[0];
             let ddy = ym - node_pos[1];
             let ddz = zm - node_pos[2];
             let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
             if d2 < w_stream * w_stream * 8.0 {
                 let core = (-d2 / (w_stream * w_stream)).exp();
-                let turb = 0.78 + 0.22 * ((xm * 2.3 - ym * 1.9 + zm * 2.7).sin());
+                let turb = (0.78
+                    + 0.22 * ((xm * 2.3 - ym * 1.9 + zm * 2.7).sin())
+                    + 0.28 * fbm_vnoise3(xm * 1.45, ym * 1.45, zm * 1.45))
+                .max(0.15);
                 // Shock-heated blue-white inner stream cooling to amber tail.
                 let em = (0.052 + 0.105 * heat) * core * turb * ds;
                 er += em * (0.98 + 0.42 * (1.0 - heat));
@@ -730,7 +751,9 @@ pub fn eval_tde_pixel(
     let mut out = if captured {
         [0.0, 0.0, 0.0]
     } else {
-        stars_sky_and_roman_foreground(px, py, width, height, seed)
+        let dl_e = (vx * vx + vy * vy + vz * vz).sqrt().max(1.0e-12);
+        let esc_dir = [vx / dl_e, vy / dl_e, vz / dl_e];
+        stars_sky_and_roman_foreground(esc_dir, px, py, width, height, seed)
     };
     if !captured {
         let psf_s = (hf / 1_080.0).max(0.5);
@@ -768,13 +791,16 @@ pub fn render_tde_cpu(
     }
     let diag = compute_tde_fallback_diagnostics(&state, cfg);
     let u = pack_tde_uniforms(cfg, state.time * 0.08);
+    let nodes = build_tde_stream_nodes(u[13], u[14]);
     let img = render_tile_parallel_rows(
         width,
         height,
         0,
         height,
         default_cpu_threads(),
-        |px_u, py_u, w_u32, h_u32| eval_tde_pixel(&u, px_u, py_u, w_u32, h_u32, cfg.seed),
+        |px_u, py_u, w_u32, h_u32| {
+            eval_tde_pixel_with_nodes(&u, px_u, py_u, w_u32, h_u32, cfg.seed, &nodes)
+        },
     );
     Ok((img, diag))
 }

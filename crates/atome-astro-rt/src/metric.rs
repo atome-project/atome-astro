@@ -216,7 +216,7 @@ fn star_cell_coord(t: f64, grid_n: u32) -> (u32, f64) {
 /// Projects a unit direction onto a cube face `(face, u_f, v_f)` in `[-1, 1]^2`.
 #[inline]
 #[must_use]
-fn cubemap_project(du: f64, dv: f64, dw: f64) -> (u64, f64, f64) {
+pub fn cubemap_project(du: f64, dv: f64, dw: f64) -> (u64, f64, f64) {
     let au = du.abs();
     let av = dv.abs();
     let aw = dw.abs();
@@ -375,7 +375,9 @@ fn star_spectral_rgb(tint: f64) -> [f64; 3] {
     reason = "mirrors astro_cubemap_star_layer scalar signature bit-for-bit"
 )]
 fn eval_cubemap_star_layer(
-    dir: &Direction,
+    du: f64,
+    dv: f64,
+    dw: f64,
     face: u64,
     u_f: f64,
     v_f: f64,
@@ -422,9 +424,9 @@ fn eval_cubemap_star_layer(
             let su = 2.0 * (f64::from(ix) + cx) / gn_f - 1.0;
             let sv = 2.0 * (f64::from(iy) + cy) / gn_f - 1.0;
             let sdir = cubemap_unproject(face, su, sv);
-            let dx = dir.u - sdir[0];
-            let dy = dir.v - sdir[1];
-            let dz = dir.w - sdir[2];
+            let dx = du - sdir[0];
+            let dy = dv - sdir[1];
+            let dz = dw - sdir[2];
             let ch2 = dx * dx + dy * dy + dz * dz;
             if ch2 >= cutoff_ch2 {
                 continue;
@@ -465,7 +467,14 @@ fn eval_cubemap_star_layer(
     clippy::imprecise_flops,
     reason = "matches CUDA astro_sqrt(a*a + b*b) bit-for-bit for 0-ULP parity"
 )]
-fn eval_cubemap_galaxy_layer(dir: &Direction, face: u64, u_f: f64, v_f: f64) -> [f64; 3] {
+fn eval_cubemap_galaxy_layer(
+    du: f64,
+    dv: f64,
+    dw: f64,
+    face: u64,
+    u_f: f64,
+    v_f: f64,
+) -> [f64; 3] {
     let grid_n = 32_u32;
     let gn_f = f64::from(grid_n);
     let fu = f64::midpoint(u_f, 1.0) * gn_f;
@@ -499,9 +508,9 @@ fn eval_cubemap_galaxy_layer(dir: &Direction, face: u64, u_f: f64, v_f: f64) -> 
             let su = 2.0 * (f64::from(ix) + cx) / gn_f - 1.0;
             let sv = 2.0 * (f64::from(iy) + cy) / gn_f - 1.0;
             let gdir = cubemap_unproject(face, su, sv);
-            let dx = dir.u - gdir[0];
-            let dy = dir.v - gdir[1];
-            let dz = dir.w - gdir[2];
+            let dx = du - gdir[0];
+            let dy = dv - gdir[1];
+            let dz = dw - gdir[2];
             let ch2 = dx * dx + dy * dy + dz * dz;
             if ch2 >= 3.7e-5 {
                 continue;
@@ -557,18 +566,15 @@ fn eval_cubemap_galaxy_layer(dir: &Direction, face: u64, u_f: f64, v_f: f64) -> 
     out
 }
 
-/// Realistic deterministic deep-space astronomical sky along `dir`:
-/// tilted Milky Way star clouds, warm galactic bulge, Great Rift dark dust
-/// absorption lanes, subtle H-alpha/O-III nebulae, 4-layer exact-chord
-/// cube-map pinpoint star catalog (O/B/A/F/G/K/M), and sparse distant
-/// background galaxies that lens into Einstein arcs.
+/// Evaluates the shared deep-space astronomical sky along unit direction
+/// `(du, dv, dw)` (used by both black-hole GRRT and Track E star renderers).
 #[inline]
 #[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "keeps galactic basis, dust rifts, nebulae, and star layers together"
 )]
-pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
+pub fn background_sky_rgb_xyz(du: f64, dv: f64, dw: f64) -> [f64; 3] {
     // Pre-normalized galactic north pole & bulge center (matches CUDA).
     let gn_x = -0.220_000_000_000_000_03_f64;
     let gn_y = 0.820_000_000_000_000_1_f64;
@@ -577,24 +583,18 @@ pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
     let gc_y = 0.180_388_655_504_417_02_f64;
     let gc_z = -0.603_363_993_781_914_3_f64;
 
-    let glat = dir.u * gn_x + dir.v * gn_y + dir.w * gn_z;
+    let glat = du * gn_x + dv * gn_y + dw * gn_z;
     let glat2 = glat * glat;
     let mw_broad = (-16.0 * glat2).exp();
     let mw_core = (-64.0 * glat2).exp();
-    let g_dot = (dir.u * gc_x + dir.v * gc_y + dir.w * gc_z).clamp(0.0, 1.0);
+    let g_dot = (du * gc_x + dv * gc_y + dw * gc_z).clamp(0.0, 1.0);
     let bulge = (-3.2 * (1.0 - g_dot)).exp();
 
-    let c_fbm = fbm_3d(
-        dir.u * 3.4,
-        dir.v * 3.4,
-        dir.w * 3.4,
-        0x4D49_4C4B_5957_4159,
-        4,
-    );
+    let c_fbm = fbm_3d(du * 3.4, dv * 3.4, dw * 3.4, 0x4D49_4C4B_5957_4159, 4);
     let d_fbm = fbm_3d(
-        dir.u * 7.2 + 0.45 * c_fbm,
-        dir.v * 7.2 - 0.35 * c_fbm,
-        dir.w * 7.2 + 0.25 * c_fbm,
+        du * 7.2 + 0.45 * c_fbm,
+        dv * 7.2 - 0.35 * c_fbm,
+        dw * 7.2 + 0.25 * c_fbm,
         0x4455_5354_5249_4654,
         4,
     );
@@ -612,9 +612,9 @@ pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
         (0.040 * warm_w + 0.068 * cool_w) * cloud * dust_trans * (1.0 - 0.22 * dust_mask);
 
     let n_fbm = fbm_3d(
-        dir.u * 5.6 - 4.1,
-        dir.v * 5.6 + 2.7,
-        dir.w * 5.6 - 1.9,
+        du * 5.6 - 4.1,
+        dv * 5.6 + 2.7,
+        dw * 5.6 - 1.9,
         0x4E45_4255_4C41_3031,
         3,
     );
@@ -628,9 +628,11 @@ pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
     let mut g = 0.00024 + mw_g + 0.012 * h_alpha + 0.028 * o_iii;
     let mut b = 0.00055 + mw_b + 0.020 * h_alpha + 0.055 * o_iii;
 
-    let (face, u_f, v_f) = cubemap_project(dir.u, dir.v, dir.w);
+    let (face, u_f, v_f) = cubemap_project(du, dv, dw);
     let s0 = eval_cubemap_star_layer(
-        dir,
+        du,
+        dv,
+        dw,
         face,
         u_f,
         v_f,
@@ -646,7 +648,9 @@ pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
         0.22,
     );
     let s1 = eval_cubemap_star_layer(
-        dir,
+        du,
+        dv,
+        dw,
         face,
         u_f,
         v_f,
@@ -662,7 +666,9 @@ pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
         0.20,
     );
     let s2 = eval_cubemap_star_layer(
-        dir,
+        du,
+        dv,
+        dw,
         face,
         u_f,
         v_f,
@@ -678,7 +684,9 @@ pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
         0.22,
     );
     let s3 = eval_cubemap_star_layer(
-        dir,
+        du,
+        dv,
+        dw,
         face,
         u_f,
         v_f,
@@ -701,13 +709,24 @@ pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
     b += s0[2] + d1 * s1[2] + d2 * s2[2] + d3 * s3[2];
 
     if dust_mask < 0.45 {
-        let gal = eval_cubemap_galaxy_layer(dir, face, u_f, v_f);
+        let gal = eval_cubemap_galaxy_layer(du, dv, dw, face, u_f, v_f);
         let g_att = 1.0 - dust_mask / 0.45;
         r += g_att * gal[0];
         g += g_att * gal[1];
         b += g_att * gal[2];
     }
     [r, g, b]
+}
+
+/// Realistic deterministic deep-space astronomical sky along `dir`:
+/// tilted Milky Way star clouds, warm galactic bulge, Great Rift dark dust
+/// absorption lanes, subtle H-alpha/O-III nebulae, 4-layer exact-chord
+/// cube-map pinpoint star catalog (O/B/A/F/G/K/M), and sparse distant
+/// background galaxies that lens into Einstein arcs.
+#[inline]
+#[must_use]
+pub fn background_sky_rgb(dir: &Direction) -> [f64; 3] {
+    background_sky_rgb_xyz(dir.u, dir.v, dir.w)
 }
 
 // - cosmological lensing section                                                     - //

@@ -14,6 +14,7 @@
 
 use crate::medium::{disk_texture_at, planck_blackbody_rgb};
 use crate::metric::{background_sky_rgb, sample_henyey_greenstein};
+use crate::ppm::parallel_chunks_worksteal;
 use crate::reduce::{REDUCTION_BLOCK_SIZE, canonical_reduce_f64, scheduled_reduce_f64};
 use crate::render::{CameraBasis, FrameBuffer};
 use atome_mc_kernel::compact::{Compact, Compactor};
@@ -1448,52 +1449,50 @@ fn render_kerr_parallel_tile(
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16);
-    let chunk_size = rays.len().div_ceil(threads).max(1);
     let max_steps = cfg.max_steps;
+    let totals =
+        std::sync::Mutex::new((0_u64, 0_u64, 0_u64, 0_u64, Option::<McError>::None));
 
-    let mut trackers: Vec<Result<(u32, u32, u32, u64), McError>> = Vec::new();
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for slice in rays.chunks_mut(chunk_size) {
-            handles.push(s.spawn(move || -> Result<(u32, u32, u32, u64), McError> {
-                let mut tr = DeltaTracker::new();
-                let mut horiz = 0_u64;
-                for ray in slice.iter_mut() {
-                    for _step in 0..max_steps {
-                        if !ray.active {
-                            break;
-                        }
-                        step_kerr_ray(
-                            ray, medium, r_plus, r_cam, cfg, &mut tr, &mut horiz,
-                        )?;
-                    }
+    parallel_chunks_worksteal(&mut rays, 64, threads, |_ci, slice| {
+        let mut tr = DeltaTracker::new();
+        let mut horiz = 0_u64;
+        let mut local_err = None;
+        for ray in slice.iter_mut() {
+            for _step in 0..max_steps {
+                if !ray.active {
+                    break;
                 }
-                Ok((
-                    tr.real_collisions(),
-                    tr.virtual_collisions(),
-                    tr.boundary_events(),
-                    horiz,
-                ))
-            }));
+                if let Err(e) =
+                    step_kerr_ray(ray, medium, r_plus, r_cam, cfg, &mut tr, &mut horiz)
+                {
+                    local_err = Some(e);
+                    break;
+                }
+            }
+            if local_err.is_some() {
+                break;
+            }
         }
-        for h in handles {
-            let res = h
-                .join()
-                .unwrap_or_else(|_| Err(McError::Tracking("worker panicked".into())));
-            trackers.push(res);
+        let mut g = match totals.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        g.0 += u64::from(tr.real_collisions());
+        g.1 += u64::from(tr.virtual_collisions());
+        g.2 += u64::from(tr.boundary_events());
+        g.3 += horiz;
+        if g.4.is_none() {
+            g.4 = local_err;
         }
     });
 
-    let mut real_c = 0_u64;
-    let mut virt_c = 0_u64;
-    let mut bound_c = 0_u64;
-    let mut horizon_absorptions = 0_u64;
-    for res in trackers {
-        let (r, v, b, h) = res?;
-        real_c += u64::from(r);
-        virt_c += u64::from(v);
-        bound_c += u64::from(b);
-        horizon_absorptions += h;
+    let (real_c, virt_c, bound_c, horizon_absorptions, first_err) =
+        match totals.into_inner() {
+            Ok(v) => v,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    if let Some(err) = first_err {
+        return Err(err);
     }
 
     let mut frame = finalize_kerr_frame(

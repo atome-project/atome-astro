@@ -216,7 +216,7 @@ int main()
         u_pho[9] = up[0]; u_pho[10] = up[1]; u_pho[11] = up[2];
         u_pho[12] = 1.0; u_pho[13] = 5778.0;
         u_pho[14] = base[0]; u_pho[15] = base[1]; u_pho[16] = base[2];
-        u_pho[17] = 16.0; u_pho[18] = 0.42; u_pho[19] = 0.95;
+        u_pho[17] = 20.0; u_pho[18] = 0.42; u_pho[19] = 0.95;
         u_pho[20] = 0.25; u_pho[21] = 0.48; u_pho[22] = 0.80; u_pho[23] = ph;
     }
 

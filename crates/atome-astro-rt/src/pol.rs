@@ -23,6 +23,7 @@ use crate::kerr::{
     KerrMetric, KerrRenderConfig, build_kerr_camera, kerr_adaptive_substep,
     kerr_init_null_momentum,
 };
+use crate::ppm::parallel_chunks_worksteal;
 
 // - constants section                                                                - //
 
@@ -1109,16 +1110,12 @@ pub fn render_kerr_pol_frame_cpu(
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16);
-    let chunk = map.pixels.len().div_ceil(threads);
-    std::thread::scope(|s| {
-        for (ci, slice) in map.pixels.chunks_mut(chunk.max(1)).enumerate() {
-            let base = ci.saturating_mul(chunk);
-            s.spawn(move || {
-                for (loc, dst) in slice.iter_mut().enumerate() {
-                    let idx = base + loc;
-                    *dst = trace_one(idx % cfg.width, idx / cfg.width);
-                }
-            });
+    let chunk = 64_usize;
+    parallel_chunks_worksteal(&mut map.pixels, chunk, threads, |ci, slice| {
+        let base = ci.saturating_mul(chunk);
+        for (loc, dst) in slice.iter_mut().enumerate() {
+            let idx = base + loc;
+            *dst = trace_one(idx % cfg.width, idx / cfg.width);
         }
     });
     Ok(map)

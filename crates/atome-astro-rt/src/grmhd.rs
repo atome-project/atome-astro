@@ -26,6 +26,7 @@ use crate::kerr::{
 };
 use crate::medium::planck_blackbody_rgb;
 use crate::metric::background_sky_rgb;
+use crate::ppm::parallel_chunks_worksteal;
 use crate::render::FrameBuffer;
 
 // - constants section                                                                - //
@@ -808,27 +809,28 @@ pub fn render_kerr_grmhd_frame_cpu(
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16);
-    let chunk = n_px.div_ceil(threads);
-    let mut hor_counts = vec![0_u64; threads];
-    std::thread::scope(|s| {
-        for (ci, (slice, hc)) in rgb
-            .chunks_mut(chunk.max(1))
-            .zip(hor_counts.iter_mut())
-            .enumerate()
-        {
-            let base = ci.saturating_mul(chunk);
-            s.spawn(move || {
-                for (loc, dst) in slice.iter_mut().enumerate() {
-                    let idx = base + loc;
-                    let (px, abs_c) = trace_pixel(idx % cfg.width, idx / cfg.width);
-                    *dst = px;
-                    *hc += abs_c;
-                }
-            });
+    let chunk = 64_usize;
+    let hor_total = std::sync::Mutex::new(0_u64);
+    parallel_chunks_worksteal(&mut rgb, chunk, threads, |ci, slice| {
+        let base = ci.saturating_mul(chunk);
+        let mut local_hor = 0_u64;
+        for (loc, dst) in slice.iter_mut().enumerate() {
+            let idx = base + loc;
+            let (px, abs_c) = trace_pixel(idx % cfg.width, idx / cfg.width);
+            *dst = px;
+            local_hor += abs_c;
         }
+        let mut g = match hor_total.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *g += local_hor;
     });
     let red_channel_sum: f64 = rgb.iter().map(|c| c[0]).sum();
-    let horizon_absorptions: u64 = hor_counts.iter().sum();
+    let horizon_absorptions: u64 = match hor_total.into_inner() {
+        Ok(v) => v,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     Ok(FrameBuffer {
         width: cfg.width,
         height: cfg.height,

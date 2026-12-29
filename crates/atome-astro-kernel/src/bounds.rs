@@ -164,6 +164,43 @@ pub fn checked_shell_index(idx: usize, n_shells: usize) -> Option<usize> {
     if idx < n_shells { Some(idx) } else { None }
 }
 
+/// Maps any raw cube-map face selector to a valid face index in `0..6`.
+#[inline]
+#[must_use]
+#[ensures(result@ < 6)]
+pub fn cubemap_face_index_checked(face: u64) -> usize {
+    if face == 0 {
+        0
+    } else if face == 1 {
+        1
+    } else if face == 2 {
+        2
+    } else if face == 3 {
+        3
+    } else if face == 4 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Computes the exact number of disjoint work-stealing chunks of length
+/// `chunk_len` covering `len` elements without overflow.
+#[inline]
+#[must_use]
+#[requires(chunk_len@ >= 1)]
+#[ensures(len@ == 0 ==> result@ == 0)]
+#[ensures(len@ > 0 ==> result@ >= 1)]
+pub fn worksteal_chunk_count(len: usize, chunk_len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        let q = len / chunk_len;
+        let r = len % chunk_len;
+        if r == 0 { q } else { q + 1 }
+    }
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]
@@ -186,5 +223,19 @@ mod tests {
         assert_eq!(checked_shell_index(0, 32), Some(0));
         assert_eq!(checked_shell_index(31, 32), Some(31));
         assert_eq!(checked_shell_index(32, 32), None);
+        for f in 0..8_u64 {
+            assert!(cubemap_face_index_checked(f) < 6);
+        }
+        assert_eq!(cubemap_face_index_checked(0), 0);
+        assert_eq!(cubemap_face_index_checked(5), 5);
+        assert_eq!(cubemap_face_index_checked(99), 5);
+        assert_eq!(worksteal_chunk_count(0, 64), 0);
+        assert_eq!(worksteal_chunk_count(1, 64), 1);
+        assert_eq!(worksteal_chunk_count(64, 64), 1);
+        assert_eq!(worksteal_chunk_count(65, 64), 2);
+        assert_eq!(
+            worksteal_chunk_count(usize::MAX, 64),
+            usize::MAX.div_ceil(64)
+        );
     }
 }
