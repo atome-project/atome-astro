@@ -15,8 +15,8 @@ ROCQ_SWITCH ?= atome-rocq
         check-axioms-strict check-rocq-style check-rocq-switch \
         check-assumptions check-bridge-map check-trusted \
         check-creusot-warnings check-status-claims creusot-frontend \
-        creusot-prove creusot kani deny machete cuda-sanitize proof-all \
-        check-all clean
+        creusot-prove creusot kani deny machete cuda-sanitize verify-oracles \
+        proof-all check-all clean
 
 help:
 	@printf 'atome-astro targets:\n'
@@ -29,6 +29,8 @@ help:
 	@printf '  make rust-style          - audit 90-col Rust/TOML style and banners\n'
 	@printf '  make cuda-style          - audit 79-col CUDA style and SPDX headers\n'
 	@printf '  make faial-drf           - run Faial DRF / NVRTC header-free audit (10/10 .cu)\n'
+	@printf '  make verify-oracles      - run all 11 quantitative external oracles\n'
+	@printf '  make cuda-sanitize       - 4-tool compute-sanitizer cert (or dry-run)\n'
 	@printf '  make opgraph             - C++20 0-ULP emulation + ExprDag 100%% mutation-kill\n'
 	@printf '  make rocq                - compile L1 Rocq theories (switch $(ROCQ_SWITCH))\n'
 	@printf '  make check-axioms-strict - fail closed on Admitted/Axiom + require Qed.\n'
@@ -158,8 +160,17 @@ deny:
 machete:
 	cargo machete
 
+verify-oracles:
+	cargo run --release -p atome-astro-rt --bin atome-astro -- --mode verify-oracles
+	cargo run --release -p atome-astro-galaxy --bin atome-galaxy -- --mode verify-oracles
+	cargo run --release -p atome-astro-stars --bin atome-stars -- --mode verify-oracles
+
 cuda-sanitize:
-	@echo "NOTE: run 4-tool compute-sanitizer on NVIDIA GPU silicon via Colab/G4 scripts."
+	@if command -v nvidia-smi >/dev/null 2>&1 && command -v compute-sanitizer >/dev/null 2>&1; then \
+		./scripts/gpu_silicon_cert.sh; \
+	else \
+		./scripts/gpu_silicon_cert.sh --dry-run; \
+	fi
 
 opgraph:
 	@cxx=""; \

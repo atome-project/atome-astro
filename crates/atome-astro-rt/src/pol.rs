@@ -1222,6 +1222,8 @@ pub struct EhtFreqSummary {
     pub beta2: (f64, f64),
     /// Measured azimuthally averaged ring diameter in `M` (`r_g`).
     pub ring_diameter_m: f64,
+    /// Measured azimuthally averaged ring radial FWHM width in `M` (`r_g`).
+    pub ring_width_m: f64,
     /// Maximum Stokes physicality violation `sqrt(Q^2+U^2+V^2) - I`.
     pub max_phys_violation: f64,
 }
@@ -1245,14 +1247,15 @@ pub struct EhtGoldBenchReport {
     pub passed: bool,
 }
 
-/// Measures the ring diameter in `M` from the peak of azimuthally averaged `I`.
+/// Measures the ring diameter and radial FWHM width in `M` from the
+/// azimuthally averaged Stokes `I` profile with linear sub-bin interpolation.
 #[must_use]
-pub fn measure_stokes_ring_diameter_m(
+pub fn measure_stokes_ring_geometry_m(
     map: &StokesMap,
     camera_radius: f64,
     fov_y_rad: f64,
-) -> f64 {
-    let n_bins = 32_usize;
+) -> (f64, f64) {
+    let n_bins = 64_usize;
     let mut sum_i = vec![0.0_f64; n_bins];
     let mut cnt = vec![0_u32; n_bins];
     let cx = 0.5 * usize_to_f64(map.width);
@@ -1264,6 +1267,7 @@ pub fn measure_stokes_ring_diameter_m(
         1.0
     };
     let r_max_m = 10.0_f64;
+    let dr = r_max_m / usize_to_f64(n_bins);
     for (idx, s) in map.pixels.iter().enumerate() {
         let dx = (usize_to_f64(idx % map.width) + 0.5 - cx) * px_to_m;
         let dy = (usize_to_f64(idx / map.width) + 0.5 - cy) * px_to_m;
@@ -1277,7 +1281,8 @@ pub fn measure_stokes_ring_diameter_m(
             *ci = ci.saturating_add(1);
         }
     }
-    let mut best_r = 0.0_f64;
+    let mut profile = vec![0.0_f64; n_bins];
+    let mut best_b = 0_usize;
     let mut best_v = -1.0_f64;
     for b in 0..n_bins {
         let c = cnt.get(b).copied().unwrap_or(0);
@@ -1285,12 +1290,62 @@ pub fn measure_stokes_ring_diameter_m(
             continue;
         }
         let avg = sum_i.get(b).copied().unwrap_or(0.0) / f64::from(c);
+        if let Some(p) = profile.get_mut(b) {
+            *p = avg;
+        }
         if avg > best_v {
             best_v = avg;
-            best_r = ((usize_to_f64(b) + 0.5) / usize_to_f64(n_bins)) * r_max_m;
+            best_b = b;
         }
     }
-    2.0 * best_r
+    let r_bin = |b: usize| -> f64 { (usize_to_f64(b) + 0.5) * dr };
+    let mut peak_r = r_bin(best_b);
+    if best_b > 0 && best_b + 1 < n_bins {
+        let yl = profile.get(best_b - 1).copied().unwrap_or(best_v);
+        let yc = best_v;
+        let yr = profile.get(best_b + 1).copied().unwrap_or(best_v);
+        let denom = yl - 2.0 * yc + yr;
+        if denom.abs() > 1.0e-18 {
+            let delta = (0.5 * (yl - yr) / denom).clamp(-0.5, 0.5);
+            peak_r += delta * dr;
+        }
+    }
+    let half_max = 0.5 * best_v.max(0.0);
+    let mut r_lo = peak_r;
+    if best_b > 0 {
+        for b in (1..=best_b).rev() {
+            let v_in = profile.get(b - 1).copied().unwrap_or(0.0);
+            let v_out = profile.get(b).copied().unwrap_or(0.0);
+            if v_in <= half_max && v_out >= half_max {
+                let frac = (half_max - v_in) / (v_out - v_in).max(1.0e-30);
+                r_lo = r_bin(b - 1) + frac.clamp(0.0, 1.0) * dr;
+                break;
+            }
+            r_lo = r_bin(b - 1);
+        }
+    }
+    let mut r_hi = peak_r;
+    for b in best_b..n_bins.saturating_sub(1) {
+        let v_in = profile.get(b).copied().unwrap_or(0.0);
+        let v_out = profile.get(b + 1).copied().unwrap_or(0.0);
+        if v_in >= half_max && v_out <= half_max {
+            let frac = (v_in - half_max) / (v_in - v_out).max(1.0e-30);
+            r_hi = r_bin(b) + frac.clamp(0.0, 1.0) * dr;
+            break;
+        }
+        r_hi = r_bin(b + 1);
+    }
+    (2.0 * peak_r, (r_hi - r_lo).max(0.0))
+}
+
+/// Measures the ring diameter in `M` from the peak of azimuthally averaged `I`.
+#[must_use]
+pub fn measure_stokes_ring_diameter_m(
+    map: &StokesMap,
+    camera_radius: f64,
+    fov_y_rad: f64,
+) -> f64 {
+    measure_stokes_ring_geometry_m(map, camera_radius, fov_y_rad).0
 }
 
 /// Executes the 7-gate EHT Gold (2020) / `ipole` polarized cross-benchmark
@@ -1379,6 +1434,7 @@ pub fn run_eht_gold_2020_benchmark(
         v_circ: 0.0,
         beta2: (0.0, 0.0),
         ring_diameter_m: 0.0,
+        ring_width_m: 0.0,
         max_phys_violation: 0.0,
     }; 3];
     let mut cpu_230_opt: Option<StokesMap> = None;
@@ -1391,17 +1447,16 @@ pub fn run_eht_gold_2020_benchmark(
                 max_viol = viol;
             }
         }
+        let (ring_diameter_m, ring_width_m) =
+            measure_stokes_ring_geometry_m(&map, cfg.camera_radius, cfg.fov_y_rad);
         let sum = EhtFreqSummary {
             freq_ghz: fq,
             total_flux: map.total_flux(),
             m_lin: map.unresolved_linear_fraction(),
             v_circ: map.unresolved_circular_fraction(),
             beta2: map.compute_beta2_mode(),
-            ring_diameter_m: measure_stokes_ring_diameter_m(
-                &map,
-                cfg.camera_radius,
-                cfg.fov_y_rad,
-            ),
+            ring_diameter_m,
+            ring_width_m,
             max_phys_violation: max_viol.max(0.0),
         };
         if let Some(slot) = summaries.get_mut(idx) {

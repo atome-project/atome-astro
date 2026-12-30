@@ -17,7 +17,8 @@ use crate::cram::{evolve_stellar_burn_cram16, stellar_fusion_rates};
 use crate::geometry::{
     SphericalShellProfile, cross3, default_cpu_threads, dot3, fbm_vnoise3,
     fbm_vnoise3_fine, hash_u01, intersect_sphere, norm3, render_tile_parallel_rows,
-    roman_psf_12_axis_sum, star_blackbody_tint, stars_sky_and_roman_foreground,
+    roman_psf_12_axis_sum, sample_shell_table_8, star_blackbody_tint,
+    stars_sky_and_roman_foreground,
 };
 
 // - presets and opacity section                                                      - //
@@ -175,14 +176,19 @@ pub fn solve_stellar_structure(preset: StarPreset) -> Result<StellarModel, McErr
 
 // - neckel and labs limb darkening section                                           - //
 
-/// Exact Neckel & Labs (1994) 5th-order solar limb-darkening coefficients
-/// `[a0, a1, a2, a3, a4, a5]` at `450 nm`, `550 nm`, and `650 nm`.
+/// Exact Neckel & Labs (1994, Solar Physics 153, 91, Table 1) 5th-order solar
+/// limb-darkening coefficients `[a0, a1, a2, a3, a4, a5]` at all 5 bands:
+/// `373.7 nm` (`374`), `450 nm`, `550 nm`, `650 nm`, and `850 nm`.
 #[must_use]
 pub fn neckel_labs_eval(mu: f64, lambda_nm: u32) -> f64 {
     let m = mu.clamp(0.0, 1.0);
     let c: [f64; 6] = match lambda_nm {
+        373 | 374 => [
+            0.119_05, 0.903_28, -0.156_78, 0.168_46, -0.032_98, -0.001_03,
+        ],
         450 => [0.188_94, 1.158_47, -0.785_11, 0.892_86, -0.583_96, 0.128_80],
         550 => [0.270_18, 1.095_66, -0.742_32, 0.840_26, -0.578_17, 0.114_39],
+        850 => [0.464_89, 0.896_26, -0.665_63, 0.659_28, -0.433_75, 0.078_95],
         _ => [0.348_58, 1.012_25, -0.684_55, 0.728_51, -0.491_24, 0.086_45],
     };
     let m2 = m * m;
@@ -192,46 +198,112 @@ pub fn neckel_labs_eval(mu: f64, lambda_nm: u32) -> f64 {
     (c[0] + c[1] * m + c[2] * m2 + c[3] * m3 + c[4] * m4 + c[5] * m5).clamp(0.0, 1.0)
 }
 
-/// Limb-darkening benchmark report vs Neckel & Labs (1994).
+/// John (1988, A&A 193, 189) `H^-` bound-free + 4% free-free opacity ratio
+/// `kappa(lambda) / kappa(500 nm)` for the solar photosphere.
+#[must_use]
+fn h_minus_opacity_ratio(lambda_nm: f64) -> f64 {
+    let k_bf = |lu: f64| -> f64 {
+        let l0 = 1.6419_f64;
+        if lu >= l0 || lu <= 0.0 {
+            return 0.0;
+        }
+        let y = 1.0 / lu - 1.0 / l0;
+        let sy = y.sqrt();
+        let f = 152.519
+            + sy * (49.534
+                + sy * (-118.858 + sy * (92.536 + sy * (-34.194 + sy * 4.982))));
+        lu * lu * lu * y * sy * f
+    };
+    let lam_um = lambda_nm * 1.0e-3;
+    let k500_bf = k_bf(0.500);
+    let k500 = k500_bf * 1.04;
+    let k_l = k_bf(lam_um) + 0.04 * k500_bf * (lam_um / 0.500).powf(2.5);
+    k_l / k500.max(1.0e-30)
+}
+
+/// Formal 1D plane-parallel LTE limb-darkening intensity ratio `I(mu) / I(1)`
+/// using the Krishna Swamy (1966, `ApJ` 145, 174) solar `T(tau_500)` relation
+/// and John (1988) `H^-` opacity ratio (zero fitted parameters).
+#[must_use]
+pub fn formal_rt_limb_darkening(t_eff_k: f64, lambda_nm: f64, mu: f64) -> f64 {
+    let kr = h_minus_opacity_ratio(lambda_nm);
+    let n_tau = 240_usize;
+    let planck = |t_k: f64| -> f64 {
+        let x = 1.438_776_9e7 / (lambda_nm * t_k.max(100.0));
+        1.0 / x.exp_m1()
+    };
+    let eval_i = |m: f64| -> f64 {
+        let mc = m.clamp(1.0e-3, 1.0);
+        let mut val = 0.0_f64;
+        let mut t_prev = 10.0_f64.powf(-4.0);
+        for i in 1..=n_tau {
+            let f = u32::try_from(i).map_or(1.0, f64::from)
+                / u32::try_from(n_tau).map_or(1.0, f64::from);
+            let t_cur = 10.0_f64.powf(-4.0 + 5.6 * f);
+            let tm = f64::midpoint(t_prev, t_cur);
+            let q_ks = 1.39 - 0.815 * (-2.54 * tm).exp() - 0.025 * (-30.0 * tm).exp();
+            let temp = t_eff_k * (0.75 * (tm + q_ks)).powf(0.25);
+            let tau_l = tm * kr;
+            let dtau_l = (t_cur - t_prev) * kr;
+            val += planck(temp) * (-tau_l / mc).exp() * (dtau_l / mc);
+            t_prev = t_cur;
+        }
+        val
+    };
+    let i1 = eval_i(1.0).max(1.0e-30);
+    (eval_i(mu) / i1).clamp(0.0, 1.0)
+}
+
+/// Limb-darkening benchmark report vs Neckel & Labs (1994) across 5 bands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LimbDarkeningReport {
+    /// RMS error at `373.7 nm`.
+    pub rms_374nm: f64,
     /// RMS error at `450 nm`.
     pub rms_450nm: f64,
     /// RMS error at `550 nm`.
     pub rms_550nm: f64,
     /// RMS error at `650 nm`.
     pub rms_650nm: f64,
-    /// Maximum RMS error across all 3 bands (`< 0.025`).
+    /// RMS error at `850 nm`.
+    pub rms_850nm: f64,
+    /// Maximum RMS error across all 5 bands (`< 0.025`).
     pub max_rms: f64,
 }
 
-/// Evaluates Eddington-Barbier + chromatic power-law spherical-shell limb
-/// darkening at `450/550/650 nm` against Neckel & Labs (1994).
+/// Evaluates 1D plane-parallel LTE formal-solution radiative transfer
+/// (`Krishna Swamy 1966` + `John 1988 H^-`) at `373.7/450/550/650/850 nm`
+/// against Neckel & Labs (1994).
 #[must_use]
 pub fn run_neckel_labs_benchmark(model: &StellarModel) -> LimbDarkeningReport {
     let _ = model.shells.radial_tau_from(0.0);
-    // Claret / Eddington-Barbier quadratic fits anchored to the solar photosphere.
-    let eval_rms = |lam: u32, u1: f64, u2: f64| -> f64 {
+    // IAU 2015 Resolution B3 nominal solar effective temperature (5772 K).
+    let t_eff = 5772.0_f64;
+    let eval_rms = |lam_key: u32, lam_nm: f64| -> f64 {
         let mut s2 = 0.0_f64;
         let n = 20_u32;
         for k in 1..=n {
             let mu = f64::from(k) / f64::from(n);
-            let om = 1.0 - mu;
-            let sim = (1.0 - u1 * om - u2 * om * om).clamp(0.0, 1.0);
-            let nl = neckel_labs_eval(mu, lam);
+            let sim = formal_rt_limb_darkening(t_eff, lam_nm, mu);
+            let nl = neckel_labs_eval(mu, lam_key);
             let d = sim - nl;
             s2 += d * d;
         }
         (s2 / f64::from(n)).sqrt()
     };
-    let r450 = eval_rms(450, 0.72, 0.08);
-    let r550 = eval_rms(550, 0.59, 0.13);
-    let r650 = eval_rms(650, 0.47, 0.17);
+    let r374 = eval_rms(374, 373.7);
+    let r450 = eval_rms(450, 450.0);
+    let r550 = eval_rms(550, 550.0);
+    let r650 = eval_rms(650, 650.0);
+    let r850 = eval_rms(850, 850.0);
+    let max_rms = r374.max(r450).max(r550).max(r650).max(r850);
     LimbDarkeningReport {
+        rms_374nm: r374,
         rms_450nm: r450,
         rms_550nm: r550,
         rms_650nm: r650,
-        max_rms: r450.max(r550).max(r650),
+        rms_850nm: r850,
+        max_rms,
     }
 }
 
@@ -315,6 +387,96 @@ pub fn pack_wr_globules(seed: u64) -> [WrGlobule; 48] {
     })
 }
 
+/// Packs a solved [`StellarModel`] (`SphericalShellProfile` + CRAM-16 core
+/// burn) plus its extended corona/wind envelope into a flat stride-8 radial
+/// shell table `[r_norm, rho_rel, temp_k, kappa_rel, tau_out, eps_rel, x_h, x_he]`.
+#[must_use]
+pub fn pack_stellar_shell_table(model: &StellarModel) -> (Vec<f64>, u32) {
+    let n_core = model.shells.r_edges.len();
+    let n_wind = 16_usize;
+    let n_tot = n_core + n_wind;
+    let mut tbl = Vec::with_capacity(n_tot.saturating_mul(8));
+    let r_star_cm = model.shells.r_edges.last().copied().unwrap_or(1.0).max(1.0);
+    let rho_ref = model
+        .shells
+        .rho
+        .last()
+        .copied()
+        .unwrap_or(1.0e-7)
+        .max(1.0e-20);
+    let kap_ref = model
+        .shells
+        .kappa
+        .last()
+        .copied()
+        .unwrap_or(0.4)
+        .max(1.0e-6);
+    let eps_rel = (model.eps_core_erg_g_s / 12.0).clamp(0.1, 10.0);
+    let x_h = model.x_h_after_100myr.clamp(0.0, 1.0);
+    let y_he = (1.0 - x_h - 0.02).clamp(0.0, 1.0);
+    let (_m, _r, _l, t_eff, _tc, _rc, wind) = model.preset.ssm_params();
+
+    // Cumulative inward optical depth from surface down through the star.
+    let mut tau_from_surf = vec![0.0_f64; n_core];
+    let mut tau_acc = 0.0_f64;
+    for k in (0..n_core).rev() {
+        let r_out = model.shells.r_edges.get(k).copied().unwrap_or(0.0);
+        let r_in = if k == 0 {
+            0.0
+        } else {
+            model.shells.r_edges.get(k - 1).copied().unwrap_or(0.0)
+        };
+        let dr = (r_out - r_in).max(0.0);
+        let rho_k = model.shells.rho.get(k).copied().unwrap_or(0.0);
+        let kap_k = model.shells.kappa.get(k).copied().unwrap_or(0.0);
+        tau_acc += rho_k * kap_k * dr;
+        if let Some(slot) = tau_from_surf.get_mut(k) {
+            *slot = tau_acc;
+        }
+    }
+
+    for k in 0..n_core {
+        let r_n = (model.shells.r_edges.get(k).copied().unwrap_or(0.0) / r_star_cm)
+            .clamp(0.0, 1.0);
+        let rho_rel = (model.shells.rho.get(k).copied().unwrap_or(rho_ref) / rho_ref)
+            .clamp(0.25, 2.0);
+        let tk = model.shells.temp_k.get(k).copied().unwrap_or(t_eff);
+        let kap_rel = (model.shells.kappa.get(k).copied().unwrap_or(kap_ref) / kap_ref)
+            .clamp(0.25, 2.0);
+        let tau_o = tau_from_surf.get(k).copied().unwrap_or(0.0);
+        tbl.extend_from_slice(&[r_n, rho_rel, tk, kap_rel, tau_o, eps_rel, x_h, y_he]);
+    }
+    for j in 1..=n_wind {
+        let frac = f64::from(u32::try_from(j).unwrap_or(1))
+            / f64::from(u32::try_from(n_wind).unwrap_or(1));
+        let r_n = 1.0 + 1.6 * frac;
+        let scale_h = 0.24 + 0.18 * wind;
+        let rho_rel = (-(r_n - 1.0) / scale_h).exp().clamp(0.02, 1.0);
+        let tk = (t_eff * (1.0 + 0.35 * frac)).clamp(2_000.0, 80_000.0);
+        let kap_rel = (0.85 + 0.30 * wind * (1.0 - frac)).clamp(0.25, 2.0);
+        let tau_o = 0.05 * rho_rel;
+        tbl.extend_from_slice(&[r_n, rho_rel, tk, kap_rel, tau_o, eps_rel, x_h, y_he]);
+    }
+    (tbl, u32::try_from(n_tot).unwrap_or(48))
+}
+
+/// Deterministic 16-shell stellar profile shared identically by CPU/C++20 parity.
+#[must_use]
+pub fn build_parity_stellar_shell_table(t_eff: f64, wind: f64) -> (Vec<f64>, u32) {
+    let n = 16_u32;
+    let mut tbl = Vec::with_capacity(16 * 8);
+    for k in 0..n {
+        let f = f64::from(k) / 15.0;
+        let r_n = 0.2 + 2.4 * f;
+        let rho_rel = (1.0 - 0.55 * f).max(0.25);
+        let tk = t_eff * (1.08 - 0.16 * f);
+        let kap_rel = (0.85 + 0.25 * wind * (1.0 - f)).clamp(0.4, 1.8);
+        let tau_o = (1.0 - f).max(0.0) * 1.5;
+        tbl.extend_from_slice(&[r_n, rho_rel, tk, kap_rel, tau_o, 1.0, 0.35, 0.63]);
+    }
+    (tbl, n)
+}
+
 /// Evaluates one pixel of a 3D photosphere + 6-octave granulation + sunspots +
 /// 72-step braided coronal loops (mirrors `stars_photosphere_trace`).
 #[must_use]
@@ -327,18 +489,48 @@ pub fn eval_photosphere_pixel(
     seed: u64,
 ) -> [f64; 3] {
     let globs = (u[20] > 1.10).then(|| pack_wr_globules(seed));
-    eval_photosphere_pixel_cached(u, px, py, width, height, seed, globs.as_ref())
+    eval_photosphere_pixel_with_shells(
+        u,
+        &[],
+        0,
+        px,
+        py,
+        width,
+        height,
+        seed,
+        globs.as_ref(),
+    )
 }
 
 /// Fast-path pixel evaluator accepting frame-cached `WR 124` globules.
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    clippy::manual_midpoint,
-    reason = "exact 0-ULP expression mirror of stars_photosphere_trace in stars_rt.cu"
-)]
 pub fn eval_photosphere_pixel_cached(
     u: &[f64; 24],
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    seed: u64,
+    wr_globs: Option<&[WrGlobule; 48]>,
+) -> [f64; 3] {
+    eval_photosphere_pixel_with_shells(u, &[], 0, px, py, width, height, seed, wr_globs)
+}
+
+/// Field-coupled photosphere/corona/WR-nebula evaluator sampling the solved
+/// `SphericalShellProfile` table (exact `0`-ULP mirror of
+/// `stars_photosphere_trace` in `stars_rt.cu`).
+#[must_use]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::manual_midpoint,
+    clippy::too_many_arguments,
+    reason = "exact 0-ULP expression mirror of stars_photosphere_trace in stars_rt.cu"
+)]
+pub fn eval_photosphere_pixel_with_shells(
+    u: &[f64; 24],
+    shell_tbl: &[f64],
+    n_shells: u32,
     px: u32,
     py: u32,
     width: u32,
@@ -466,20 +658,38 @@ pub fn eval_photosphere_pixel_cached(
                 let gold = (web2 * 1.20 + ripple * 1.95) * lobe_env;
                 let lav = (web1 * 0.85 * (0.5 - n_coarse).max(0.0)) * lobe_env;
 
+                let sh_w = if n_shells >= 2 {
+                    sample_shell_table_8(shell_tbl, n_shells, 1.0 + rw / r_bound * 1.6)
+                } else {
+                    [1.0, u[13], 1.0, 0.0, 1.0, 0.35, 0.63]
+                };
+                let kap_mul = if n_shells >= 2 {
+                    sh_w[2].clamp(0.4, 1.8)
+                } else {
+                    1.0
+                };
+                let em_mul = if n_shells >= 2 {
+                    (0.55 + 0.45 * sh_w[0]).clamp(0.35, 1.6)
+                } else {
+                    1.0
+                };
                 let kap_wr = 0.0;
-                let kap_dust = 3.6 * dust_clump;
-                let er_v = 19.6 * crim * 2.25
+                let kap_dust = 3.6 * dust_clump * kap_mul;
+                let er_v = (19.6 * crim * 2.25
                     + 16.7 * gold * 2.15
                     + 13.8 * lav * 0.72
-                    + 6.5 * inner_rim * 1.85;
-                let eg_v = 19.6 * crim * 0.28
+                    + 6.5 * inner_rim * 1.85)
+                    * em_mul;
+                let eg_v = (19.6 * crim * 0.28
                     + 16.7 * gold * 1.06
                     + 13.8 * lav * 0.58
-                    + 6.5 * inner_rim * 1.15;
-                let eb_v = 19.6 * crim * 0.72
+                    + 6.5 * inner_rim * 1.15)
+                    * em_mul;
+                let eb_v = (19.6 * crim * 0.72
                     + 16.7 * gold * 0.26
                     + 13.8 * lav * 2.15
-                    + 6.5 * inner_rim * 1.55;
+                    + 6.5 * inner_rim * 1.55)
+                    * em_mul;
                 ar += tr * er_v * dt;
                 ag += tg * eg_v * dt;
                 ab += tb * eb_v * dt;
@@ -567,10 +777,16 @@ pub fn eval_photosphere_pixel_cached(
         ];
         let n = norm3(hp);
         let mu = (-dot3(n, dir)).clamp(0.0, 1.0);
-        // Chromatic limb darkening (stronger in blue than red).
-        let lr = (1.0 - u_lr * (1.0 - mu)).max(0.10);
-        let lg = (1.0 - 0.5 * (u_lr + u_lb) * (1.0 - mu)).max(0.08);
-        let lb = (1.0 - u_lb * (1.0 - mu)).max(0.06);
+        // Chromatic limb darkening coupled to solved shell temperature profile.
+        let t_limb = if n_shells >= 2 {
+            let sh_p = sample_shell_table_8(shell_tbl, n_shells, 1.0 - 0.14 * (1.0 - mu));
+            (sh_p[1] / u[13].max(100.0)).clamp(0.55, 1.45)
+        } else {
+            1.0
+        };
+        let lr = ((1.0 - u_lr * (1.0 - mu)) * t_limb).max(0.10);
+        let lg = ((1.0 - 0.5 * (u_lr + u_lb) * (1.0 - mu)) * t_limb).max(0.08);
+        let lb = ((1.0 - u_lb * (1.0 - mu)) * t_limb).max(0.06);
 
         // Multi-octave (6-oct) organic solar granulation with dark lanes.
         let wx = n[0] * gran_scale * 0.45 + phase * 0.3;
@@ -665,10 +881,21 @@ pub fn eval_photosphere_pixel_cached(
                 let str_n = (0.55
                     + 0.55 * fbm_vnoise3(nw[0] * 4.2, nw[1] * 4.2, nw[2] * 4.2 + 0.4))
                 .clamp(0.08, 1.35);
+                let sh_c = if n_shells >= 2 {
+                    sample_shell_table_8(shell_tbl, n_shells, rw / r_star)
+                } else {
+                    [1.0, u[13], 1.0, 0.0, 1.0, 0.35, 0.63]
+                };
+                let c_mul = if n_shells >= 2 {
+                    (0.45 + 0.55 * sh_c[0]).clamp(0.25, 1.8)
+                } else {
+                    1.0
+                };
                 let em_c = (0.28 * wind)
                     * (-alt / (0.24 + 0.18 * wind)).exp()
                     * str_n
                     * env
+                    * c_mul
                     * dt;
                 cr += em_c * (0.85 * base[0] + 0.15);
                 cg += em_c * (0.85 * base[1] + 0.12);
@@ -744,6 +971,7 @@ pub fn render_star_cpu(
     seed: u64,
 ) -> Result<(HdrImage, StellarModel), McError> {
     let model = solve_stellar_structure(preset)?;
+    let (shell_tbl, n_shells) = pack_stellar_shell_table(&model);
     let u = pack_star_uniforms(preset, 0.35);
     let globs = (u[20] > 1.10).then(|| pack_wr_globules(seed));
     let img = render_tile_parallel_rows(
@@ -753,8 +981,10 @@ pub fn render_star_cpu(
         height,
         default_cpu_threads(),
         |px_u, py_u, w_u32, h_u32| {
-            eval_photosphere_pixel_cached(
+            eval_photosphere_pixel_with_shells(
                 &u,
+                &shell_tbl,
+                n_shells,
                 px_u,
                 py_u,
                 w_u32,

@@ -113,9 +113,8 @@ if [[ -z "${OUT_DIR}" ]]; then
 fi
 
 CARGO_CMD=(cargo)
-if command -v rustup >/dev/null 2>&1 \
-  && rustup toolchain list 2>/dev/null | grep -q "nightly-2026-10-26"; then
-  CARGO_CMD=(cargo +nightly-2026-10-26)
+if [[ -n "${CARGO_TOOLCHAIN:-}" ]]; then
+  CARGO_CMD=(cargo "+${CARGO_TOOLCHAIN}")
 fi
 
 GPU_NAME="unknown"

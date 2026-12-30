@@ -112,6 +112,7 @@ enum Mode {
     Bench,
     Regrade,
     HydroValidate,
+    VerifyOracles,
 }
 
 impl Mode {
@@ -146,6 +147,7 @@ impl Mode {
             Self::Bench => "bench",
             Self::Regrade => "regrade",
             Self::HydroValidate => "hydro-validate",
+            Self::VerifyOracles => "verify-oracles",
         }
     }
 
@@ -178,7 +180,8 @@ impl Mode {
             | Self::Snapshot
             | Self::Bench
             | Self::Regrade
-            | Self::HydroValidate => GalaxyPreset::IsolatedSpiral,
+            | Self::HydroValidate
+            | Self::VerifyOracles => GalaxyPreset::IsolatedSpiral,
         }
     }
 
@@ -190,7 +193,8 @@ impl Mode {
             | Self::VolrtParity
             | Self::Bench
             | Self::Regrade
-            | Self::HydroValidate => PARITY_DEFAULT_STEPS,
+            | Self::HydroValidate
+            | Self::VerifyOracles => PARITY_DEFAULT_STEPS,
             Self::Snapshot => 0,
             Self::Spiral
             | Self::GrandDesign
@@ -413,13 +417,14 @@ fn parse_mode(val: &str) -> Result<Mode, String> {
         "bench" => Ok(Mode::Bench),
         "regrade" => Ok(Mode::Regrade),
         "hydro-validate" => Ok(Mode::HydroValidate),
+        "verify-oracles" => Ok(Mode::VerifyOracles),
         _ => Err(format!(
             "unknown --mode '{val}' (expected \
              parity|lbvh-sph-parity|volrt-parity|spiral|merger|grand-design|\
              antennae|sombrero|cartwheel|barred-spiral|elliptical|lenticular|\
              irregular|starburst|polar-ring|centaurus-a|seyfert1|seyfert2|\
              quasar|lensed-cluster|hero|imax|merger-imax|plummer|snapshot|\
-             bench|regrade|hydro-validate)"
+             bench|regrade|hydro-validate|verify-oracles)"
         )),
     }
 }
@@ -835,7 +840,8 @@ fn apply_mode_defaults(opts: &mut CliOptions) {
         | Mode::Snapshot
         | Mode::Bench
         | Mode::Regrade
-        | Mode::HydroValidate => {}
+        | Mode::HydroValidate
+        | Mode::VerifyOracles => {}
     }
     if opts.layers.imax {
         apply_imax_overrides(opts);
@@ -927,6 +933,7 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
                 | Mode::VolrtParity
                 | Mode::Bench
                 | Mode::HydroValidate
+                | Mode::VerifyOracles
         )
     {
         return Err("--tonemap all requires a visual, IMAX, or regrade mode".into());
@@ -942,7 +949,7 @@ fn usage_text() -> &'static str {
     "Usage: atome-galaxy [--mode parity|spiral|merger|grand-design|antennae|\
      sombrero|cartwheel|barred-spiral|elliptical|lenticular|irregular|starburst|\
      polar-ring|centaurus-a|seyfert1|seyfert2|quasar|lensed-cluster|hero|imax|\
-     merger-imax|plummer|snapshot|bench|regrade|hydro-validate]\n\
+     merger-imax|plummer|snapshot|bench|regrade|hydro-validate|verify-oracles]\n\
      \x20 [--particles N] [--steps N] [--dt F] [--softening F] [--theta F]\n\
      \x20 [--solver direct|tree|lbvh|sph] [--frames N] [--width N] [--height N]\n\
      \x20 [--tile-height N] [--tonemap asinh|aces|jwst|bw|orange|all] [--dual-tonemap]\n\
@@ -1293,7 +1300,8 @@ fn sph_params_for_mode(mode: Mode) -> SphParams {
         | Mode::Snapshot
         | Mode::Bench
         | Mode::Regrade
-        | Mode::HydroValidate => SphParams::default(),
+        | Mode::HydroValidate
+        | Mode::VerifyOracles => SphParams::default(),
     }
 }
 
@@ -3523,6 +3531,184 @@ fn run_hydro_validate_mode(opts: &CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs all 4 galaxy quantitative external oracles (Oracles 3–6).
+#[allow(
+    clippy::too_many_lines,
+    reason = "prints and writes CSV tables for all 4 galaxy quantitative oracles"
+)]
+fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let rep =
+        atome_astro_galaxy::oracles::run_galaxy_oracles().map_err(|e| e.to_string())?;
+    for s in &rep.sod {
+        out_line(&format!(
+            "ORACLE_SOD m={} txr={} n={} l1_rho={:.5} l2_rho={:.5} \
+             l1_p={:.5} l2_p={:.5} l1_v={:.5} status={}",
+            s.m_side,
+            s.tiles_x_r,
+            s.n_particles,
+            s.l1_rho,
+            s.l2_rho,
+            s.l1_pressure,
+            s.l2_pressure,
+            s.l1_vel,
+            if s.passed { "PASS" } else { "FAIL" }
+        ));
+    }
+    for s in &rep.sedov {
+        out_line(&format!(
+            "ORACLE_SEDOV n_side={} n={} r1={:.4}(ex={:.4}) r2={:.4}(ex={:.4}) \
+             exp={:.4} dE={:.3e} l1_rho={:.4} l2_rho={:.4} l1_p={:.4} status={}",
+            s.n_side,
+            s.n_particles,
+            s.r1_meas,
+            s.r1_exact,
+            s.r2_meas,
+            s.r2_exact,
+            s.exponent,
+            s.rel_energy_err,
+            s.l1_rho_profile,
+            s.l2_rho_profile,
+            s.l1_p_profile,
+            if s.passed { "PASS" } else { "FAIL" }
+        ));
+    }
+    for g in &rep.gravity_cdf {
+        out_line(&format!(
+            "ORACLE_GRAVITY_CDF solver={} theta={:.1} p50={:.3e} p90={:.3e} \
+             p95={:.3e} p99={:.3e} max={:.3e} rms={:.3e}",
+            g.solver, g.theta, g.p50, g.p90, g.p95, g.p99, g.max_err, g.rms_err
+        ));
+    }
+    for c in &rep.ccm89 {
+        out_line(&format!(
+            "ORACLE_DUST_CCM89 band={} lam_um={:.3} a_av={:.4} ref={:.4} err={:.2e}",
+            c.band, c.lambda_um, c.a_over_av, c.ref_a_over_av, c.abs_err
+        ));
+    }
+    for p in &rep.pascucci {
+        out_line(&format!(
+            "ORACLE_DUST_PASCUCCI tau_mid={:.1} inc={:.1} tau_an={:.4} \
+             tau_g={:.4} rel_tau={:.4} t_an={:.4} t_mc={:.4} abs_t={:.4}",
+            p.tau_mid_v,
+            p.inclination_deg,
+            p.tau_analytic_v,
+            p.tau_grid_v,
+            p.rel_tau_err,
+            p.trans_analytic,
+            p.trans_mc,
+            p.abs_trans_err
+        ));
+    }
+    out_line(&format!(
+        "ORACLE_GALAXY_SUMMARY sod_ok={} sod_ord={:.3} sedov_ok={} \
+         grav_ok={} dust_ok={} status={}",
+        rep.sod_ok,
+        rep.sod_order_rho,
+        rep.sedov_ok,
+        rep.gravity_ok,
+        rep.dust_ok,
+        if rep.passed { "PASS" } else { "FAIL" }
+    ));
+    if let Some(dir) = &opts.out_dir {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut sod_csv = String::from(
+            "m_side,tiles_x_r,n_particles,steps,t_end,l1_rho,l2_rho,\
+             l1_pressure,l2_pressure,l1_vel,passed\n",
+        );
+        for s in &rep.sod {
+            let _ = writeln!(
+                sod_csv,
+                "{},{},{},{},{:.5},{:.6},{:.6},{:.6},{:.6},{:.6},{}",
+                s.m_side,
+                s.tiles_x_r,
+                s.n_particles,
+                s.steps,
+                s.t_end,
+                s.l1_rho,
+                s.l2_rho,
+                s.l1_pressure,
+                s.l2_pressure,
+                s.l1_vel,
+                s.passed
+            );
+        }
+        fs::write(dir.join("oracle_sod_convergence.csv"), sod_csv)
+            .map_err(|e| e.to_string())?;
+
+        let mut sed_csv = String::from(
+            "n_side,n_particles,r1_meas,r1_exact,r2_meas,r2_exact,exponent,\
+             rel_energy_err,l1_rho_profile,l2_rho_profile,l1_p_profile,passed\n",
+        );
+        for s in &rep.sedov {
+            let _ = writeln!(
+                sed_csv,
+                "{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6e},{:.6},{:.6},{:.6},{}",
+                s.n_side,
+                s.n_particles,
+                s.r1_meas,
+                s.r1_exact,
+                s.r2_meas,
+                s.r2_exact,
+                s.exponent,
+                s.rel_energy_err,
+                s.l1_rho_profile,
+                s.l2_rho_profile,
+                s.l1_p_profile,
+                s.passed
+            );
+        }
+        fs::write(dir.join("oracle_sedov_convergence.csv"), sed_csv)
+            .map_err(|e| e.to_string())?;
+
+        let mut g_csv =
+            String::from("solver,theta,n_particles,p50,p90,p95,p99,max_err,rms_err\n");
+        for g in &rep.gravity_cdf {
+            let _ = writeln!(
+                g_csv,
+                "{},{:.2},{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}",
+                g.solver,
+                g.theta,
+                g.n_particles,
+                g.p50,
+                g.p90,
+                g.p95,
+                g.p99,
+                g.max_err,
+                g.rms_err
+            );
+        }
+        fs::write(dir.join("oracle_gravity_cdf.csv"), g_csv)
+            .map_err(|e| e.to_string())?;
+
+        let mut d_csv = String::from(
+            "tau_mid_v,inclination_deg,tau_analytic_v,tau_grid_v,\
+             trans_analytic,trans_mc,rel_tau_err,abs_trans_err,hg_scat_flux\n",
+        );
+        for p in &rep.pascucci {
+            let _ = writeln!(
+                d_csv,
+                "{:.2},{:.2},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6e}",
+                p.tau_mid_v,
+                p.inclination_deg,
+                p.tau_analytic_v,
+                p.tau_grid_v,
+                p.trans_analytic,
+                p.trans_mc,
+                p.rel_tau_err,
+                p.abs_trans_err,
+                p.hg_scat_flux
+            );
+        }
+        fs::write(dir.join("oracle_dust_pascucci.csv"), d_csv)
+            .map_err(|e| e.to_string())?;
+    }
+    if !rep.passed {
+        return Err("galaxy quantitative oracle suite failed".into());
+    }
+    Ok(())
+}
+
 /// Binary entry point returning structured exit codes.
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -3541,6 +3727,7 @@ fn main() -> ExitCode {
         Mode::Bench => run_galaxy_bench_mode(&opts),
         Mode::Regrade => run_regrade_mode(&opts),
         Mode::HydroValidate => run_hydro_validate_mode(&opts),
+        Mode::VerifyOracles => run_verify_oracles_mode(&opts),
         Mode::Imax | Mode::MergerImax => run_imax_mode(&opts),
         Mode::Spiral
         | Mode::Merger

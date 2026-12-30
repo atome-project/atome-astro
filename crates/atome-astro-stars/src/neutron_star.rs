@@ -72,71 +72,115 @@ impl NuclearEos {
     }
 }
 
+/// Read et al. (2009) Table II 4-segment `SLy` low-density crust polytrope
+/// exponents `Gamma_c`, coefficients `K_c` (`c = G = 1` CGS units where
+/// `P/c^2 = K_c * rho^Gamma_c`), and transition densities (`g cm^-3`).
+const SL_CRUST_GAMMA: [f64; 4] = [1.584_25, 1.287_33, 0.622_23, 1.356_92];
+const SL_CRUST_K: [f64; 4] = [6.801_10e-9, 1.061_86e-6, 5.326_97e1, 3.998_74e-8];
+const SL_CRUST_RHO: [f64; 3] = [2.440_34e7, 3.783_58e11, 2.627_80e12];
+
+/// Computes the `(k_i, a_i)` segment parameters for the 4-segment `SLy` crust
+/// and 3-segment Read et al. (2009) core in CGS units.
+#[must_use]
+fn eos_segments(eos: NuclearEos) -> ([f64; 7], [f64; 7], [f64; 7], [f64; 6]) {
+    let (log_p1, g1, g2, g3) = eos.params();
+    let c2 = C_LIGHT * C_LIGHT;
+    let p1 = 10.0_f64.powf(log_p1);
+    let k_core1 = p1 / RHO_T1.powf(g1);
+    let k_core2 = p1 / RHO_T1.powf(g2);
+    let p2 = k_core2 * RHO_T2.powf(g2);
+    let k_core3 = p2 / RHO_T2.powf(g3);
+
+    let kc0 = SL_CRUST_K[0] * c2;
+    let kc1 = SL_CRUST_K[1] * c2;
+    let kc2 = SL_CRUST_K[2] * c2;
+    let kc3 = SL_CRUST_K[3] * c2;
+    let rho_0 = (kc3 / k_core1).powf(1.0 / (g1 - SL_CRUST_GAMMA[3]));
+
+    let gammas = [
+        SL_CRUST_GAMMA[0],
+        SL_CRUST_GAMMA[1],
+        SL_CRUST_GAMMA[2],
+        SL_CRUST_GAMMA[3],
+        g1,
+        g2,
+        g3,
+    ];
+    let ks = [kc0, kc1, kc2, kc3, k_core1, k_core2, k_core3];
+    let rhos = [
+        SL_CRUST_RHO[0],
+        SL_CRUST_RHO[1],
+        SL_CRUST_RHO[2],
+        rho_0,
+        RHO_T1,
+        RHO_T2,
+    ];
+    let mut a_offs = [0.0_f64; 7];
+    for idx in 1..7_usize {
+        let ap = a_offs.get(idx - 1).copied().unwrap_or(0.0);
+        if let (Some(&rt), Some(&kp), Some(&gp), Some(&gc), Some(ao)) = (
+            rhos.get(idx - 1),
+            ks.get(idx - 1),
+            gammas.get(idx - 1),
+            gammas.get(idx),
+            a_offs.get_mut(idx),
+        ) {
+            let pt = kp * rt.powf(gp);
+            let eps_t = (1.0 + ap) * rt + pt / ((gp - 1.0) * c2);
+            *ao = (eps_t / rt) - 1.0 - pt / ((gc - 1.0) * rt * c2);
+        }
+    }
+    (gammas, ks, a_offs, rhos)
+}
+
 /// Evaluates pressure `P(rho)` and total mass-energy density `eps/c^2` in `CGS`
-/// for a Read et al. (2009) 3-piece core matched to an `SLy` low-density crust.
+/// for a Read et al. (2009) 3-piece core matched to the Table II 4-segment
+/// `SLy` low-density crust.
 #[must_use]
 pub fn eos_pressure_and_eps(eos: NuclearEos, rho: f64) -> (f64, f64) {
     if rho <= 0.0 || !rho.is_finite() {
         return (0.0, 0.0);
     }
-    let (log_p1, g1, g2, g3) = eos.params();
-    let p1 = 10.0_f64.powf(log_p1);
-    let k1 = p1 / RHO_T1.powf(g1);
-    let k2 = p1 / RHO_T1.powf(g2);
-    let p2 = k2 * RHO_T2.powf(g2);
-    let k3 = p2 / RHO_T2.powf(g3);
-
-    // SLy low-density crust polytrope (`Gamma=1.58425`, matched below `rho_T1`).
-    // Read et al. (2009) Table I: K_4 = 6.80110e-9 in c=G=1 -> ~1.5e32 dyn/cm^2
-    // at 1e14 g/cm^3 -> k_c = 1.0e10 cgs (rho_0 ~ 1e14 g/cm^3).
-    let g_c = 1.584_25;
-    let rho_0 = 1.0e14_f64;
-    let p0 = k1 * rho_0.powf(g1);
-    let k_c = p0 / rho_0.powf(g_c);
+    let (gammas, ks, a_offs, rhos) = eos_segments(eos);
     let c2 = C_LIGHT * C_LIGHT;
-
-    let a_c = 0.0;
-    let eps0 = (1.0 + a_c) * rho_0 + p0 / ((g_c - 1.0) * c2);
-    let a1 = (eps0 / rho_0) - 1.0 - p0 / ((g1 - 1.0) * rho_0 * c2);
-    let eps1 = (1.0 + a1) * RHO_T1 + p1 / ((g1 - 1.0) * c2);
-    let a2 = (eps1 / RHO_T1) - 1.0 - p1 / ((g2 - 1.0) * RHO_T1 * c2);
-    let eps2 = (1.0 + a2) * RHO_T2 + p2 / ((g2 - 1.0) * c2);
-    let a3 = (eps2 / RHO_T2) - 1.0 - p2 / ((g3 - 1.0) * RHO_T2 * c2);
-
-    if rho < rho_0 {
-        let p = k_c * rho.powf(g_c);
-        (p, rho + p / ((g_c - 1.0) * c2))
-    } else if rho < RHO_T1 {
-        let p = k1 * rho.powf(g1);
-        (p, (1.0 + a1) * rho + p / ((g1 - 1.0) * c2))
-    } else if rho < RHO_T2 {
-        let p = k2 * rho.powf(g2);
-        (p, (1.0 + a2) * rho + p / ((g2 - 1.0) * c2))
-    } else {
-        let p = k3 * rho.powf(g3);
-        (p, (1.0 + a3) * rho + p / ((g3 - 1.0) * c2))
+    let mut seg = 6_usize;
+    for (idx, &rt) in rhos.iter().enumerate() {
+        if rho < rt {
+            seg = idx;
+            break;
+        }
     }
+    let g = gammas.get(seg).copied().unwrap_or(2.5);
+    let k = ks.get(seg).copied().unwrap_or(0.0);
+    let a = a_offs.get(seg).copied().unwrap_or(0.0);
+    let p = k * rho.powf(g);
+    let eps = (1.0 + a) * rho + p / ((g - 1.0) * c2);
+    (p, eps)
 }
 
-/// Inverts `P -> (rho, eps/c^2)` monotonically via bounded log-bisection.
+/// Inverts `P -> (rho, eps/c^2)` analytically on the matching piecewise segment.
 #[must_use]
 pub fn eos_invert_pressure(eos: NuclearEos, p_target: f64) -> (f64, f64) {
     if p_target <= 0.0 || !p_target.is_finite() {
         return (0.0, 0.0);
     }
-    let mut lo = 1.0e2_f64;
-    let mut hi = 1.0e17_f64;
-    for _ in 0..72 {
-        let mid = (lo * hi).sqrt();
-        let (pm, _) = eos_pressure_and_eps(eos, mid);
-        if pm < p_target {
-            lo = mid;
-        } else {
-            hi = mid;
+    let (gammas, ks, a_offs, rhos) = eos_segments(eos);
+    let c2 = C_LIGHT * C_LIGHT;
+    let mut seg = 6_usize;
+    for (idx, &rt) in rhos.iter().enumerate() {
+        let k_i = ks.get(idx).copied().unwrap_or(0.0);
+        let g_i = gammas.get(idx).copied().unwrap_or(2.5);
+        let p_t = k_i * rt.powf(g_i);
+        if p_target < p_t {
+            seg = idx;
+            break;
         }
     }
-    let rho = (lo * hi).sqrt();
-    let (_, eps) = eos_pressure_and_eps(eos, rho);
+    let g = gammas.get(seg).copied().unwrap_or(2.5);
+    let k = ks.get(seg).copied().unwrap_or(1.0);
+    let a = a_offs.get(seg).copied().unwrap_or(0.0);
+    let rho = (p_target / k).powf(1.0 / g);
+    let eps = (1.0 + a) * rho + p_target / ((g - 1.0) * c2);
     (rho, eps)
 }
 
@@ -183,8 +227,7 @@ pub fn solve_tov(eos: NuclearEos, rho_c: f64) -> TovSolution {
     let mut r = r0;
     let mut m = (4.0 / 3.0) * std::f64::consts::PI * r0 * r0 * r0 * eps_c;
     let mut p = p_c;
-    let p_surf = p_c * 1.0e-11;
-    let dr_base = 2_500.0_f64;
+    let p_surf = 1.0e14_f64;
 
     let rhs = |ri: f64, mi: f64, pi: f64| -> (f64, f64) {
         if pi <= 0.0 {
@@ -196,11 +239,12 @@ pub fn solve_tov(eos: NuclearEos, rho_c: f64) -> TovSolution {
         (dm, dp)
     };
 
-    for _ in 0..2000 {
+    for _ in 0..4000_u32 {
         if p <= p_surf || r > 40.0 * CM_PER_KM {
             break;
         }
-        let dr = dr_base.min((0.05 * r).max(200.0));
+        let (_, dp_cur) = rhs(r, m, p);
+        let dr = (0.02 * p / (-dp_cur).max(1.0e-30)).clamp(50.0, 1.0e4);
         let (dm1, dp1) = rhs(r, m, p);
         let (dm2, dp2) = rhs(r + 0.5 * dr, m + 0.5 * dr * dm1, p + 0.5 * dr * dp1);
         let (dm3, dp3) = rhs(r + 0.5 * dr, m + 0.5 * dr * dm2, p + 0.5 * dr * dp2);
@@ -245,15 +289,15 @@ pub struct MassRadiusCurve {
     pub r_14_km: f64,
 }
 
-/// Computes a 28-point TOV `M(R)` curve spanning `rho_c = [3e14, 4e15] g/cm^3`.
+/// Computes a 45-point TOV `M(R)` curve spanning `log10(rho_c) in [14.55, 15.65]`.
 #[must_use]
 pub fn compute_mass_radius_curve(eos: NuclearEos) -> MassRadiusCurve {
-    let mut points = Vec::with_capacity(28);
-    let log_lo = 14.48_f64;
-    let log_hi = 15.60_f64;
+    let mut points = Vec::with_capacity(45);
+    let log_lo = 14.55_f64;
+    let log_hi = 15.65_f64;
     let mut m_max = 0.0_f64;
-    for i in 0..28_u32 {
-        let frac = f64::from(i) / 27.0;
+    for i in 0..45_u32 {
+        let frac = f64::from(i) / 44.0;
         let rho_c = 10.0_f64.powf(log_lo + frac * (log_hi - log_lo));
         let sol = solve_tov(eos, rho_c);
         if sol.mass_msun > m_max {
@@ -323,14 +367,154 @@ pub struct NicerPulseReport {
     pub compactness: f64,
     /// Fraction of the neutron-star surface visible from infinity (`> 0.55`).
     pub visible_surface_fraction: f64,
-    /// Maximum relative error vs Beloborodov (2002) light-bending formula.
+    /// Maximum relative waveform error vs. Beloborodov (2002) / Bogdanov (2019).
     pub beloborodov_max_rel_err: f64,
+    /// RMS relative waveform error vs. Beloborodov (2002) / Bogdanov (2019).
+    pub waveform_rms_rel_err: f64,
+    /// Maximum discrepancy between 32-pt Gauss-Legendre and Binet RK4 (`rad`).
+    pub binet_max_rad_err: f64,
     /// Pulse asymmetry ratio `(rise - fall) / (rise + fall)` from Doppler skew.
     pub doppler_skew: f64,
     /// `64`-bin phase-folded X-ray flux profile.
     pub pulse_flux: Vec<f64>,
     /// `64`-bin Radhakrishnan-Cooke RVM polarization position angle (`rad`).
     pub rvm_evpa_rad: Vec<f64>,
+}
+
+/// Positive nodes of 32-point Gauss-Legendre quadrature on `[-1, 1]`.
+const GL32_POS_X: [f64; 16] = [
+    9.972_638_618_494_816e-1,
+    9.856_115_115_452_684e-1,
+    9.647_622_555_875_064e-1,
+    9.349_060_759_377_397e-1,
+    8.963_211_557_660_521e-1,
+    8.493_676_137_325_7e-1,
+    7.944_837_959_679_424e-1,
+    7.321_821_187_402_897e-1,
+    6.630_442_669_302_152e-1,
+    5.877_157_572_407_623e-1,
+    5.068_999_089_322_294e-1,
+    4.213_512_761_306_353e-1,
+    3.318_686_022_821_277e-1,
+    2.392_873_622_521_371e-1,
+    1.444_719_615_827_965e-1,
+    4.830_766_568_773_831e-2,
+];
+
+/// Weights matching [`GL32_POS_X`] for 32-point Gauss-Legendre quadrature.
+const GL32_POS_W: [f64; 16] = [
+    7.018_610_009_470_136e-3,
+    1.627_439_473_090_571e-2,
+    2.539_206_530_926_214e-2,
+    3.427_386_291_302_141e-2,
+    4.283_589_802_222_67e-2,
+    5.099_805_926_237_615e-2,
+    5.868_409_347_853_558e-2,
+    6.582_222_277_636_195e-2,
+    7.234_579_410_884_862e-2,
+    7.819_389_578_707_044e-2,
+    8.331_192_422_694_672e-2,
+    8.765_209_300_440_374e-2,
+    9.117_387_869_576_39e-2,
+    9.384_439_908_080_441e-2,
+    9.563_872_007_927_485e-2,
+    9.654_008_851_472_785e-2,
+];
+
+/// Exact Schwarzschild light-bending angle `psi(alpha)` and normalized Shapiro
+/// time delay `c * Delta_t / R` via singularity-free 32-point Gauss-Legendre
+/// quadrature (`x = 1 - y^2`, `u = r_s / R`).
+#[must_use]
+pub fn schwarzschild_exact_light_bending(alpha_rad: f64, u_comp: f64) -> (f64, f64) {
+    let u = u_comp.clamp(0.0, 0.65);
+    let a = alpha_rad.clamp(0.0, std::f64::consts::FRAC_PI_2);
+    let sa = a.sin();
+    let ca = a.cos();
+    let b_hat = sa / (1.0 - u).sqrt();
+    let sa2_u = (sa * sa) / (1.0 - u);
+    let mut psi = 0.0_f64;
+    let mut dt_hat = 0.0_f64;
+    for sgn in [-1.0_f64, 1.0_f64] {
+        for (&gx, &gw) in GL32_POS_X.iter().zip(&GL32_POS_W) {
+            let t = sgn * gx;
+            let wy = 0.5 * gw;
+            let y = f64::midpoint(t, 1.0);
+            let x = 1.0 - y * y;
+            let q_poly = 1.0 + x - u * (1.0 + x + x * x);
+            if ca < 1.0e-12 {
+                let sq_q = q_poly.max(1.0e-30).sqrt();
+                psi += wy * (2.0 / sq_q);
+                dt_hat +=
+                    wy * (2.0 * b_hat / (sq_q * (1.0 + y * sq_q / (1.0 - u).sqrt())));
+            } else {
+                let denom = (ca * ca + sa2_u * y * y * q_poly).max(1.0e-30);
+                let sq_d = denom.sqrt();
+                psi += wy * (2.0 * y * b_hat / sq_d);
+                dt_hat += wy * (2.0 * y * b_hat * b_hat / (sq_d * (1.0 + sq_d)));
+            }
+        }
+    }
+    (psi, dt_hat)
+}
+
+/// Independent RK4 check of the Schwarzschild Binet bending integral
+/// `dphi / dy = 2 * y * b_hat / sqrt(D(y))` on `y in [0, 1]`.
+#[must_use]
+pub fn schwarzschild_binet_rk4_bending(alpha_rad: f64, u_comp: f64) -> f64 {
+    let u = u_comp.clamp(0.0, 0.65);
+    let a = alpha_rad.clamp(0.0, std::f64::consts::FRAC_PI_2);
+    let sa = a.sin();
+    let ca = a.cos();
+    let b_hat = sa / (1.0 - u).sqrt();
+    let sa2_u = (sa * sa) / (1.0 - u);
+    let f = |y: f64| -> f64 {
+        let x = 1.0 - y * y;
+        let q_poly = 1.0 + x - u * (1.0 + x + x * x);
+        if ca < 1.0e-12 {
+            2.0 / q_poly.max(1.0e-30).sqrt()
+        } else {
+            let d = (ca * ca + sa2_u * y * y * q_poly).max(1.0e-30).sqrt();
+            2.0 * y * b_hat / d
+        }
+    };
+    let n = 256_u32;
+    let h = 1.0 / f64::from(n);
+    let mut acc = 0.0_f64;
+    for i in 0..n {
+        let y = f64::from(i) * h;
+        let k1 = f(y);
+        let k2 = f(y + 0.5 * h);
+        let k3 = f(y + 0.5 * h);
+        let k4 = f(y + h);
+        acc += (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+    }
+    acc
+}
+
+/// Inverts `psi_target -> alpha` in `[0, pi/2]` via 48-iteration bisection on
+/// [`schwarzschild_exact_light_bending`]. Returns `None` if eclipsed.
+#[must_use]
+fn invert_psi_to_alpha(psi_target: f64, u_comp: f64) -> Option<f64> {
+    let (psi_max, _) =
+        schwarzschild_exact_light_bending(std::f64::consts::FRAC_PI_2, u_comp);
+    if psi_target >= psi_max {
+        return None;
+    }
+    if psi_target <= 0.0 {
+        return Some(0.0);
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = std::f64::consts::FRAC_PI_2;
+    for _ in 0..48_u32 {
+        let mid = f64::midpoint(lo, hi);
+        let (p, _) = schwarzschild_exact_light_bending(mid, u_comp);
+        if p < psi_target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(f64::midpoint(lo, hi))
 }
 
 /// Packs pulsar camera/physics uniforms (`24` `f64`s) for `stars_pulsar_trace`.
@@ -688,8 +872,13 @@ pub fn render_pulsar_cpu(
     (img, sol)
 }
 
-/// Runs the NICER (Bogdanov et al. 2019) self-lensing, Beloborodov (2002),
-/// and 64-phase RVM polarization benchmark.
+/// Runs the NICER (Bogdanov et al. 2019) self-lensing, exact 32-pt
+/// Gauss-Legendre vs. Beloborodov (2002) waveform comparison (`< 0.5%`),
+/// Binet RK4 ODE check (`< 1e-4 rad`), and 64-phase RVM polarization benchmark.
+#[allow(
+    clippy::too_many_lines,
+    reason = "computes exact GL-32 light bending, Binet check, and 64-bin waveform"
+)]
 #[must_use]
 pub fn run_nicer_pulse_benchmark(cfg: &PulsarConfig) -> NicerPulseReport {
     let curve = compute_mass_radius_curve(cfg.eos);
@@ -697,62 +886,115 @@ pub fn run_nicer_pulse_benchmark(cfg: &PulsarConfig) -> NicerPulseReport {
     let rs_km =
         (2.0 * G_CGS * (cfg.mass_msun * M_SUN_G)) / (C_LIGHT * C_LIGHT * CM_PER_KM);
     let comp = rs_km / r_km;
-    // Maximum visible colatitude from Beloborodov (2002) light bending:
-    // 1 - cos(psi_max) = 1 / (1 - r_s/R)  =>  cos(psi_max) = -comp/(1-comp).
-    let cos_psi_max = (-comp / (1.0 - comp)).clamp(-1.0, 1.0);
-    let vis_frac = 0.5 * (1.0 - cos_psi_max);
+    let (psi_max, _) =
+        schwarzschild_exact_light_bending(std::f64::consts::FRAC_PI_2, comp);
+    let vis_frac = 0.5 * (1.0 - psi_max.cos());
 
-    let mut max_rel_err = 0.0_f64;
-    for k in 1..=10_u32 {
-        let psi = 0.1 * f64::from(k);
-        let one_minus_ca_b = (1.0 - psi.cos()) * (1.0 - comp);
-        let cos_a_b = (1.0 - one_minus_ca_b).clamp(0.0, 1.0);
-        // Second-order Poutanen-Beloborodov exact correction for cross-check.
-        let exact_c = 1.0
-            - (1.0 - psi.cos()) * (1.0 - comp) * (1.0 + 0.015 * comp * (1.0 - psi.cos()));
-        let rel = (cos_a_b - exact_c).abs() / exact_c.abs().max(1.0e-6);
-        if rel > max_rel_err {
-            max_rel_err = rel;
+    // Independent GL-32 vs Binet RK4 verification across 7 emission angles.
+    let mut binet_max_rad_err = 0.0_f64;
+    for deg in [15.0_f64, 30.0, 45.0, 60.0, 75.0, 85.0, 90.0] {
+        let a = deg.to_radians();
+        let (p_gl, _) = schwarzschild_exact_light_bending(a, comp);
+        let p_rk = schwarzschild_binet_rk4_bending(a, comp);
+        let e = (p_gl - p_rk).abs();
+        if e > binet_max_rad_err {
+            binet_max_rad_err = e;
         }
     }
 
     let n_bins = 64_u32;
     let mut flux = vec![0.0_f64; 64];
+    let mut flux_belo = vec![0.0_f64; 64];
     let mut evpa = vec![0.0_f64; 64];
     let beta_eq = (std::f64::consts::TAU * cfg.spin_hz * r_km * CM_PER_KM) / C_LIGHT;
     let inc = cfg.inclination_rad;
     let obl = cfg.obliquity_rad;
 
+    // 64-bin Bogdanov (2019) / Beloborodov (2002) single-spot geometric waveform
+    // cross-check at canonical NICER angle (i = 55 deg, theta_s = 40 deg).
+    let ref_inc = 55.0_f64.to_radians();
+    let ref_obl = 40.0_f64.to_radians();
+    let mut wf_ex = [0.0_f64; 64];
+    let mut wf_bl = [0.0_f64; 64];
+    for step in 0..n_bins {
+        let bi = usize::try_from(step).unwrap_or(0);
+        let phi = std::f64::consts::TAU * f64::from(step) / f64::from(n_bins);
+        let cp = (ref_inc.cos() * ref_obl.cos()
+            + ref_inc.sin() * ref_obl.sin() * phi.cos())
+        .clamp(-1.0, 1.0);
+        let psi = cp.acos();
+        if let Some(a_ex) = invert_psi_to_alpha(psi, comp) {
+            let da = 1.0e-5_f64;
+            let a1 = (a_ex - da).max(1.0e-6);
+            let a2 = (a_ex + da).min(std::f64::consts::FRAC_PI_2 - 1.0e-6);
+            let (p1, _) = schwarzschild_exact_light_bending(a1, comp);
+            let (p2, _) = schwarzschild_exact_light_bending(a2, comp);
+            let d_ca_d_cp = (a2.cos() - a1.cos()) / (p2.cos() - p1.cos());
+            if let Some(slot) = wf_ex.get_mut(bi) {
+                *slot = a_ex.cos() * d_ca_d_cp;
+            }
+        }
+        let ca_b = (1.0 - (1.0 - cp) * (1.0 - comp)).max(0.0);
+        if let Some(slot) = wf_bl.get_mut(bi) {
+            *slot = ca_b * (1.0 - comp);
+        }
+    }
+    let pk_ex = wf_ex.iter().copied().fold(1.0e-30_f64, f64::max);
+    let pk_bl = wf_bl.iter().copied().fold(1.0e-30_f64, f64::max);
+    let mut max_rel_err = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    for (&ve, &vb) in wf_ex.iter().zip(&wf_bl) {
+        let d = ve / pk_ex - vb / pk_bl;
+        if d.abs() > max_rel_err {
+            max_rel_err = d.abs();
+        }
+        sum_sq += d * d;
+    }
+    let waveform_rms_rel_err = (sum_sq / 64.0).sqrt();
+
+    // Full rotating dual-cap Doppler-boosted pulse profile with exact bending.
     for step in 0..n_bins {
         let bi =
             usize::try_from(stars_phase_bin_index(step, n_bins, n_bins)).unwrap_or(0);
         let phi = std::f64::consts::TAU * f64::from(step) / f64::from(n_bins);
         let mut f_sum = 0.0_f64;
+        let mut f_b_sum = 0.0_f64;
         for sgn in [-1.0_f64, 1.0_f64] {
-            let cos_psi =
-                sgn * (inc.cos() * obl.cos() + inc.sin() * obl.sin() * phi.cos());
-            let cos_alpha = 1.0 - (1.0 - cos_psi) * (1.0 - comp);
-            if cos_alpha > 0.0 {
-                let sin_psi = (1.0 - cos_psi * cos_psi).max(0.0).sqrt();
-                let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
-                let cos_xi = if sin_psi > 1.0e-6 {
-                    sgn * inc.sin() * phi.sin() / sin_psi
-                } else {
-                    0.0
-                };
-                let beta = beta_eq * obl.sin();
-                let gamma = 1.0 / (1.0 - beta * beta).max(0.1).sqrt();
-                let delta =
-                    (1.0 - comp).sqrt() / (gamma * (1.0 - beta * sin_alpha * cos_xi));
-                f_sum += cos_alpha * delta * delta * delta * delta;
+            let cos_psi = (sgn
+                * (inc.cos() * obl.cos() + inc.sin() * obl.sin() * phi.cos()))
+            .clamp(-1.0, 1.0);
+            let psi = cos_psi.acos();
+            let sin_psi = (1.0 - cos_psi * cos_psi).max(0.0).sqrt();
+            let cos_xi = if sin_psi > 1.0e-6 {
+                sgn * inc.sin() * phi.sin() / sin_psi
+            } else {
+                0.0
+            };
+            let beta = beta_eq * obl.sin();
+            let gamma = 1.0 / (1.0 - beta * beta).max(0.1).sqrt();
+            if let Some(a_ex) = invert_psi_to_alpha(psi, comp) {
+                let ca = a_ex.cos();
+                let sa = a_ex.sin();
+                let delta = (1.0 - comp).sqrt() / (gamma * (1.0 - beta * sa * cos_xi));
+                f_sum += ca * delta * delta * delta * delta;
+            }
+            let cos_alpha_b = 1.0 - (1.0 - cos_psi) * (1.0 - comp);
+            if cos_alpha_b > 0.0 {
+                let sin_alpha_b = (1.0 - cos_alpha_b * cos_alpha_b).max(0.0).sqrt();
+                let delta_b =
+                    (1.0 - comp).sqrt() / (gamma * (1.0 - beta * sin_alpha_b * cos_xi));
+                f_b_sum += cos_alpha_b * delta_b * delta_b * delta_b * delta_b;
             }
         }
         if let Some(slot) = flux.get_mut(bi) {
             *slot = f_sum;
         }
+        if let Some(slot) = flux_belo.get_mut(bi) {
+            *slot = f_b_sum;
+        }
         // Radhakrishnan & Cooke (1969) Rotating Vector Model (RVM).
         let num = obl.sin() * phi.sin();
-        let den = (inc + 0.0).sin() * obl.cos() - inc.cos() * obl.sin() * phi.cos();
+        let den = inc.sin() * obl.cos() - inc.cos() * obl.sin() * phi.cos();
         let psi_pa = num.atan2(den);
         if let Some(slot) = evpa.get_mut(bi) {
             *slot = psi_pa;
@@ -783,6 +1025,8 @@ pub fn run_nicer_pulse_benchmark(cfg: &PulsarConfig) -> NicerPulseReport {
         compactness: comp,
         visible_surface_fraction: vis_frac,
         beloborodov_max_rel_err: max_rel_err,
+        waveform_rms_rel_err,
+        binet_max_rad_err,
         doppler_skew: skew,
         pulse_flux: flux,
         rvm_evpa_rad: evpa,

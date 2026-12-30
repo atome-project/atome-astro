@@ -3256,6 +3256,218 @@ pub fn render_volrt_hdr(
     render_volrt_tile(grid, state, gas, cam, 0, cam.height, seed)
 }
 
+// - cardelli 1989 and pascucci 2004 dust rt oracle section                           - //
+
+/// Exact Cardelli, Clayton & Mathis (1989, `ApJ` 345, 245) extinction law
+/// `A(lambda) / A(V)` for wavelength `lambda_um` in micrometers (`0.125..=3.33`)
+/// and total-to-selective extinction ratio `r_v` (Milky Way canonical `3.1`).
+///
+/// Scope note: `volrt` models optical/NIR dust extinction and Henyey-Greenstein
+/// scattering; thermal MIR/FIR dust re-emission is outside `volrt`'s scope.
+#[must_use]
+pub fn cardelli_1989_a_lambda_over_av(lambda_um: f64, r_v: f64) -> f64 {
+    if !lambda_um.is_finite() || lambda_um <= 0.0 || !r_v.is_finite() || r_v <= 0.0 {
+        return 0.0;
+    }
+    let x = (1.0 / lambda_um).clamp(0.3, 8.0);
+    let (a, b) = if x < 1.1 {
+        let p = x.powf(1.61);
+        (0.574 * p, -0.527 * p)
+    } else if x <= 3.3 {
+        let y = x - 1.82;
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let y4 = y2 * y2;
+        let y5 = y4 * y;
+        let y6 = y3 * y3;
+        let y7 = y6 * y;
+        let a_v = 1.0 + 0.176_99 * y - 0.504_47 * y2 - 0.024_27 * y3
+            + 0.720_85 * y4
+            + 0.019_79 * y5
+            - 0.775_30 * y6
+            + 0.329_99 * y7;
+        let b_v =
+            1.413_38 * y + 2.283_05 * y2 + 1.072_33 * y3 - 5.384_34 * y4 - 0.622_51 * y5
+                + 5.302_60 * y6
+                - 2.090_02 * y7;
+        (a_v, b_v)
+    } else {
+        let (fa, fb) = if x >= 5.9 {
+            let xm = x - 5.9;
+            let xm2 = xm * xm;
+            let xm3 = xm2 * xm;
+            (
+                -0.044_73 * xm2 - 0.009_779 * xm3,
+                0.213_0 * xm2 + 0.120_7 * xm3,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let a_v = 1.752 - 0.316 * x - 0.104 / ((x - 4.67).powi(2) + 0.341) + fa;
+        let b_v = -3.090 + 1.825 * x + 1.206 / ((x - 4.62).powi(2) + 0.263) + fb;
+        (a_v, b_v)
+    };
+    (a + b / r_v).max(0.0)
+}
+
+/// One row of the Pascucci et al. (2004, A&A 417, 793) optical/NIR flared-disk
+/// extinction and Woodcock Monte Carlo transmission benchmark.
+#[derive(Debug, Clone, Copy)]
+pub struct PascucciPoint {
+    /// Target `V`-band equatorial midplane optical depth (`0.1, 1.0, 10.0`).
+    pub tau_mid_v: f64,
+    /// Inclination angle from disk pole in degrees (`12.5, 42.5, 77.5`).
+    pub inclination_deg: f64,
+    /// Exact analytic chord optical depth at `V`-band (`0.551 um`).
+    pub tau_analytic_v: f64,
+    /// Voxel-grid marched chord optical depth at `V`-band.
+    pub tau_grid_v: f64,
+    /// Analytic Beer-Lambert transmission `exp(-tau_analytic_v)`.
+    pub trans_analytic: f64,
+    /// Deterministic Woodcock MC transmission fraction over `N_rays`.
+    pub trans_mc: f64,
+    /// Relative optical-depth error `|tau_grid - tau_an| / max(tau_an, 1e-3)`.
+    pub rel_tau_err: f64,
+    /// Absolute transmission residual `|trans_mc - trans_analytic|`.
+    pub abs_trans_err: f64,
+    /// Henyey-Greenstein scattered-flux proxy (`omega * (1 - exp(-tau))`).
+    pub hg_scat_flux: f64,
+}
+
+/// Runs the Pascucci et al. (2004) optical/NIR flared-disk dust RT benchmark
+/// across `tau_mid in {0.1, 1.0, 10.0}` and `i in {12.5, 42.5, 77.5}` deg.
+///
+/// Explicitly validates optical/NIR extinction and Henyey-Greenstein
+/// scattering only (thermal MIR/FIR dust re-emission is outside `volrt` scope).
+///
+/// # Errors
+///
+/// Returns [`McError`] if grid allocation or Woodcock tracking fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "evaluates 3x3 Pascucci flared-disk grid with analytic and MC chords"
+)]
+pub fn run_pascucci_2004_dust_benchmark() -> Result<Vec<PascucciPoint>, McError> {
+    let r_in = 0.75_f64;
+    let r_out = 10.0_f64;
+    let r_d = 5.0_f64;
+    let h_d = 1.25_f64;
+    let half = [10.5_f64, 10.5_f64, 5.5_f64];
+    let dims = [64_usize, 64_usize, 32_usize];
+
+    let profile = |x: f64, y: f64, z: f64| -> f64 {
+        let r = x.hypot(y);
+        if r < r_in || r > r_out {
+            return 0.0;
+        }
+        let h_r = h_d * (r / r_d).powf(1.125);
+        let z_h = z / h_r;
+        (r / r_d).powi(-1) * (-0.5 * z_h * z_h).exp()
+    };
+
+    // Analytic column integral along unit ray from origin (r_in -> r_out).
+    let integrate_ray = |dir: [f64; 3], scale: f64| -> f64 {
+        let n_s = 2000_u32;
+        let t_lo = r_in;
+        let t_hi = r_out / dir[0].hypot(dir[1]).max(1.0e-6);
+        let t_max = t_hi.min(18.0);
+        let dt = (t_max - t_lo) / f64::from(n_s);
+        let mut sum = 0.0_f64;
+        for k in 0..n_s {
+            let t = t_lo + (f64::from(k) + 0.5) * dt;
+            sum += profile(t * dir[0], t * dir[1], t * dir[2]);
+        }
+        scale * sum * dt
+    };
+    let unit_mid_tau = integrate_ray([1.0, 0.0, 0.0], 1.0).max(1.0e-12);
+
+    let tau_mids = [0.1_f64, 1.0_f64, 10.0_f64];
+    let incs_deg = [12.5_f64, 42.5_f64, 77.5_f64];
+    let mut rows = Vec::with_capacity(tau_mids.len() * incs_deg.len());
+
+    // Precompute normalized flared-disk density template once for all 3 tau_mid values.
+    let mut base_grid = VoxelGrid::zeros(dims, [0.0; 3], half)?;
+    for iz in 0..dims[2] {
+        for iy in 0..dims[1] {
+            for ix in 0..dims[0] {
+                if let Some(flat) = base_grid.voxel_to_flat([ix, iy, iz]) {
+                    let p = base_grid.voxel_center([ix, iy, iz]);
+                    let d = profile(p[0], p[1], p[2]);
+                    base_grid.set_flat(flat, d, [0.0; 3]);
+                }
+            }
+        }
+    }
+
+    for &tau_mid in &tau_mids {
+        let scale = tau_mid / unit_mid_tau;
+        let mut grid = VoxelGrid::zeros(dims, [0.0; 3], half)?;
+        for flat in 0..grid.len() {
+            let (k_base, _) = base_grid.sample_flat(flat);
+            grid.set_flat(flat, k_base * scale, [0.0; 3]);
+        }
+        compute_voxel_majorants(&mut grid);
+
+        for &inc_deg in &incs_deg {
+            let inc = inc_deg.to_radians();
+            let dir = [inc.sin(), 0.0, inc.cos()];
+            let tau_an = integrate_ray(dir, scale);
+            // Voxel-marched optical depth from origin along dir.
+            let mut tau_g = 0.0_f64;
+            let n_m = 512_u32;
+            let t_end = 12.0_f64;
+            let ds = (t_end - r_in) / f64::from(n_m);
+            for k in 0..n_m {
+                let t = r_in + (f64::from(k) + 0.5) * ds;
+                let pos = [t * dir[0], t * dir[1], t * dir[2]];
+                if let Some(v) = grid.world_to_voxel(pos)
+                    && let Some(flat) = grid.voxel_to_flat(v)
+                {
+                    let (kap, _) = grid.sample_flat(flat);
+                    tau_g += kap * ds;
+                }
+            }
+            let trans_an = beer_lambert(tau_an);
+            // Deterministic Woodcock MC transmission along green (G = 1.0) channel.
+            let n_rays = 2_048_u32;
+            let mut trans_sum = 0.0_f64;
+            let mut rng = SplitMix64::from_state(
+                0xFA5C_0001_u64
+                    ^ ((tau_mid * 100.0).to_bits())
+                    ^ ((inc_deg * 10.0).to_bits()),
+            );
+            let origin = [r_in * dir[0], r_in * dir[1], r_in * dir[2]];
+            for _ in 0..n_rays {
+                let tr = woodcock_track_grid(&grid, origin, dir, t_end, &mut rng, false)?;
+                trans_sum += tr.transmittance[1];
+            }
+            let trans_mc = trans_sum / f64::from(n_rays);
+            let rel_tau_err = (tau_g - tau_an).abs() / tau_an.max(1.0e-3);
+            let abs_trans_err = (trans_mc - trans_an).abs();
+            // Single-scattering Henyey-Greenstein forward-scattered flux proxy.
+            let hg_cos = inc.sin();
+            let g2 = HG_G_DUST * HG_G_DUST;
+            let hg_p = (1.0 - g2)
+                / (4.0
+                    * std::f64::consts::PI
+                    * (1.0 + g2 - 2.0 * HG_G_DUST * hg_cos).powf(1.5));
+            let hg_scat_flux = DUST_ALBEDO * (1.0 - trans_an) * hg_p;
+            rows.push(PascucciPoint {
+                tau_mid_v: tau_mid,
+                inclination_deg: inc_deg,
+                tau_analytic_v: tau_an,
+                tau_grid_v: tau_g,
+                trans_analytic: trans_an,
+                trans_mc,
+                rel_tau_err,
+                abs_trans_err,
+                hg_scat_flux,
+            });
+        }
+    }
+    Ok(rows)
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]

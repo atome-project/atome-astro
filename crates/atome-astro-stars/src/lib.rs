@@ -29,6 +29,7 @@ pub mod cram;
 pub mod geometry;
 pub mod gpu;
 pub mod neutron_star;
+pub mod oracles;
 pub mod stellar;
 pub mod supernova;
 pub mod tde;

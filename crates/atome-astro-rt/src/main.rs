@@ -91,6 +91,7 @@ enum Mode {
     KerrPol,
     KerrPolParity,
     KerrPolEhtBench,
+    VerifyOracles,
     Bench,
 }
 
@@ -232,6 +233,7 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "kerr-pol" => Mode::KerrPol,
                 "kerr-pol-parity" => Mode::KerrPolParity,
                 "kerr-pol-eht-bench" => Mode::KerrPolEhtBench,
+                "verify-oracles" => Mode::VerifyOracles,
                 "bench" => Mode::Bench,
                 _ => return Err(format!("unknown mode '{val}'")),
             };
@@ -516,7 +518,8 @@ fn print_usage() {
     println!(
         "usage: atome-astro [--mode hero|imax|orbit|convergence|parity|\
          kerr|kerr-imax|kerr-orbit|kerr-live|kerr-convergence|kerr-parity|\
-         kerr-grmhd|kerr-pol|kerr-pol-parity|bench] [--width N] [--height N]"
+         kerr-grmhd|kerr-pol|kerr-pol-parity|kerr-pol-eht-bench|\
+         verify-oracles|bench] [--width N] [--height N]"
     );
     println!(
         "                   [--spp N] [--frames N] [--max-steps N] \
@@ -927,6 +930,7 @@ fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
         | Mode::KerrParity
         | Mode::KerrPolParity
         | Mode::KerrPolEhtBench
+        | Mode::VerifyOracles
         | Mode::Bench => ToneMapMode::AcesFilmic,
     })
 }
@@ -2383,16 +2387,28 @@ fn run_kerr_pol_eht_bench(
         atome_astro_rt::pol::run_eht_gold_2020_benchmark(spin, size, gpu_map.as_ref())
             .map_err(|e| e.to_string())?;
     for f in &rep.freqs {
+        let w_d = if f.ring_diameter_m > 0.0 {
+            f.ring_width_m / f.ring_diameter_m
+        } else {
+            0.0
+        };
+        let b2_mag = f.beta2.0.hypot(f.beta2.1);
+        let b2_arg = f.beta2.1.atan2(f.beta2.0);
         println!(
             "EHT_GOLD freq={:.0}GHz flux={:.4e} m_lin={:.5} v_circ={:.5} \
-             beta2=({:.4},{:.4}) d_ring={:.2}M max_viol={:.2e}",
+             beta2=({:.4},{:.4}) |b2|={:.4} arg={:.4} d_ring={:.2}M \
+             w_ring={:.2}M w/d={:.3} max_viol={:.2e}",
             f.freq_ghz,
             f.total_flux,
             f.m_lin,
             f.v_circ,
             f.beta2.0,
             f.beta2.1,
+            b2_mag,
+            b2_arg,
             f.ring_diameter_m,
+            f.ring_width_m,
+            w_d,
             f.max_phys_violation
         );
     }
@@ -2411,39 +2427,164 @@ fn run_kerr_pol_eht_bench(
         let gpu_json = rep
             .gpu_max_abs_diff
             .map_or_else(|| "null".to_owned(), |d| format!("{d:.6e}"));
+        let fmt_f = |f: &atome_astro_rt::pol::EhtFreqSummary| -> String {
+            let wd = if f.ring_diameter_m > 0.0 {
+                f.ring_width_m / f.ring_diameter_m
+            } else {
+                0.0
+            };
+            format!(
+                "{{\"freq_ghz\":{:.0},\"flux\":{:.6e},\"m_lin\":{:.6},\
+                 \"v_circ\":{:.6},\"d_ring_m\":{:.3},\"ring_width_m\":{:.3},\
+                 \"width_to_diameter\":{:.4},\"beta2_re\":{:.6},\
+                 \"beta2_im\":{:.6},\"beta2_mag\":{:.6},\
+                 \"beta2_arg_rad\":{:.6}}}",
+                f.freq_ghz,
+                f.total_flux,
+                f.m_lin,
+                f.v_circ,
+                f.ring_diameter_m,
+                f.ring_width_m,
+                wd,
+                f.beta2.0,
+                f.beta2.1,
+                f.beta2.0.hypot(f.beta2.1),
+                f.beta2.1.atan2(f.beta2.0),
+            )
+        };
         let json = format!(
-            "{{\n  \"spin\": {:.4},\n  \"size\": {},\n  \"pw_max_rel_drift\": {:.6e},\n  \
-             \"faraday_max_err\": {:.6e},\n  \"gpu_max_abs_diff\": {gpu_json},\n  \
-             \"passed\": {},\n  \"freqs\": [\n    \
-             {{\"freq_ghz\":86,\"flux\":{:.6e},\"m_lin\":{:.6},\"v_circ\":{:.6},\
-             \"d_ring_m\":{:.3}}},\n    \
-             {{\"freq_ghz\":230,\"flux\":{:.6e},\"m_lin\":{:.6},\"v_circ\":{:.6},\
-             \"d_ring_m\":{:.3}}},\n    \
-             {{\"freq_ghz\":345,\"flux\":{:.6e},\"m_lin\":{:.6},\"v_circ\":{:.6},\
-             \"d_ring_m\":{:.3}}}\n  ]\n}}\n",
+            "{{\n  \"spin\": {:.4},\n  \"size\": {},\n  \
+             \"pw_max_rel_drift\": {:.6e},\n  \"faraday_max_err\": {:.6e},\n  \
+             \"gpu_max_abs_diff\": {gpu_json},\n  \"passed\": {},\n  \
+             \"freqs\": [\n    {},\n    {},\n    {}\n  ]\n}}\n",
             rep.spin,
             rep.size,
             rep.pw_max_rel_drift,
             rep.faraday_max_err,
             rep.passed,
-            rep.freqs[0].total_flux,
-            rep.freqs[0].m_lin,
-            rep.freqs[0].v_circ,
-            rep.freqs[0].ring_diameter_m,
-            rep.freqs[1].total_flux,
-            rep.freqs[1].m_lin,
-            rep.freqs[1].v_circ,
-            rep.freqs[1].ring_diameter_m,
-            rep.freqs[2].total_flux,
-            rep.freqs[2].m_lin,
-            rep.freqs[2].v_circ,
-            rep.freqs[2].ring_diameter_m,
+            fmt_f(&rep.freqs[0]),
+            fmt_f(&rep.freqs[1]),
+            fmt_f(&rep.freqs[2]),
         );
         fs::write(dir.join("eht_gold_2020_bench.json"), json)
             .map_err(|e| e.to_string())?;
     }
     if !rep.passed {
         return Err("EHT Gold (2020) polarized cross-benchmark failed".into());
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::too_many_lines,
+    reason = "CLI binary prints and writes black-hole external oracle summary"
+)]
+fn run_verify_oracles(opts: &CliOptions) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let size = if opts.width_set {
+        opts.width.max(32)
+    } else {
+        48
+    };
+    let rep = atome_astro_rt::oracles::run_black_hole_oracles(size)
+        .map_err(|e| e.to_string())?;
+    for s in &rep.bardeen {
+        println!(
+            "ORACLE_BARDEEN spin={:.3} angles={} max_rel_err={:.3e} \
+             rms_rel_err={:.3e} alpha_left={:.4} alpha_right={:.4} status={}",
+            s.spin,
+            s.n_angles,
+            s.max_rel_err,
+            s.rms_rel_err,
+            s.alpha_left_m,
+            s.alpha_right_m,
+            if s.passed { "PASS" } else { "FAIL" }
+        );
+    }
+    let eht = &rep.eht_gold;
+    for f in &eht.freqs {
+        let wd = if f.ring_diameter_m > 0.0 {
+            f.ring_width_m / f.ring_diameter_m
+        } else {
+            0.0
+        };
+        println!(
+            "ORACLE_EHT_GOLD freq={:.0}GHz flux={:.4e} m_lin={:.5} v_circ={:.5} \
+             beta2_mag={:.4} d_ring={:.3}M w_ring={:.3}M w/d={:.3} \
+             max_viol={:.2e}",
+            f.freq_ghz,
+            f.total_flux,
+            f.m_lin,
+            f.v_circ,
+            f.beta2.0.hypot(f.beta2.1),
+            f.ring_diameter_m,
+            f.ring_width_m,
+            wd,
+            f.max_phys_violation
+        );
+    }
+    println!(
+        "ORACLE_BH_SUMMARY bardeen_ok={} eht_ok={} pw_drift={:.3e} \
+         faraday_err={:.3e} status={}",
+        rep.bardeen.iter().all(|s| s.passed),
+        eht.passed,
+        eht.pw_max_rel_drift,
+        eht.faraday_max_err,
+        if rep.passed { "PASS" } else { "FAIL" }
+    );
+    if let Some(dir) = &opts.out_dir {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut csv = String::from(
+            "spin,n_angles,max_rel_err,rms_rel_err,alpha_left_m,alpha_right_m,passed\n",
+        );
+        for s in &rep.bardeen {
+            let _ = writeln!(
+                csv,
+                "{:.3},{},{:.6e},{:.6e},{:.6},{:.6},{}",
+                s.spin,
+                s.n_angles,
+                s.max_rel_err,
+                s.rms_rel_err,
+                s.alpha_left_m,
+                s.alpha_right_m,
+                s.passed
+            );
+        }
+        fs::write(dir.join("oracle_bardeen_shadow.csv"), csv)
+            .map_err(|e| e.to_string())?;
+        let mut eht_csv = String::from(
+            "freq_ghz,flux,m_lin,v_circ,d_ring_m,ring_width_m,width_to_diameter,\
+             beta2_re,beta2_im,beta2_mag,beta2_arg_rad,max_phys_violation\n",
+        );
+        for f in &eht.freqs {
+            let wd = if f.ring_diameter_m > 0.0 {
+                f.ring_width_m / f.ring_diameter_m
+            } else {
+                0.0
+            };
+            let _ = writeln!(
+                eht_csv,
+                "{:.0},{:.6e},{:.6},{:.6},{:.4},{:.4},{:.4},{:.6},{:.6},{:.6},\
+                 {:.6},{:.3e}",
+                f.freq_ghz,
+                f.total_flux,
+                f.m_lin,
+                f.v_circ,
+                f.ring_diameter_m,
+                f.ring_width_m,
+                wd,
+                f.beta2.0,
+                f.beta2.1,
+                f.beta2.0.hypot(f.beta2.1),
+                f.beta2.1.atan2(f.beta2.0),
+                f.max_phys_violation
+            );
+        }
+        fs::write(dir.join("oracle_eht_gold.csv"), eht_csv).map_err(|e| e.to_string())?;
+    }
+    if !rep.passed {
+        return Err("black-hole quantitative oracle suite failed".into());
     }
     Ok(())
 }
@@ -3091,6 +3232,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Mode::KerrPolEhtBench => run_kerr_pol_eht_bench(&opts, gpu_ctx.as_mut()),
+        Mode::VerifyOracles => run_verify_oracles(&opts),
         Mode::Bench => run_bh_bench(&opts, &medium, gpu_ctx.as_mut()),
     };
     match res {

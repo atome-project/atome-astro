@@ -63,6 +63,7 @@ sha2 = "0.10"
 # - facade dependencies section                                                      - #
 
 [dependencies]
+atome-mc-kernel.workspace = true
 atome-astro-kernel.workspace = true
 atome-astro-rt.workspace = true
 atome-astro-galaxy.workspace = true

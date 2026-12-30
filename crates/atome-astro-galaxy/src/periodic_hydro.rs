@@ -345,17 +345,21 @@ pub fn periodic_lbvh_gather_density_at_h(
 
 /// Exact 1D Riemann solution for the Sod shock tube (`gamma = 1.4`).
 ///
-/// Returns `(rho, P)` at position `x` and time `t` for the canonical Sod
+/// Returns `(rho, P, vx)` at position `x` and time `t` for the canonical Sod
 /// initial conditions (`rho_L=1, P_L=1, rho_R=0.125, P_R=0.1`, `u=0`).
 /// Uses Newton-Raphson for the star-region pressure `p_star`.
 #[must_use]
-pub fn sod_exact_riemann(x: f64, t: f64) -> (f64, f64) {
+pub fn sod_exact_riemann_full(x: f64, t: f64) -> (f64, f64, f64) {
     let gamma = 1.4_f64;
     let (rho_l, p_l, u_l) = (1.0_f64, 1.0_f64, 0.0_f64);
     let (rho_r, p_r, u_r) = (0.125_f64, 0.1_f64, 0.0_f64);
 
     if t <= 0.0 {
-        return if x < 0.0 { (rho_l, p_l) } else { (rho_r, p_r) };
+        return if x < 0.0 {
+            (rho_l, p_l, u_l)
+        } else {
+            (rho_r, p_r, u_r)
+        };
     }
 
     let c_l = (gamma * p_l / rho_l).sqrt();
@@ -402,24 +406,32 @@ pub fn sod_exact_riemann(x: f64, t: f64) -> (f64, f64) {
         let c_ml = c_l * ((p_star / p_l).ln() * g1).exp();
         let s_tl = u_star - c_ml;
         if s <= s_hl {
-            (rho_l, p_l)
+            (rho_l, p_l, u_l)
         } else if s >= s_tl {
-            (rho_l * ((p_star / p_l).ln() / gamma).exp(), p_star)
+            (rho_l * ((p_star / p_l).ln() / gamma).exp(), p_star, u_star)
         } else {
             let fac = g5 + (g6 / c_l) * (u_l - s);
             let rho = rho_l * (fac.ln() * g4).exp();
             let p = p_l * (fac.ln() * g3).exp();
-            (rho, p)
+            let u = g5 * (c_l + 0.5 * (gamma - 1.0) * u_l + s);
+            (rho, p, u)
         }
     } else {
         let s_r = u_r + c_r * (g2 * p_star / p_r + g1).sqrt();
         if s >= s_r {
-            (rho_r, p_r)
+            (rho_r, p_r, u_r)
         } else {
             let pr = p_star / p_r;
-            (rho_r * (pr + g6) / (g6 * pr + 1.0), p_star)
+            (rho_r * (pr + g6) / (g6 * pr + 1.0), p_star, u_star)
         }
     }
+}
+
+/// Exact 1D Riemann solution `(rho, P)` for the Sod shock tube (`gamma = 1.4`).
+#[must_use]
+pub fn sod_exact_riemann(x: f64, t: f64) -> (f64, f64) {
+    let (rho, p, _) = sod_exact_riemann_full(x, t);
+    (rho, p)
 }
 
 /// Sedov-Taylor self-similar shock radius for a point blast.
@@ -435,6 +447,67 @@ pub fn sedov_taylor_radius(t: f64, energy: f64, rho0: f64, gamma: f64) -> f64 {
         1.15_f64
     };
     beta * (energy * t * t / rho0).powf(0.2)
+}
+
+/// Exact 3D `gamma = 5/3` Sedov-Taylor self-similar profile `(rho, P, v_r)`
+/// at normalized radius `xi = r / R_s(t)` (Landau & Lifshitz §106;
+/// Kamm & Timmes 2007).
+#[must_use]
+pub fn sedov_taylor_exact_profile(
+    xi: f64,
+    t: f64,
+    energy: f64,
+    rho0: f64,
+) -> (f64, f64, f64) {
+    let g = 5.0 / 3.0;
+    let t_pos = t.max(1.0e-12);
+    let r_s = sedov_taylor_radius(t_pos, energy, rho0, g);
+    let u_s = 0.4 * r_s / t_pos;
+    let rho_2 = 4.0 * rho0;
+    let p_2 = 0.75 * rho0 * u_s * u_s;
+    let v_2 = 0.75 * u_s;
+    if xi >= 1.0 {
+        return (rho0, 0.0, 0.0);
+    }
+    if xi <= 1.0e-6 {
+        return (0.0, 0.306_198 * p_2, 0.0);
+    }
+    let al_1 =
+        (13.0 * g * g - 7.0 * g + 12.0) / (5.0 * (3.0 * g - 1.0) * (2.0 * g + 1.0));
+    let al_2 = (g - 1.0) / (2.0 * g + 1.0);
+    let al_3 = 3.0 / (2.0 * g + 1.0);
+    let al_4 = 5.0 * al_1 / (2.0 - g);
+    let al_5 = 2.0 / (2.0 - g);
+    let v0 = 1.0 / g;
+    let v2 = 2.0 / (g + 1.0);
+
+    let eval_at = |v: f64| -> (f64, f64, f64, f64) {
+        let x1 = f64::midpoint(g, 1.0) * v;
+        let x2 = ((g + 1.0) / (g - 1.0)) * (g * v - 1.0);
+        let x3 = ((g + 1.0) / (7.0 - g)) * (5.0 - (3.0 * g - 1.0) * v);
+        let x4 = ((g + 1.0) / (g - 1.0)) * (1.0 - v);
+        (x1, x2.max(1.0e-30), x3.max(1.0e-30), x4.max(1.0e-30))
+    };
+
+    let mut lo = v0 + 1.0e-15;
+    let mut hi = v2;
+    for _ in 0..72_u32 {
+        let mid = f64::midpoint(lo, hi);
+        let (x1, x2, x3, _) = eval_at(mid);
+        let xi_m = x1.powf(-0.4) * x2.powf(al_2) * x3.powf(-al_1);
+        if xi_m < xi {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let v_sol = f64::midpoint(lo, hi);
+    let (x1, x2, x3, x4) = eval_at(v_sol);
+    let xi_sol = x1.powf(-0.4) * x2.powf(al_2) * x3.powf(-al_1);
+    let rho_r = x2.powf(al_3) * x3.powf(al_4) * x4.powf(-al_5);
+    let p_r = rho_r * xi_sol * xi_sol * x1 * x1 * x4 / x2;
+    let v_r = (v_sol * xi_sol / v2) * v_2;
+    (rho_2 * rho_r, p_2 * p_r, v_r)
 }
 
 // - non-cubic periodic box and evolution section                                     - //
@@ -486,6 +559,62 @@ impl PeriodicBox {
         let dz = periodic_interval_dist(pz, min_z, max_z, self.lz);
         dx * dx + dy * dy + dz * dz
     }
+}
+
+/// Detailed resolution-point summary for the 3D Sod shock tube convergence sweep.
+#[derive(Debug, Clone, Copy)]
+pub struct SodResolutionPoint {
+    /// Glass cube side length (`m_side`).
+    pub m_side: u32,
+    /// Number of tiles across the right half-domain.
+    pub tiles_x_r: u32,
+    /// Total particle count.
+    pub n_particles: usize,
+    /// Number of integration steps executed.
+    pub steps: u32,
+    /// Evolution end time.
+    pub t_end: f64,
+    /// Weighted `L1` relative density error.
+    pub l1_rho: f64,
+    /// Weighted `L2` relative density error.
+    pub l2_rho: f64,
+    /// Weighted `L1` relative pressure error.
+    pub l1_pressure: f64,
+    /// Weighted `L2` relative pressure error.
+    pub l2_pressure: f64,
+    /// Weighted `L1` velocity error (`vx`).
+    pub l1_vel: f64,
+    /// `true` when both `l1_rho < 0.025` and `l1_pressure < 0.025`.
+    pub passed: bool,
+}
+
+/// Detailed resolution-point summary for the 3D Sedov-Taylor convergence sweep.
+#[derive(Debug, Clone, Copy)]
+pub struct SedovResolutionPoint {
+    /// Lattice side length (`n_side`).
+    pub n_side: u32,
+    /// Number of particles (`n_side^3`).
+    pub n_particles: usize,
+    /// Measured shock radius at `t1`.
+    pub r1_meas: f64,
+    /// Exact Sedov-Taylor radius at `t1`.
+    pub r1_exact: f64,
+    /// Measured shock radius at `t2`.
+    pub r2_meas: f64,
+    /// Exact Sedov-Taylor radius at `t2`.
+    pub r2_exact: f64,
+    /// Measured power-law exponent `ln(r2/r1) / ln(t2/t1)`.
+    pub exponent: f64,
+    /// Relative total-energy conservation error.
+    pub rel_energy_err: f64,
+    /// Radial-bin `L1` relative density profile error vs exact Sedov-Taylor.
+    pub l1_rho_profile: f64,
+    /// Radial-bin `L2` relative density profile error vs exact Sedov-Taylor.
+    pub l2_rho_profile: f64,
+    /// Radial-bin `L1` relative pressure profile error vs exact Sedov-Taylor.
+    pub l1_p_profile: f64,
+    /// `true` when both radii and exponent are within `3%`.
+    pub passed: bool,
 }
 
 /// Summary of the periodic-box 3D Sod shock tube gate.
@@ -1094,19 +1223,21 @@ fn make_periodic_glass_cube(m_side: u32) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (gx, gy, gz)
 }
 
-/// Runs the periodic-box 3D Sod shock tube validation gate (`L1 < 2.5%`)
-/// using a relaxed 3D glass IC and Springel-Hernquist (2002) `grad_h` SPH.
+/// Runs the periodic-box 3D Sod shock tube at parameterized resolution
+/// `(m_side, tiles_x_r)` and computes weighted `L1`/`L2` errors for density,
+/// pressure, and velocity against the exact Riemann solution.
 #[allow(
     clippy::too_many_lines,
-    reason = "sets up relaxed 3D glass Sod IC, evolves SH02 KDK, measures L1 error"
+    clippy::cognitive_complexity,
+    reason = "sets up relaxed 3D glass Sod IC, evolves SH02 KDK, measures L1/L2"
 )]
 #[must_use]
-pub fn run_periodic_sod_3d_gate() -> SodGateReport {
-    let m_side = 6_u32;
-    let tiles_x_r = 12_u32;
-    let (gx, gy, gz) = make_periodic_glass_cube(m_side);
+pub fn run_periodic_sod_3d_at_res(m_side: u32, tiles_x_r: u32) -> SodResolutionPoint {
+    let m_s = m_side.max(2);
+    let txr = tiles_x_r.max(2);
+    let (gx, gy, gz) = make_periodic_glass_cube(m_s);
     let ng = gx.len();
-    let tile_r = 1.0 / f64::from(tiles_x_r);
+    let tile_r = 1.0 / f64::from(txr);
     let tile_l = 0.5 * tile_r;
     let pbox = PeriodicBox {
         lx: 2.0,
@@ -1123,14 +1254,14 @@ pub fn run_periodic_sod_3d_gate() -> SodGateReport {
         h_min: 0.001,
         ..SphParams::default()
     };
-    let dx_l = tile_l / f64::from(m_side);
+    let dx_l = tile_l / f64::from(m_s);
     let m_part = dx_l * dx_l * dx_l;
 
-    let mut x = Vec::with_capacity(ng * usize::try_from(tiles_x_r).unwrap_or(1) * 9);
+    let mut x = Vec::with_capacity(ng * usize::try_from(txr).unwrap_or(1) * 9);
     let mut y = Vec::with_capacity(x.capacity());
     let mut z = Vec::with_capacity(x.capacity());
     let mut u0 = Vec::with_capacity(x.capacity());
-    for tx in 0..(2 * tiles_x_r) {
+    for tx in 0..(2 * txr) {
         for ty in 0..2_u32 {
             for tz in 0..2_u32 {
                 for k in 0..ng {
@@ -1153,7 +1284,7 @@ pub fn run_periodic_sod_3d_gate() -> SodGateReport {
             }
         }
     }
-    for tx in 0..tiles_x_r {
+    for tx in 0..txr {
         for k in 0..ng {
             x.push(wrap_coord(
                 0.5 + (f64::from(tx) + gx.get(k).copied().unwrap_or(0.0)) * tile_r,
@@ -1184,7 +1315,7 @@ pub fn run_periodic_sod_3d_gate() -> SodGateReport {
     };
     let mut gas = GasState::zeros(n);
     gas.u_int = u0;
-    gas.h_smooth = vec![1.25 * tile_r / f64::from(m_side); n];
+    gas.h_smooth = vec![1.25 * tile_r / f64::from(m_s); n];
     gas.rebuild_index_maps(&state);
     let mut omega = vec![1.0_f64; n];
     let mut du = vec![0.0_f64; n];
@@ -1290,44 +1421,80 @@ pub fn run_periodic_sod_3d_gate() -> SodGateReport {
         &state, &mut gas, &tree, &params, pbox, &mut omega,
     );
 
-    // Compare particle density & pressure against exact Riemann solution.
-    let (mut err_r, mut sum_r, mut err_p, mut sum_p) =
-        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut err_r, mut err_r2, mut sum_r, mut sum_r2) = (0.0, 0.0, 0.0, 0.0);
+    let (mut err_p, mut err_p2, mut sum_p, mut sum_p2) = (0.0, 0.0, 0.0, 0.0);
+    let (mut err_v, mut w_sum) = (0.0, 0.0);
     for i in 0..n {
         let px = state.x.get(i).copied().unwrap_or(0.0);
         let xi = px.abs() - 0.5;
         if xi.abs() > 0.42 {
             continue;
         }
-        let (re, pe) = sod_exact_riemann(xi, t);
+        let (re, pe, ve_mag) = sod_exact_riemann_full(xi, t);
+        let sign_x = if px >= 0.0 { 1.0 } else { -1.0 };
+        let ve = sign_x * ve_mag;
         let rm = gas.rho.get(i).copied().unwrap_or(0.0);
         let pm = gas.pressure.get(i).copied().unwrap_or(0.0);
+        let vm = state.vx.get(i).copied().unwrap_or(0.0);
         let w = 1.0 / rm.max(1.0e-3);
-        err_r += w * (rm - re).abs();
+        let dr = rm - re;
+        let dp = pm - pe;
+        err_r += w * dr.abs();
+        err_r2 += w * dr * dr;
         sum_r += w * re;
-        err_p += w * (pm - pe).abs();
+        sum_r2 += w * re * re;
+        err_p += w * dp.abs();
+        err_p2 += w * dp * dp;
         sum_p += w * pe;
+        sum_p2 += w * pe * pe;
+        err_v += w * (vm - ve).abs();
+        w_sum += w;
     }
     let l1_rho = err_r / sum_r.max(1.0e-12);
+    let l2_rho = (err_r2 / sum_r2.max(1.0e-12)).sqrt();
     let l1_pressure = err_p / sum_p.max(1.0e-12);
+    let l2_pressure = (err_p2 / sum_p2.max(1.0e-12)).sqrt();
+    let l1_vel = err_v / w_sum.max(1.0e-12);
     let passed = l1_rho < 0.025 && l1_pressure < 0.025;
-    SodGateReport {
-        t_end: t,
+    SodResolutionPoint {
+        m_side: m_s,
+        tiles_x_r: txr,
         n_particles: n,
         steps,
+        t_end: t,
         l1_rho,
+        l2_rho,
         l1_pressure,
+        l2_pressure,
+        l1_vel,
         passed,
     }
 }
 
-/// Runs the periodic-box 3D Sedov-Taylor point blast validation gate (`3%`).
+/// Runs the periodic-box 3D Sod shock tube validation gate (`L1 < 2.5%`)
+/// using a relaxed 3D glass IC and Springel-Hernquist (2002) `grad_h` SPH.
+#[must_use]
+pub fn run_periodic_sod_3d_gate() -> SodGateReport {
+    let pt = run_periodic_sod_3d_at_res(6, 12);
+    SodGateReport {
+        t_end: pt.t_end,
+        n_particles: pt.n_particles,
+        steps: pt.steps,
+        l1_rho: pt.l1_rho,
+        l1_pressure: pt.l1_pressure,
+        passed: pt.passed,
+    }
+}
+
+/// Runs the periodic-box 3D Sedov-Taylor point blast with exact radial-bin
+/// `L1`/`L2` density and pressure profile comparison at `t2`.
 #[allow(
     clippy::too_many_lines,
-    reason = "sets up 3D periodic Sedov lattice, evolves KDK, measures R(t) scaling"
+    clippy::cognitive_complexity,
+    reason = "sets up 3D periodic Sedov lattice, evolves KDK, measures profile L1/L2"
 )]
 #[must_use]
-pub fn run_periodic_sedov_3d_gate(n_side: u32) -> SedovGateReport {
+pub fn run_periodic_sedov_3d_detailed(n_side: u32) -> SedovResolutionPoint {
     let box_size = 1.0_f64;
     let pbox = PeriodicBox::cube(box_size);
     let gamma = 5.0 / 3.0;
@@ -1573,12 +1740,64 @@ pub fn run_periodic_sedov_3d_gate(n_side: u32) -> SedovGateReport {
     } else {
         0.0
     };
+    // Radial-bin L1/L2 profile residuals against exact Sedov-Taylor at t2.
+    let n_prof = 24_usize;
+    let mut pr_sum = vec![0.0_f64; n_prof];
+    let mut pp_sum = vec![0.0_f64; n_prof];
+    let mut pc_cnt = vec![0_u32; n_prof];
+    let r_lim = 1.15 * r2_exact;
+    for i in 0..n {
+        let r = (state.x.get(i).copied().unwrap_or(0.0).powi(2)
+            + state.y.get(i).copied().unwrap_or(0.0).powi(2)
+            + state.z.get(i).copied().unwrap_or(0.0).powi(2))
+        .sqrt();
+        if r >= r_lim {
+            continue;
+        }
+        let bf = (r / r_lim) * f64::from(u32::try_from(n_prof).unwrap_or(24));
+        let mut bi = 0_usize;
+        while f64::from(u32::try_from(bi + 1).unwrap_or(24)) <= bf && bi + 1 < n_prof {
+            bi += 1;
+        }
+        if let (Some(rs), Some(ps), Some(c)) =
+            (pr_sum.get_mut(bi), pp_sum.get_mut(bi), pc_cnt.get_mut(bi))
+        {
+            *rs += gas.rho.get(i).copied().unwrap_or(0.0);
+            *ps += gas.pressure.get(i).copied().unwrap_or(0.0);
+            *c = c.saturating_add(1);
+        }
+    }
+    let (mut er1, mut er2, mut sr1, mut sr2) = (0.0, 0.0, 0.0, 0.0);
+    let (mut ep1, mut sp1) = (0.0, 0.0);
+    for b in 0..n_prof {
+        let c = pc_cnt.get(b).copied().unwrap_or(0);
+        if c == 0 {
+            continue;
+        }
+        let rb = (f64::from(u32::try_from(b).unwrap_or(0)) + 0.5)
+            / f64::from(u32::try_from(n_prof).unwrap_or(24))
+            * r_lim;
+        let (re, pe, _) = sedov_taylor_exact_profile(rb / r2_exact, t2, e0, rho0);
+        let rm = pr_sum.get(b).copied().unwrap_or(0.0) / f64::from(c);
+        let pm = pp_sum.get(b).copied().unwrap_or(0.0) / f64::from(c);
+        let dr = rm - re;
+        er1 += dr.abs();
+        er2 += dr * dr;
+        sr1 += re;
+        sr2 += re * re;
+        ep1 += (pm - pe).abs();
+        sp1 += pe;
+    }
+    let l1_rho_profile = er1 / sr1.max(1.0e-12);
+    let l2_rho_profile = (er2 / sr2.max(1.0e-12)).sqrt();
+    let l1_p_profile = ep1 / sp1.max(1.0e-12);
     let e_fin = total_energy(&state, &gas);
     let rel_energy_err = (e_fin - e_init).abs() / e_init.max(1.0e-12);
     let e1 = (r1_meas - r1_exact).abs() / r1_exact.max(1.0e-12);
     let e2 = (r2_meas - r2_exact).abs() / r2_exact.max(1.0e-12);
     let passed = e1 < 0.03 && e2 < 0.03 && (exponent - 0.4).abs() < 0.03;
-    SedovGateReport {
+    SedovResolutionPoint {
+        n_side,
         n_particles: n,
         r1_meas,
         r1_exact,
@@ -1586,7 +1805,26 @@ pub fn run_periodic_sedov_3d_gate(n_side: u32) -> SedovGateReport {
         r2_exact,
         exponent,
         rel_energy_err,
+        l1_rho_profile,
+        l2_rho_profile,
+        l1_p_profile,
         passed,
+    }
+}
+
+/// Runs the periodic-box 3D Sedov-Taylor point blast validation gate (`3%`).
+#[must_use]
+pub fn run_periodic_sedov_3d_gate(n_side: u32) -> SedovGateReport {
+    let pt = run_periodic_sedov_3d_detailed(n_side);
+    SedovGateReport {
+        n_particles: pt.n_particles,
+        r1_meas: pt.r1_meas,
+        r1_exact: pt.r1_exact,
+        r2_meas: pt.r2_meas,
+        r2_exact: pt.r2_exact,
+        exponent: pt.exponent,
+        rel_energy_err: pt.rel_energy_err,
+        passed: pt.passed,
     }
 }
 

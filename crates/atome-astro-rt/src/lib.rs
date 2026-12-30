@@ -38,6 +38,7 @@ pub mod grmhd;
 pub mod kerr;
 pub mod medium;
 pub mod metric;
+pub mod oracles;
 pub mod pol;
 pub mod ppm;
 pub mod render;

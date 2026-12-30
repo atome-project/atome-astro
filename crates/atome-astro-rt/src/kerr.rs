@@ -1606,6 +1606,176 @@ pub fn find_kerr_shadow_edge(metric: &KerrMetric, sign_a: f64, beta: f64) -> f64
     sign_a * f64::midpoint(lo, hi)
 }
 
+/// Evaluates the exact analytic Bardeen (1973) black-hole shadow contour
+/// `(alpha, beta)` in units of `M` for dimensionless spin `a*`, inclination
+/// `inclination_rad`, and `n_samples` critical photon-orbit radii.
+///
+/// For Schwarzschild (`|a*| < 1e-12`), returns the exact circle of radius
+/// `3 sqrt(3) M`. For rotating Kerr black holes, samples `r_p in [r_1, r_2]`
+/// where `beta^2(r_p) >= 0` across both upper and lower hemispheres.
+#[must_use]
+pub fn bardeen_shadow_contour(
+    spin: f64,
+    inclination_rad: f64,
+    n_samples: usize,
+) -> Vec<(f64, f64)> {
+    let a = spin.clamp(-0.999_999, 0.999_999);
+    let n = n_samples.max(8);
+    if a.abs() < 1.0e-12 {
+        let rc = 3.0 * 3.0_f64.sqrt();
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let ang = std::f64::consts::TAU * u32::try_from(i).map_or(0.0, f64::from)
+                / u32::try_from(n).map_or(1.0, f64::from);
+            pts.push((rc * ang.cos(), rc * ang.sin()));
+        }
+        return pts;
+    }
+
+    let sin_i = inclination_rad.sin().abs().max(1.0e-6);
+    let cos_i = inclination_rad.cos();
+    let cot2 = (cos_i * cos_i) / (sin_i * sin_i);
+
+    let xi_eta = |r: f64| -> (f64, f64) {
+        let r2 = r * r;
+        let a2 = a * a;
+        let denom = a * (r - 1.0);
+        let xi = -(r2 * (r - 3.0) + a2 * (r + 1.0)) / denom;
+        let eta = -(r2 * r * (r * (r - 3.0) * (r - 3.0) - 4.0 * a2)) / (denom * denom);
+        (xi, eta)
+    };
+    let beta2_of = |r: f64| -> f64 {
+        let (xi, eta) = xi_eta(r);
+        eta + a * a * cos_i * cos_i - xi * xi * cot2
+    };
+
+    // Prograde & retrograde equatorial photon radii.
+    let r1_eq = 2.0 * (1.0 + ((2.0 / 3.0) * (-a).acos()).cos());
+    let r2_eq = 2.0 * (1.0 + ((2.0 / 3.0) * a.acos()).cos());
+
+    // Refine exact roots where beta^2(r) crosses zero for the chosen inclination.
+    let mut r_lo = r1_eq;
+    let mut r_hi = r2_eq;
+    let mut lo_a = r1_eq;
+    let mut lo_b = f64::midpoint(r1_eq, r2_eq);
+    if beta2_of(lo_a) < 0.0 && beta2_of(lo_b) > 0.0 {
+        for _ in 0..64_u32 {
+            let mid = f64::midpoint(lo_a, lo_b);
+            if beta2_of(mid) >= 0.0 {
+                lo_b = mid;
+            } else {
+                lo_a = mid;
+            }
+        }
+        r_lo = lo_b;
+    }
+    let mut hi_a = f64::midpoint(r1_eq, r2_eq);
+    let mut hi_b = r2_eq;
+    if beta2_of(hi_a) > 0.0 && beta2_of(hi_b) < 0.0 {
+        for _ in 0..64_u32 {
+            let mid = f64::midpoint(hi_a, hi_b);
+            if beta2_of(mid) >= 0.0 {
+                hi_a = mid;
+            } else {
+                hi_b = mid;
+            }
+        }
+        r_hi = hi_a;
+    }
+
+    let half = n.div_ceil(2);
+    let mut upper = Vec::with_capacity(half);
+    let mut lower = Vec::with_capacity(half);
+    for i in 0..half {
+        let u = if half > 1 {
+            u32::try_from(i).map_or(0.0, f64::from)
+                / u32::try_from(half - 1).map_or(1.0, f64::from)
+        } else {
+            0.5
+        };
+        // Cosine clustering concentrates points smoothly near the vertical cusps.
+        let t = 0.5 * (1.0 - (std::f64::consts::PI * u).cos());
+        let r = r_lo + t * (r_hi - r_lo);
+        let (xi, eta) = xi_eta(r);
+        let alpha = -xi / sin_i;
+        let b2 = (eta + a * a * cos_i * cos_i - xi * xi * cot2).max(0.0);
+        let beta = b2.sqrt();
+        upper.push((alpha, beta));
+        lower.push((alpha, -beta));
+    }
+    lower.reverse();
+    upper.extend(lower);
+    upper
+}
+
+/// Evaluates the exact asymptotic Bardeen shadow radius along polar angle
+/// `phi` (`alpha = R cos phi`, `beta = R sin phi`) via high-precision ray
+/// shooting (`r_cam = 1e5 M`) vs. the analytic Bardeen (1973) contour.
+#[must_use]
+pub fn trace_kerr_shadow_asymptotic(
+    metric: &KerrMetric,
+    alpha: f64,
+    beta: f64,
+    inclination_rad: f64,
+) -> bool {
+    let m = metric.mass;
+    let a = metric.a();
+    let r_plus = metric.horizon_radius();
+    let r_cam = 1.0e5 * m;
+    let sin_i = inclination_rad.sin();
+    let cos_i = inclination_rad.cos();
+    // Outgoing Kerr-Schild spin axis is +y; camera sits in the (y, z) plane.
+    let pos0 = [alpha, r_cam * cos_i, r_cam * sin_i];
+    let dir = [0.0, -cos_i, -sin_i];
+    let mut pos = [pos0[0], pos0[1] + beta * sin_i, pos0[2] - beta * cos_i];
+    let mut mom = kerr_init_null_momentum(pos, dir, m, a);
+    let r_escape = 1.01 * r_cam;
+    for _ in 0..16_000_u32 {
+        let (r, _, _, _, _) = kerr_fields(pos[0], pos[1], pos[2], m, a);
+        if r <= r_plus + 1.0e-4 * m {
+            return true;
+        }
+        if r >= r_escape {
+            return false;
+        }
+        // Logarithmic step scaling keeps accuracy near the photon sphere and
+        // speed across the asymptotic 1e5 M approach.
+        let ds = if r > 20.0 * m {
+            (0.08 * r).min(0.45 * (r - 15.0 * m).max(m))
+        } else {
+            let near_h = (0.04 * (r - r_plus)).max(1.0e-4 * m);
+            (kerr_adaptive_substep(r, r_plus, m) * 0.5).min(near_h)
+        };
+        let (np, nm) = kerr_rk4_step(pos, mom, m, a, ds);
+        pos = np;
+        mom = nm;
+    }
+    false
+}
+
+/// Binary-searches the asymptotic Kerr shadow boundary at polar angle `phi`
+/// (`alpha = r cos phi`, `beta = r sin phi`) to `~1e-13 M`.
+#[must_use]
+pub fn find_kerr_shadow_radius_asymptotic(
+    metric: &KerrMetric,
+    phi_rad: f64,
+    inclination_rad: f64,
+) -> f64 {
+    let cp = phi_rad.cos();
+    let sp = phi_rad.sin();
+    let mut lo = 0.5 * metric.mass;
+    let mut hi = 9.0 * metric.mass;
+    for _ in 0..48_u32 {
+        let mid = f64::midpoint(lo, hi);
+        if trace_kerr_shadow_asymptotic(metric, mid * cp, mid * sp, inclination_rad) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
 // - tests section                                                                    - //
 
 #[cfg(test)]

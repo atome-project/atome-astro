@@ -26,18 +26,19 @@ use atome_astro_stars::neutron_star::{
     pack_pulsar_uniforms, render_pulsar_cpu, run_nicer_pulse_benchmark,
 };
 use atome_astro_stars::stellar::{
-    StarPreset, eval_photosphere_pixel, eval_photosphere_pixel_cached,
-    pack_star_uniforms, pack_wr_globules, render_star_cpu, run_neckel_labs_benchmark,
-    solve_stellar_structure,
+    StarPreset, eval_photosphere_pixel_with_shells, pack_star_uniforms,
+    pack_stellar_shell_table, pack_wr_globules, render_star_cpu,
+    run_neckel_labs_benchmark, solve_stellar_structure,
 };
 use atome_astro_stars::supernova::{
-    SupernovaPreset, compute_supernova_lightcurve_mc, eval_supernova_pixel,
-    eval_supernova_pixel_cached, pack_supernova_knots, pack_supernova_uniforms,
+    SupernovaPreset, compute_supernova_lightcurve_mc, eval_supernova_pixel_with_shells,
+    pack_supernova_knots, pack_supernova_shell_table, pack_supernova_uniforms,
     render_supernova_cpu, synthesize_pcygni_spectrum,
 };
 use atome_astro_stars::tde::{
-    TdeConfig, build_tde_stream_nodes, compute_tde_fallback_diagnostics, eval_tde_pixel,
-    eval_tde_pixel_with_nodes, generate_tde_polytrope_ic, pack_tde_uniforms,
+    TdeConfig, build_tde_stream_nodes, compute_tde_fallback_diagnostics,
+    deposit_tde_sph_voxel_grid, eval_tde_pixel_with_field, eval_tde_pixel_with_nodes,
+    generate_tde_polytrope_ic, pack_tde_uniforms, pack_tde_uniforms_with_field,
     render_tde_cpu, step_tde_sph,
 };
 
@@ -488,16 +489,50 @@ fn run_parity_mode() {
         }
         s.to_bits()
     };
-    let u_tde = pack_tde_uniforms(&TdeConfig::default(), 0.2);
+    let u_tde_f = atome_astro_stars::tde::build_parity_tde_voxel_field();
+    let u_tde = pack_tde_uniforms_with_field(&TdeConfig::default(), 0.2, &u_tde_f);
     let u_pul = pack_pulsar_uniforms(&PulsarConfig::default(), 11.8);
     let u_pho = pack_star_uniforms(StarPreset::Solar, 0.35);
     let u_wr = pack_star_uniforms(StarPreset::WolfRayet, 0.35);
     let u_sn = pack_supernova_uniforms(SupernovaPreset::KilonovaGw170817, 1.5);
     let u_snw7 = pack_supernova_uniforms(SupernovaPreset::SnIaW7, 18.0);
     let u_snrem = pack_supernova_uniforms(SupernovaPreset::TypeIiCoreCollapse, 18.0);
+    let (pho_tbl, pho_n) =
+        atome_astro_stars::stellar::build_parity_stellar_shell_table(5_778.0, 0.25);
+    let (wr_tbl, wr_n) =
+        atome_astro_stars::stellar::build_parity_stellar_shell_table(45_000.0, 1.35);
+    let (sn_tbl, sn_n) =
+        atome_astro_stars::supernova::build_parity_supernova_shell_table(1.0);
+    let (snw7_tbl, snw7_n) =
+        atome_astro_stars::supernova::build_parity_supernova_shell_table(0.0);
+    let (snrem_tbl, snrem_n) =
+        atome_astro_stars::supernova::build_parity_supernova_shell_table(2.0);
+    let tde_nodes = build_tde_stream_nodes(u_tde[13], u_tde[14]);
+    let wr_globs = pack_wr_globules(seed);
+    let sn_knots = pack_supernova_knots(u_sn[14], seed);
+    let sum_px = |f: &dyn Fn(u32, u32) -> [f64; 3]| -> u64 {
+        let mut s = 0.0_f64;
+        for py in 0..h {
+            for px in 0..w {
+                let c = f(px, py);
+                s += c[0] + c[1] + c[2];
+            }
+        }
+        s.to_bits()
+    };
     write_line(&format!(
         "STARS_CPU_TDE_BITS=0x{:016x}",
-        sum_fn(&u_tde, eval_tde_pixel)
+        sum_px(&|px, py| eval_tde_pixel_with_field(
+            &u_tde,
+            &u_tde_f.data,
+            u_tde_f.grid_n,
+            px,
+            py,
+            w,
+            h,
+            seed,
+            &tde_nodes
+        ))
     ));
     write_line(&format!(
         "STARS_CPU_PULSAR_BITS=0x{:016x}",
@@ -505,23 +540,41 @@ fn run_parity_mode() {
     ));
     write_line(&format!(
         "STARS_CPU_PHOTO_BITS=0x{:016x}",
-        sum_fn(&u_pho, eval_photosphere_pixel)
+        sum_px(&|px, py| eval_photosphere_pixel_with_shells(
+            &u_pho, &pho_tbl, pho_n, px, py, w, h, seed, None
+        ))
     ));
     write_line(&format!(
         "STARS_CPU_WR_BITS=0x{:016x}",
-        sum_fn(&u_wr, eval_photosphere_pixel)
+        sum_px(&|px, py| eval_photosphere_pixel_with_shells(
+            &u_wr,
+            &wr_tbl,
+            wr_n,
+            px,
+            py,
+            w,
+            h,
+            seed,
+            Some(&wr_globs)
+        ))
     ));
     write_line(&format!(
         "STARS_CPU_SN_BITS=0x{:016x}",
-        sum_fn(&u_sn, eval_supernova_pixel)
+        sum_px(&|px, py| eval_supernova_pixel_with_shells(
+            &u_sn, &sn_tbl, sn_n, px, py, w, h, seed, &sn_knots
+        ))
     ));
     write_line(&format!(
         "STARS_CPU_SNW7_BITS=0x{:016x}",
-        sum_fn(&u_snw7, eval_supernova_pixel)
+        sum_px(&|px, py| eval_supernova_pixel_with_shells(
+            &u_snw7, &snw7_tbl, snw7_n, px, py, w, h, seed, &sn_knots
+        ))
     ));
     write_line(&format!(
         "STARS_CPU_SNREM_BITS=0x{:016x}",
-        sum_fn(&u_snrem, eval_supernova_pixel)
+        sum_px(&|px, py| eval_supernova_pixel_with_shells(
+            &u_snrem, &snrem_tbl, snrem_n, px, py, w, h, seed, &sn_knots
+        ))
     ));
 }
 
@@ -710,10 +763,11 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
                 pack_supernova_uniforms(SupernovaPreset::KilonovaGw170817, 1.5),
             ),
         ];
+        let dummy_field = [0.0_f64; 1];
         for (name, desc, u) in gcases {
             let t0 = Instant::now();
             let _ = renderer
-                .render_kernel(desc, &u, gw, gh, opts.seed)
+                .render_kernel(desc, &u, &dummy_field, 0, gw, gh, opts.seed)
                 .map_err(|e| format!("{e}"))?;
             let ms = t0.elapsed().as_secs_f64() * 1_000.0;
             let mrays = (f64::from(gn) / 1.0e6) / (ms / 1_000.0).max(1.0e-9);
@@ -785,8 +839,19 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
              p95_ms,thr_mrays_s,d2h_ms,d2h_gb_s,est_18k_s\n",
         );
         for (name, desc, u) in &workloads {
+            let dummy = [0.0_f64; 1];
             let st = renderer
-                .bench_kernel_only(desc, u, gw, gh, opts.seed, opts.warmup, iters)
+                .bench_kernel_only(
+                    desc,
+                    u,
+                    &dummy,
+                    0,
+                    gw,
+                    gh,
+                    opts.seed,
+                    opts.warmup,
+                    iters,
+                )
                 .map_err(|e| format!("{e}"))?;
             let thr = (gn_f / 1.0e6) / (st.median_ms / 1_000.0).max(1.0e-9);
             let est_18k_s = (st.median_ms / 1_000.0) * (imax_px / gn_f);
@@ -922,12 +987,18 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
 
 // - main dispatch section                                                            - //
 
-#[allow(clippy::too_many_lines, reason = "resumable row-strip tiled renderer")]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "resumable row-strip tiled renderer dispatching GPU or CPU backend"
+)]
 fn render_hdr_tiled_or_full<F>(
     opts: &CliOpts,
     stem: &str,
     desc: &atome_mc_cuda::launch::KernelDescriptor,
     u: &[f64; 24],
+    field_f64: &[f64],
+    field_n: u32,
     cpu_eval: F,
     cpu_fallback_full: impl FnOnce() -> Result<HdrImage, String>,
 ) -> Result<HdrImage, String>
@@ -942,10 +1013,18 @@ where
             let r = atome_astro_stars::gpu::GpuStarsRenderer::new()
                 .map_err(|e| format!("{e}"))?;
             return r
-                .render_kernel(desc, u, opts.width, opts.height, opts.seed)
+                .render_kernel(
+                    desc,
+                    u,
+                    field_f64,
+                    field_n,
+                    opts.width,
+                    opts.height,
+                    opts.seed,
+                )
                 .map_err(|e| format!("{e}"));
         }
-        let _ = (desc, u, &cpu_eval);
+        let _ = (desc, u, field_f64, field_n, &cpu_eval);
         return cpu_fallback_full();
     }
 
@@ -997,6 +1076,8 @@ where
                     r.render_tile(
                         desc,
                         u,
+                        field_f64,
+                        field_n,
                         opts.width,
                         opts.height,
                         row_start,
@@ -1061,10 +1142,19 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 seed: opts.seed,
                 ..TdeConfig::default()
             };
-            let u = pack_tde_uniforms(
-                &cfg,
-                f64::from(u32::try_from(opts.steps).unwrap_or(0)) * 0.004,
-            );
+            let (mut state, mut gas) =
+                generate_tde_polytrope_ic(&cfg).map_err(|e| format!("{e}"))?;
+            if opts.steps > 0 {
+                step_tde_sph(&mut state, &mut gas, &cfg, opts.steps)
+                    .map_err(|e| format!("{e}"))?;
+            }
+            let d = compute_tde_fallback_diagnostics(&state, &cfg);
+            write_line(&format!(
+                "TDE_DIAG xi1={:.4} bound={:.3} slope={:.4}",
+                d.lane_emden_xi1, d.bound_fraction, d.fallback_slope
+            ));
+            let field = deposit_tde_sph_voxel_grid(&state, &gas, 32);
+            let u = pack_tde_uniforms_with_field(&cfg, state.time * 0.08, &field);
             let stem = "tde_disruption";
             let stream_nodes = build_tde_stream_nodes(u[13], u[14]);
             let img = render_hdr_tiled_or_full(
@@ -1072,9 +1162,13 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 stem,
                 &atome_astro_stars::gpu::STARS_TDE_TRACE_DESCRIPTOR,
                 &u,
+                &field.data,
+                field.grid_n,
                 |px_u, py_u, w_u32, h_u32| {
-                    eval_tde_pixel_with_nodes(
+                    eval_tde_pixel_with_field(
                         &u,
+                        &field.data,
+                        field.grid_n,
                         px_u,
                         py_u,
                         w_u32,
@@ -1084,14 +1178,26 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                     )
                 },
                 || {
-                    let (cpu_img, d) =
-                        render_tde_cpu(&cfg, opts.steps, opts.width, opts.height)
-                            .map_err(|e| format!("{e}"))?;
-                    write_line(&format!(
-                        "TDE_DIAG xi1={:.4} bound={:.3} slope={:.4}",
-                        d.lane_emden_xi1, d.bound_fraction, d.fallback_slope
-                    ));
-                    Ok(cpu_img)
+                    Ok(render_tile_parallel_rows(
+                        opts.width,
+                        opts.height,
+                        0,
+                        opts.height,
+                        opts.threads.unwrap_or_else(default_cpu_threads),
+                        |px_u, py_u, w_u32, h_u32| {
+                            eval_tde_pixel_with_field(
+                                &u,
+                                &field.data,
+                                field.grid_n,
+                                px_u,
+                                py_u,
+                                w_u32,
+                                h_u32,
+                                opts.seed,
+                                &stream_nodes,
+                            )
+                        },
+                    ))
                 },
             )?;
             save_hdr_tonemaps(
@@ -1112,13 +1218,18 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 seed: opts.seed,
                 ..PulsarConfig::default()
             };
-            let u = pack_pulsar_uniforms(&cfg, 11.8);
+            let mr = compute_mass_radius_curve(cfg.eos);
+            let r_km = if mr.r_14_km > 0.0 { mr.r_14_km } else { 11.8 };
+            let u = pack_pulsar_uniforms(&cfg, r_km);
             let stem = format!("pulsar_{}", cfg.eos.name());
+            let dummy = [0.0_f64; 1];
             let img = render_hdr_tiled_or_full(
                 opts,
                 &stem,
                 &atome_astro_stars::gpu::STARS_PULSAR_TRACE_DESCRIPTOR,
                 &u,
+                &dummy,
+                0,
                 |px_u, py_u, w_u32, h_u32| {
                     eval_pulsar_pixel(&u, px_u, py_u, w_u32, h_u32, opts.seed)
                 },
@@ -1145,6 +1256,16 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
             )
         }
         "star" => {
+            let model =
+                solve_stellar_structure(opts.star_type).map_err(|e| format!("{e}"))?;
+            let (shell_tbl, n_shells) = pack_stellar_shell_table(&model);
+            write_line(&format!(
+                "STAR_DIAG type={} teff={:.0}K tc={:.3e}K eps={:.2}",
+                opts.star_type.name(),
+                model.t_eff_k,
+                model.t_core_k,
+                model.eps_core_erg_g_s
+            ));
             let u = pack_star_uniforms(opts.star_type, 0.35);
             let stem = format!("star_{}", opts.star_type.name().replace('-', "_"));
             let wr_globs = (u[20] > 1.10).then(|| pack_wr_globules(opts.seed));
@@ -1153,9 +1274,13 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 &stem,
                 &atome_astro_stars::gpu::STARS_PHOTO_TRACE_DESCRIPTOR,
                 &u,
+                &shell_tbl,
+                n_shells,
                 |px_u, py_u, w_u32, h_u32| {
-                    eval_photosphere_pixel_cached(
+                    eval_photosphere_pixel_with_shells(
                         &u,
+                        &shell_tbl,
+                        n_shells,
                         px_u,
                         py_u,
                         w_u32,
@@ -1165,21 +1290,26 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                     )
                 },
                 || {
-                    let (cpu_img, m) = render_star_cpu(
-                        opts.star_type,
+                    Ok(render_tile_parallel_rows(
                         opts.width,
                         opts.height,
-                        opts.seed,
-                    )
-                    .map_err(|e| format!("{e}"))?;
-                    write_line(&format!(
-                        "STAR_DIAG type={} teff={:.0}K tc={:.3e}K eps={:.2}",
-                        opts.star_type.name(),
-                        m.t_eff_k,
-                        m.t_core_k,
-                        m.eps_core_erg_g_s
-                    ));
-                    Ok(cpu_img)
+                        0,
+                        opts.height,
+                        opts.threads.unwrap_or_else(default_cpu_threads),
+                        |px_u, py_u, w_u32, h_u32| {
+                            eval_photosphere_pixel_with_shells(
+                                &u,
+                                &shell_tbl,
+                                n_shells,
+                                px_u,
+                                py_u,
+                                w_u32,
+                                h_u32,
+                                opts.seed,
+                                wr_globs.as_ref(),
+                            )
+                        },
+                    ))
                 },
             )?;
             save_hdr_tonemaps(
@@ -1193,7 +1323,20 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
             )
         }
         "supernova" => {
-            let u = pack_supernova_uniforms(opts.sn_type, opts.day);
+            let (shell_tbl, n_shells, q_norm) =
+                pack_supernova_shell_table(opts.sn_type, opts.day)
+                    .map_err(|e| format!("{e}"))?;
+            let lc = compute_supernova_lightcurve_mc(opts.sn_type, opts.seed)
+                .map_err(|e| format!("{e}"))?;
+            write_line(&format!(
+                "SN_DIAG type={} tpeak={:.2}d lpeak={:.3e} arnett={:.3}",
+                opts.sn_type.name(),
+                lc.t_peak_days,
+                lc.l_peak_erg_s,
+                lc.arnett_ratio
+            ));
+            let mut u = pack_supernova_uniforms(opts.sn_type, opts.day);
+            u[16] = q_norm;
             let stem = match opts.sn_type {
                 SupernovaPreset::SnIaW7 => "snia_w7",
                 SupernovaPreset::KilonovaGw170817 => "kilonova_gw170817",
@@ -1205,28 +1348,28 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 stem,
                 &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
                 &u,
+                &shell_tbl,
+                n_shells,
                 |px_u, py_u, w_u32, h_u32| {
-                    eval_supernova_pixel_cached(
-                        &u, px_u, py_u, w_u32, h_u32, opts.seed, &knots,
+                    eval_supernova_pixel_with_shells(
+                        &u, &shell_tbl, n_shells, px_u, py_u, w_u32, h_u32, opts.seed,
+                        &knots,
                     )
                 },
                 || {
-                    let (cpu_img, lc) = render_supernova_cpu(
-                        opts.sn_type,
-                        opts.day,
+                    Ok(render_tile_parallel_rows(
                         opts.width,
                         opts.height,
-                        opts.seed,
-                    )
-                    .map_err(|e| format!("{e}"))?;
-                    write_line(&format!(
-                        "SN_DIAG type={} tpeak={:.2}d lpeak={:.3e} arnett={:.3}",
-                        opts.sn_type.name(),
-                        lc.t_peak_days,
-                        lc.l_peak_erg_s,
-                        lc.arnett_ratio
-                    ));
-                    Ok(cpu_img)
+                        0,
+                        opts.height,
+                        opts.threads.unwrap_or_else(default_cpu_threads),
+                        |px_u, py_u, w_u32, h_u32| {
+                            eval_supernova_pixel_with_shells(
+                                &u, &shell_tbl, n_shells, px_u, py_u, w_u32, h_u32,
+                                opts.seed, &knots,
+                            )
+                        },
+                    ))
                 },
             )?;
             save_hdr_tonemaps(
@@ -1244,10 +1387,166 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
             Ok(())
         }
         "stars-verify" => run_verify_mode(),
+        "verify-oracles" => run_verify_oracles_mode(opts),
         "bench" => run_bench_mode(opts),
         "microbench" => run_microbench_mode(opts),
         other => Err(format!("unknown --mode '{other}'")),
     }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "prints and writes CSV tables for all 5 Track E quantitative oracles"
+)]
+fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let rep =
+        atome_astro_stars::oracles::run_stars_oracles().map_err(|e| format!("{e}"))?;
+    for r in &rep.tov {
+        write_line(&format!(
+            "ORACLE_TOV eos={} m_max={:.4}(ref={:.3},err={:.2}%) \
+             r_14={:.3}(ref={:.3},err={:.2}%) status={}",
+            r.eos,
+            r.m_max_msun,
+            r.ref_m_max_msun,
+            r.m_max_rel_err * 100.0,
+            r.r_14_km,
+            r.ref_r_14_km,
+            r.r_14_rel_err * 100.0,
+            if r.passed { "PASS" } else { "FAIL" }
+        ));
+    }
+    write_line(&format!(
+        "ORACLE_NICER comp={:.4} vis={:.4} wf_max={:.4}% wf_rms={:.4}% \
+         binet_rad={:.3e} skew={:.4} status={}",
+        rep.nicer.compactness,
+        rep.nicer.visible_surface_fraction,
+        rep.nicer.beloborodov_max_rel_err * 100.0,
+        rep.nicer.waveform_rms_rel_err * 100.0,
+        rep.nicer.binet_max_rad_err,
+        rep.nicer.doppler_skew,
+        if rep.nicer_ok { "PASS" } else { "FAIL" }
+    ));
+    write_line(&format!(
+        "ORACLE_NECKEL_LABS rms374={:.5} rms450={:.5} rms550={:.5} \
+         rms650={:.5} rms850={:.5} max_rms={:.5} status={}",
+        rep.limb.rms_374nm,
+        rep.limb.rms_450nm,
+        rep.limb.rms_550nm,
+        rep.limb.rms_650nm,
+        rep.limb.rms_850nm,
+        rep.limb.max_rms,
+        if rep.limb_ok { "PASS" } else { "FAIL" }
+    ));
+    write_line(&format!(
+        "ORACLE_SNIA_W7 t_peak={:.2}d l_peak={:.3e} arnett={:.4} \
+         co_tail={:.4} v_siii={:.1}km/s status={}",
+        rep.sn_lc.t_peak_days,
+        rep.sn_lc.l_peak_erg_s,
+        rep.sn_lc.arnett_ratio,
+        rep.co56_tail_ratio,
+        rep.si_ii_vel_km_s,
+        if rep.sn_ok { "PASS" } else { "FAIL" }
+    ));
+    for c in &rep.cram_ni56 {
+        write_line(&format!(
+            "ORACLE_CRAM16 day={:.3} max_abs={:.2e} rel_inf={:.2e} \
+             max_rel={:.2e} mass_cons={:.2e} status={}",
+            c.day,
+            c.max_abs_err,
+            c.rel_inf_err,
+            c.max_rel_err,
+            c.mass_cons_err,
+            if c.passed { "PASS" } else { "FAIL" }
+        ));
+    }
+    write_line(&format!(
+        "ORACLE_STARS_SUMMARY tov_ok={} nicer_ok={} limb_ok={} sn_ok={} \
+         cram_ok={} rp_rel={:.2e} status={}",
+        rep.tov_ok,
+        rep.nicer_ok,
+        rep.limb_ok,
+        rep.sn_ok,
+        rep.cram_ok,
+        rep.cram_rprocess_max_rel,
+        if rep.passed { "PASS" } else { "FAIL" }
+    ));
+
+    fs::create_dir_all(&opts.out_dir).map_err(|e| format!("{e}"))?;
+    let mut tov_csv = String::from(
+        "eos,m_max_msun,ref_m_max_msun,m_max_rel_err,r_14_km,\
+         ref_r_14_km,r_14_rel_err,passed\n",
+    );
+    for r in &rep.tov {
+        let _ = writeln!(
+            tov_csv,
+            "{},{:.5},{:.3},{:.6},{:.4},{:.3},{:.6},{}",
+            r.eos,
+            r.m_max_msun,
+            r.ref_m_max_msun,
+            r.m_max_rel_err,
+            r.r_14_km,
+            r.ref_r_14_km,
+            r.r_14_rel_err,
+            r.passed
+        );
+    }
+    fs::write(opts.out_dir.join("oracle_tov_eos.csv"), tov_csv)
+        .map_err(|e| format!("{e}"))?;
+
+    let mut nic_csv = String::from("bin,phase,flux,rvm_evpa_rad\n");
+    for (i, (&fl, &ev)) in rep
+        .nicer
+        .pulse_flux
+        .iter()
+        .zip(&rep.nicer.rvm_evpa_rad)
+        .enumerate()
+    {
+        let ph = u32::try_from(i).map_or(0.0, f64::from) / 64.0;
+        let _ = writeln!(nic_csv, "{i},{ph:.6},{fl:.6e},{ev:.6}");
+    }
+    fs::write(opts.out_dir.join("oracle_nicer_pulse.csv"), nic_csv)
+        .map_err(|e| format!("{e}"))?;
+
+    let limb_csv = format!(
+        "lambda_nm,rms\n373.7,{:.6}\n450.0,{:.6}\n550.0,{:.6}\n\
+         650.0,{:.6}\n850.0,{:.6}\n",
+        rep.limb.rms_374nm,
+        rep.limb.rms_450nm,
+        rep.limb.rms_550nm,
+        rep.limb.rms_650nm,
+        rep.limb.rms_850nm,
+    );
+    fs::write(opts.out_dir.join("oracle_neckel_labs.csv"), limb_csv)
+        .map_err(|e| format!("{e}"))?;
+
+    let mut sn_csv = String::from("day,l_bol_erg_s,b_flux,v_flux,r_flux\n");
+    for p in &rep.sn_lc.points {
+        let _ = writeln!(
+            sn_csv,
+            "{:.3},{:.6e},{:.6e},{:.6e},{:.6e}",
+            p.day, p.l_bol_erg_s, p.b_flux, p.v_flux, p.r_flux
+        );
+    }
+    fs::write(opts.out_dir.join("oracle_snia_w7.csv"), sn_csv)
+        .map_err(|e| format!("{e}"))?;
+
+    let mut cr_csv =
+        String::from("day,max_abs_err,rel_inf_err,max_rel_err,mass_cons_err,passed\n");
+    for c in &rep.cram_ni56 {
+        let _ = writeln!(
+            cr_csv,
+            "{:.3},{:.6e},{:.6e},{:.6e},{:.6e},{}",
+            c.day, c.max_abs_err, c.rel_inf_err, c.max_rel_err, c.mass_cons_err, c.passed
+        );
+    }
+    fs::write(opts.out_dir.join("oracle_cram16_bateman.csv"), cr_csv)
+        .map_err(|e| format!("{e}"))?;
+
+    if !rep.passed {
+        return Err("stars quantitative oracle suite failed".into());
+    }
+    Ok(())
 }
 
 fn main() -> std::process::ExitCode {
@@ -1256,7 +1555,7 @@ fn main() -> std::process::ExitCode {
         Err(msg) if msg == "HELP" => {
             write_line(
                 "Usage: atome-stars --mode tde|pulsar|star|supernova|\
-                 stars-parity|stars-verify|bench|microbench [options]",
+                 stars-parity|stars-verify|verify-oracles|bench|microbench [options]",
             );
             return std::process::ExitCode::SUCCESS;
         }

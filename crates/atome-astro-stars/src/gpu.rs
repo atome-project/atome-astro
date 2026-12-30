@@ -23,7 +23,7 @@ pub const STARS_TDE_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
+    params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
 /// Static [`KernelDescriptor`] matching `stars_pulsar_trace`.
@@ -34,7 +34,7 @@ pub const STARS_PULSAR_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
+    params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
 /// Static [`KernelDescriptor`] matching `stars_photosphere_trace`.
@@ -45,7 +45,7 @@ pub const STARS_PHOTO_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
+    params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
 /// Static [`KernelDescriptor`] matching `stars_supernova_trace`.
@@ -56,7 +56,7 @@ pub const STARS_SN_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U64],
+    params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
 /// All descriptors in `kernels/stars_rt.cu` in declaration order.
@@ -186,6 +186,8 @@ mod live {
             &self,
             desc: &KernelDescriptor,
             uniforms: &[f64; 24],
+            field_f64: &[f64],
+            field_n: u32,
             width: usize,
             height: usize,
             row_start: usize,
@@ -206,6 +208,14 @@ mod live {
             let s = &self.stream;
             let mut d_u = self.rt.alloc_zeros::<f64>(s, 24)?;
             self.rt.htod_into(s, uniforms, &mut d_u)?;
+            let field_src: &[f64] = if field_f64.is_empty() {
+                &[0.0]
+            } else {
+                field_f64
+            };
+            let f_len = field_src.len();
+            let mut d_f = self.rt.alloc_zeros::<f64>(s, f_len)?;
+            self.rt.htod_into(s, field_src, &mut d_f)?;
             let mut d_r = self.rt.alloc_zeros::<f64>(s, n_px)?;
             let mut d_g = self.rt.alloc_zeros::<f64>(s, n_px)?;
             let mut d_b = self.rt.alloc_zeros::<f64>(s, n_px)?;
@@ -213,6 +223,7 @@ mod live {
             let grid = n_u32.div_ceil(256).max(1);
             GpuLaunch::new(s, &func, desc)
                 .const_f64(&d_u, 24)
+                .const_f64(&d_f, f_len)
                 .mut_f64(&mut d_r, n_px)
                 .mut_f64(&mut d_g, n_px)
                 .mut_f64(&mut d_b, n_px)
@@ -220,6 +231,7 @@ mod live {
                 .u32(&h_u32)
                 .u32(&rs_u32)
                 .u32(&tr_u32)
+                .u32(&field_n)
                 .u64(&seed)
                 .launch_1d(grid, 256)?;
             CudaRuntime::sync(s)?;
@@ -247,15 +259,23 @@ mod live {
         /// # Errors
         ///
         /// Returns [`McError`] on allocation, launch, or download failure.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "field table mirrors CUDA kernel launch parameters"
+        )]
         pub fn render_kernel(
             &self,
             desc: &KernelDescriptor,
             uniforms: &[f64; 24],
+            field_f64: &[f64],
+            field_n: u32,
             width: usize,
             height: usize,
             seed: u64,
         ) -> Result<HdrImage, McError> {
-            self.render_tile(desc, uniforms, width, height, 0, height, seed)
+            self.render_tile(
+                desc, uniforms, field_f64, field_n, width, height, 0, height, seed,
+            )
         }
 
         /// Microbenchmarks pure GPU kernel execution time (reusing device
@@ -272,6 +292,8 @@ mod live {
             &self,
             desc: &KernelDescriptor,
             uniforms: &[f64; 24],
+            field_f64: &[f64],
+            field_n: u32,
             width: usize,
             height: usize,
             seed: u64,
@@ -289,6 +311,14 @@ mod live {
             let s = &self.stream;
             let mut d_u = self.rt.alloc_zeros::<f64>(s, 24)?;
             self.rt.htod_into(s, uniforms, &mut d_u)?;
+            let field_src: &[f64] = if field_f64.is_empty() {
+                &[0.0]
+            } else {
+                field_f64
+            };
+            let f_len = field_src.len();
+            let mut d_f = self.rt.alloc_zeros::<f64>(s, f_len)?;
+            self.rt.htod_into(s, field_src, &mut d_f)?;
             let mut d_r = self.rt.alloc_zeros::<f64>(s, n_px)?;
             let mut d_g = self.rt.alloc_zeros::<f64>(s, n_px)?;
             let mut d_b = self.rt.alloc_zeros::<f64>(s, n_px)?;
@@ -298,6 +328,7 @@ mod live {
             for _ in 0..warmup {
                 GpuLaunch::new(s, &func, desc)
                     .const_f64(&d_u, 24)
+                    .const_f64(&d_f, f_len)
                     .mut_f64(&mut d_r, n_px)
                     .mut_f64(&mut d_g, n_px)
                     .mut_f64(&mut d_b, n_px)
@@ -305,6 +336,7 @@ mod live {
                     .u32(&h_u32)
                     .u32(&rs_u32)
                     .u32(&h_u32)
+                    .u32(&field_n)
                     .u64(&seed)
                     .launch_1d(grid, 256)?;
             }
@@ -317,6 +349,7 @@ mod live {
                 let t0 = Instant::now();
                 GpuLaunch::new(s, &func, desc)
                     .const_f64(&d_u, 24)
+                    .const_f64(&d_f, f_len)
                     .mut_f64(&mut d_r, n_px)
                     .mut_f64(&mut d_g, n_px)
                     .mut_f64(&mut d_b, n_px)
@@ -324,6 +357,7 @@ mod live {
                     .u32(&h_u32)
                     .u32(&rs_u32)
                     .u32(&h_u32)
+                    .u32(&field_n)
                     .u64(&seed)
                     .launch_1d(grid, 256)?;
                 CudaRuntime::sync(s)?;
@@ -455,9 +489,96 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
-    type PixelFn = fn(&[f64; 24], u32, u32, u32, u32, u64) -> [f64; 3];
+    type PixelFieldFn = fn(&[f64; 24], &[f64], u32, u32, u32, u32, u32, u64) -> [f64; 3];
     #[cfg(feature = "cuda")]
-    type ParityCase<'a> = (&'a KernelDescriptor, [f64; 24], PixelFn);
+    type ParityCase<'a> = (&'a KernelDescriptor, [f64; 24], Vec<f64>, u32, PixelFieldFn);
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches stars_rt.cu 11-parameter CUDA test wrapper signature"
+    )]
+    fn eval_tde_wrap(
+        u: &[f64; 24],
+        f: &[f64],
+        fn_: u32,
+        px: u32,
+        py: u32,
+        w: u32,
+        h: u32,
+        seed: u64,
+    ) -> [f64; 3] {
+        let nodes = crate::tde::build_tde_stream_nodes(u[13], u[14]);
+        crate::tde::eval_tde_pixel_with_field(u, f, fn_, px, py, w, h, seed, &nodes)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches stars_rt.cu 11-parameter CUDA test wrapper signature"
+    )]
+    fn eval_pul_wrap(
+        u: &[f64; 24],
+        _f: &[f64],
+        _fn: u32,
+        px: u32,
+        py: u32,
+        w: u32,
+        h: u32,
+        seed: u64,
+    ) -> [f64; 3] {
+        crate::neutron_star::eval_pulsar_pixel(u, px, py, w, h, seed)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches stars_rt.cu 11-parameter CUDA test wrapper signature"
+    )]
+    fn eval_pho_wrap(
+        u: &[f64; 24],
+        f: &[f64],
+        fn_: u32,
+        px: u32,
+        py: u32,
+        w: u32,
+        h: u32,
+        seed: u64,
+    ) -> [f64; 3] {
+        let globs = (u[20] > 1.10).then(|| crate::stellar::pack_wr_globules(seed));
+        crate::stellar::eval_photosphere_pixel_with_shells(
+            u,
+            f,
+            fn_,
+            px,
+            py,
+            w,
+            h,
+            seed,
+            globs.as_ref(),
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches stars_rt.cu 11-parameter CUDA test wrapper signature"
+    )]
+    fn eval_sn_wrap(
+        u: &[f64; 24],
+        f: &[f64],
+        fn_: u32,
+        px: u32,
+        py: u32,
+        w: u32,
+        h: u32,
+        seed: u64,
+    ) -> [f64; 3] {
+        let knots = crate::supernova::pack_supernova_knots(u[14], seed);
+        crate::supernova::eval_supernova_pixel_with_shells(
+            u, f, fn_, px, py, w, h, seed, &knots,
+        )
+    }
 
     #[cfg(feature = "cuda")]
     #[test]
@@ -475,11 +596,19 @@ mod tests {
         let w = 32_usize;
         let h = 24_usize;
         let seed = 0x57A4_0001_u64;
+        let tde_cfg = crate::tde::TdeConfig::default();
+        let tde_field = crate::tde::build_parity_tde_voxel_field();
+        let tde_u = crate::tde::pack_tde_uniforms_with_field(&tde_cfg, 0.2, &tde_field);
+        let (sol_tbl, sol_n) =
+            crate::stellar::build_parity_stellar_shell_table(5_778.0, 0.25);
+        let (kn_tbl, kn_n) = crate::supernova::build_parity_supernova_shell_table(1.0);
         let cases: [ParityCase<'_>; 4] = [
             (
                 &STARS_TDE_TRACE_DESCRIPTOR,
-                crate::tde::pack_tde_uniforms(&crate::tde::TdeConfig::default(), 0.2),
-                crate::tde::eval_tde_pixel,
+                tde_u,
+                tde_field.data,
+                tde_field.grid_n,
+                eval_tde_wrap,
             ),
             (
                 &STARS_PULSAR_TRACE_DESCRIPTOR,
@@ -487,7 +616,9 @@ mod tests {
                     &crate::neutron_star::PulsarConfig::default(),
                     11.8,
                 ),
-                crate::neutron_star::eval_pulsar_pixel,
+                vec![0.0],
+                0,
+                eval_pul_wrap,
             ),
             (
                 &STARS_PHOTO_TRACE_DESCRIPTOR,
@@ -495,7 +626,9 @@ mod tests {
                     crate::stellar::StarPreset::Solar,
                     0.35,
                 ),
-                crate::stellar::eval_photosphere_pixel,
+                sol_tbl,
+                sol_n,
+                eval_pho_wrap,
             ),
             (
                 &STARS_SN_TRACE_DESCRIPTOR,
@@ -503,16 +636,20 @@ mod tests {
                     crate::supernova::SupernovaPreset::KilonovaGw170817,
                     1.5,
                 ),
-                crate::supernova::eval_supernova_pixel,
+                kn_tbl,
+                kn_n,
+                eval_sn_wrap,
             ),
         ];
-        for (desc, u, cpu_fn) in cases {
-            let gpu_img = renderer.render_kernel(desc, &u, w, h, seed)?;
+        for (desc, u, f_buf, f_n, cpu_fn) in cases {
+            let gpu_img = renderer.render_kernel(desc, &u, &f_buf, f_n, w, h, seed)?;
             let mut max_diff = 0.0_f32;
             for py in 0..h {
                 for px in 0..w {
                     let c = cpu_fn(
                         &u,
+                        &f_buf,
+                        f_n,
                         u32::try_from(px).unwrap_or(0),
                         u32::try_from(py).unwrap_or(0),
                         u32::try_from(w).unwrap_or(1),
@@ -554,12 +691,22 @@ mod tests {
             crate::supernova::SupernovaPreset::TypeIiCoreCollapse,
             18.0,
         );
-        let full =
-            renderer.render_kernel(&STARS_SN_TRACE_DESCRIPTOR, &sn_u, w, h, seed)?;
+        let (sn_tbl, sn_n) = crate::supernova::build_parity_supernova_shell_table(2.0);
+        let full = renderer.render_kernel(
+            &STARS_SN_TRACE_DESCRIPTOR,
+            &sn_u,
+            &sn_tbl,
+            sn_n,
+            w,
+            h,
+            seed,
+        )?;
         let half = h / 2;
         let top = renderer.render_tile(
             &STARS_SN_TRACE_DESCRIPTOR,
             &sn_u,
+            &sn_tbl,
+            sn_n,
             w,
             h,
             0,
@@ -569,6 +716,8 @@ mod tests {
         let bot = renderer.render_tile(
             &STARS_SN_TRACE_DESCRIPTOR,
             &sn_u,
+            &sn_tbl,
+            sn_n,
             w,
             h,
             half,

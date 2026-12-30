@@ -317,6 +317,56 @@ impl SphericalShellProfile {
     }
 }
 
+/// Samples a packed stride-8 radial shell table `[r_norm, v0..v6]` via linear
+/// interpolation with endpoint clamping (exact `0`-ULP mirror of
+/// `s_sample_shell8` in `stars_rt.cu`).
+#[must_use]
+pub fn sample_shell_table_8(tbl: &[f64], n_shells: u32, rn: f64) -> [f64; 7] {
+    let mut out = [0.0_f64; 7];
+    let n = usize::try_from(n_shells).unwrap_or(0);
+    if n == 0 || tbl.len() < n.saturating_mul(8) {
+        return out;
+    }
+    let last = n - 1;
+    let r_first = tbl.first().copied().unwrap_or(0.0);
+    let r_last = tbl.get(last.saturating_mul(8)).copied().unwrap_or(1.0);
+    if rn <= r_first || n == 1 {
+        let base = 0_usize;
+        for (j, slot) in out.iter_mut().enumerate() {
+            *slot = tbl.get(base + 1 + j).copied().unwrap_or(0.0);
+        }
+        return out;
+    }
+    if rn >= r_last {
+        let base = last.saturating_mul(8);
+        for (j, slot) in out.iter_mut().enumerate() {
+            *slot = tbl.get(base + 1 + j).copied().unwrap_or(0.0);
+        }
+        return out;
+    }
+    let mut hi = last;
+    for idx in 1..n {
+        if let Some(i) = checked_shell_index(idx, n)
+            && tbl.get(i.saturating_mul(8)).copied().unwrap_or(1.0) >= rn
+        {
+            hi = i;
+            break;
+        }
+    }
+    let lo = hi.saturating_sub(1);
+    let b0 = lo.saturating_mul(8);
+    let b1 = hi.saturating_mul(8);
+    let r0 = tbl.get(b0).copied().unwrap_or(0.0);
+    let r1 = tbl.get(b1).copied().unwrap_or(1.0);
+    let frac = ((rn - r0) / (r1 - r0).max(1.0e-12)).clamp(0.0, 1.0);
+    for (j, slot) in out.iter_mut().enumerate() {
+        let v0 = tbl.get(b0 + 1 + j).copied().unwrap_or(0.0);
+        let v1 = tbl.get(b1 + 1 + j).copied().unwrap_or(v0);
+        *slot = v0 + frac * (v1 - v0);
+    }
+    out
+}
+
 /// Exact ray–sphere outer intersection distance `(t_enter, t_exit)` for a
 /// sphere centered at the origin with radius `radius`.
 #[inline]

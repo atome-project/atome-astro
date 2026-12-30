@@ -2961,4 +2961,102 @@ mod tests {
         assert!(cmp.max_abs_diff <= 1.0e-9);
         Ok(())
     }
+
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test logs graceful skips and postproc bloom/tonemap parity"
+    )]
+    #[test]
+    fn gpu_postproc_bloom_matches_cpu_parity() -> Result<(), McError> {
+        use crate::ppm::{HdrImage, ToneMapMode, encode_ppm_p6_with_mode, f64_to_f32};
+        use crate::render::FrameBuffer;
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_postproc_bloom_matches_cpu_parity: GPU required"
+            );
+            eprintln!("[gpu-test] gpu_postproc_bloom_matches_cpu_parity: skipped");
+            return Ok(());
+        }
+        let rt = match CudaRuntime::try_init(0) {
+            Ok(rt) => rt,
+            Err(e) => {
+                assert!(
+                    !require,
+                    "gpu_postproc_bloom_matches_cpu_parity: init failed: {e}"
+                );
+                eprintln!("[gpu-test] gpu_postproc_bloom_matches_cpu_parity: skipped");
+                return Ok(());
+            }
+        };
+        let cache = PtxDiskCache::from_env_or_temp("atome_astro_postproc_gpu_tests");
+        let pp = GpuPostProc::new(&rt, &cache)?;
+        let (w, h) = (32_usize, 24_usize);
+        let mut img = HdrImage::zeros(w, h);
+        let mut fb = FrameBuffer {
+            width: w,
+            height: h,
+            rgb: vec![[0.0; 3]; w * h],
+            real_collisions: 0,
+            virtual_collisions: 0,
+            boundary_events: 0,
+            horizon_absorptions: 0,
+            red_channel_sum: 0.0,
+            global_red_tally: 0.0,
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let fx = u32::try_from(x).map_or(0.0, f64::from) / 31.0;
+                let fy = u32::try_from(y).map_or(0.0, f64::from) / 23.0;
+                let spike = if x == 16 && y == 12 { 18.0 } else { 0.0 };
+                let r = 0.05 + 2.5 * fx + spike;
+                let g = 0.03 + 1.8 * fy + 0.6 * spike;
+                let b = 0.02 + 1.4 * (1.0 - fx) + 0.3 * spike;
+                let idx = y * w + x;
+                if let Some(p) = img.rgb_f32.get_mut(idx) {
+                    p[0] = f64_to_f32(r);
+                    p[1] = f64_to_f32(g);
+                    p[2] = f64_to_f32(b);
+                }
+                if let Some(p) = fb.rgb.get_mut(idx) {
+                    *p = [r, g, b];
+                }
+            }
+        }
+        let modes = [
+            ToneMapMode::AcesFilmic,
+            ToneMapMode::LuptonAsinh,
+            ToneMapMode::GargantuaOrange,
+            ToneMapMode::JwstInfrared,
+            ToneMapMode::MonochromeBw,
+        ];
+        let hdr_len = format!("P6\n{w} {h}\n255\n").len();
+        for &mode in &modes {
+            for &bloom in &[0.0_f64, 0.55_f64] {
+                let gpu_rgb = pp.encode_hdr_rgb_u8(&rt, &img, bloom, mode)?;
+                let cpu_ppm = encode_ppm_p6_with_mode(&fb, bloom, mode);
+                let cpu_rgb = cpu_ppm.get(hdr_len..).unwrap_or(&[]);
+                assert_eq!(gpu_rgb.len(), cpu_rgb.len());
+                let max_diff = gpu_rgb
+                    .iter()
+                    .zip(cpu_rgb)
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                eprintln!(
+                    "POSTPROC_GPU_PARITY mode={mode:?} bloom={bloom:.2} \
+                     max_byte_diff={max_diff}"
+                );
+                assert!(
+                    max_diff <= 1,
+                    "postproc GPU/CPU mismatch mode={mode:?} bloom={bloom}: {max_diff}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

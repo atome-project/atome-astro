@@ -35,6 +35,7 @@ pub mod hubble;
 pub mod ic;
 pub mod integrator;
 pub mod lbvh;
+pub mod oracles;
 pub mod periodic_hydro;
 pub mod render;
 pub mod sph;

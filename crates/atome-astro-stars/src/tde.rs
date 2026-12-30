@@ -326,6 +326,10 @@ fn apply_bh_potential_accel(state: &mut GalaxyState, cfg: &TdeConfig) {
 /// # Errors
 ///
 /// Returns [`McError::Geometry`] if state validation or LBVH build fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "evolves TDE SPH polytrope with LBVH rebuild, density, forces, and u_int"
+)]
 pub fn step_tde_sph(
     state: &mut GalaxyState,
     gas: &mut GasState,
@@ -360,6 +364,8 @@ pub fn step_tde_sph(
         build_h_by_particle(n, gas, &mut h_by_p);
         lbvh.rebuild_into(state, &mut ws)?;
         compute_sph_density_h(state, gas, &lbvh, &sph)?;
+        build_h_by_particle(n, gas, &mut h_by_p);
+        lbvh.propagate_max_h_smooth(&h_by_p);
         compute_sph_hydro_forces(
             state,
             gas,
@@ -370,7 +376,22 @@ pub fn step_tde_sph(
             &mut sph_az,
             &mut sph_du,
         )?;
-        let _ = (&h_by_p, &sph_du);
+        let u0 = (0.08 * cfg.m_star / cfg.r_star.max(1.0e-3)).max(1.0e-3);
+        for gi in 0..gas.u_int.len() {
+            let du = sph_du.get(gi).copied().unwrap_or(0.0);
+            if let Some(u_val) = gas.u_int.get_mut(gi) {
+                let next_u = (*u_val + dt * du).clamp(1.0e-3, 1.0e4);
+                *u_val = next_u;
+                let p_idx =
+                    usize::try_from(gas.gas_indices.get(gi).copied().unwrap_or(0))
+                        .unwrap_or(gi);
+                if let Some(tk) = state.temp_k.get_mut(p_idx) {
+                    let ratio = (next_u / u0).clamp(0.4, 8.0);
+                    *tk = (4_800.0 + 18_000.0 * (ratio - 0.4).max(0.0) * 0.35)
+                        .clamp(2_500.0, 45_000.0);
+                }
+            }
+        }
         for i in 0..n {
             if let Some(ax) = state.ax.get_mut(i) {
                 *ax = sph_ax.get(i).copied().unwrap_or(0.0);
@@ -413,6 +434,11 @@ pub fn step_tde_sph(
             }
         }
         state.time += dt;
+    }
+    if steps > 0 {
+        build_h_by_particle(n, gas, &mut h_by_p);
+        lbvh.rebuild_into(state, &mut ws)?;
+        compute_sph_density_h(state, gas, &lbvh, &sph)?;
     }
     Ok(())
 }
@@ -523,7 +549,319 @@ pub fn compute_tde_fallback_diagnostics(
     }
 }
 
+// - tde voxel field section                                                          - //
+
+/// Tight-AABB 3D Cartesian voxel grid deposited from evolved TDE SPH particles.
+///
+/// Each voxel stores 4 `f64` channels: `[rho, temp_k, vx, vy]`.
+#[derive(Debug, Clone)]
+pub struct TdeVoxelField {
+    /// Cubic grid resolution `N` (`data.len() == 4 * N * N * N`).
+    pub grid_n: u32,
+    /// Lower world-space AABB corner `[min_x, min_y, min_z]`.
+    pub bbox_min: [f64; 3],
+    /// Reciprocal voxel spacing `[(N - 1) / span_x, ...]`.
+    pub inv_d: [f64; 3],
+    /// Maximum deposited density across all voxels.
+    pub rho_max: f64,
+    /// Flat row-major `[iz][iy][ix][4]` voxel buffer.
+    pub data: Vec<f64>,
+}
+
+/// Deposits evolved 3D SPH particles onto a tight-AABB cubic voxel grid using
+/// the Wendland `C2` kernel (`w(q) = (1 - q/2)^4 * (1 + 2*q)` for `q < 2`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "deposits Wendland C2 kernel onto tight-AABB 3D voxel grid"
+)]
+#[must_use]
+pub fn deposit_tde_sph_voxel_grid(
+    state: &GalaxyState,
+    gas: &GasState,
+    grid_n: u32,
+) -> TdeVoxelField {
+    let gn = grid_n.max(2);
+    let gn_u = usize::try_from(gn).unwrap_or(2);
+    let n_vox = gn_u.saturating_mul(gn_u).saturating_mul(gn_u);
+    let mut data = vec![0.0_f64; n_vox.saturating_mul(4)];
+    let n_p = state.len();
+    if n_p == 0 {
+        return TdeVoxelField {
+            grid_n: gn,
+            bbox_min: [0.0; 3],
+            inv_d: [0.0; 3],
+            rho_max: 0.0,
+            data,
+        };
+    }
+
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut max_h = 0.25_f64;
+    for i in 0..n_p {
+        let px = state.x.get(i).copied().unwrap_or(0.0);
+        let py = state.y.get(i).copied().unwrap_or(0.0);
+        let pz = state.z.get(i).copied().unwrap_or(0.0);
+        lo[0] = lo[0].min(px);
+        lo[1] = lo[1].min(py);
+        lo[2] = lo[2].min(pz);
+        hi[0] = hi[0].max(px);
+        hi[1] = hi[1].max(py);
+        hi[2] = hi[2].max(pz);
+    }
+    for &h in &gas.h_smooth {
+        if h.is_finite() && h > max_h {
+            max_h = h;
+        }
+    }
+    let pad = (2.0 * max_h).max(0.5);
+    let mut bbox_min = [0.0_f64; 3];
+    let mut inv_d = [0.0_f64; 3];
+    let gn_m1 = f64::from(gn - 1);
+    for (a, ((&l_a, &h_a), (bm, id))) in lo
+        .iter()
+        .zip(&hi)
+        .zip(bbox_min.iter_mut().zip(inv_d.iter_mut()))
+        .enumerate()
+    {
+        let _ = a;
+        let b0 = l_a - pad;
+        let b1 = h_a + pad;
+        let span = (b1 - b0).max(1.0);
+        *bm = b0;
+        *id = gn_m1 / span;
+    }
+
+    let f_to_idx = |v: f64| -> usize {
+        let vc = v.max(0.0).min(gn_m1);
+        let mut best = 0_usize;
+        for k in 0..gn_u {
+            if f64::from(u32::try_from(k).unwrap_or(0)) <= vc {
+                best = k;
+            }
+        }
+        best
+    };
+    for gi in 0..gas.gas_indices.len() {
+        let p =
+            usize::try_from(gas.gas_indices.get(gi).copied().unwrap_or(0)).unwrap_or(gi);
+        let px = state.x.get(p).copied().unwrap_or(0.0);
+        let py = state.y.get(p).copied().unwrap_or(0.0);
+        let pz = state.z.get(p).copied().unwrap_or(0.0);
+        let mass = state.mass.get(p).copied().unwrap_or(0.0);
+        let tk = state.temp_k.get(p).copied().unwrap_or(6_500.0);
+        let vx = state.vx.get(p).copied().unwrap_or(0.0);
+        let vy = state.vy.get(p).copied().unwrap_or(0.0);
+        let h = gas.h_smooth.get(gi).copied().unwrap_or(0.35).max(0.18);
+        let sup = 2.0 * h;
+        let ix0 = f_to_idx(((px - sup - bbox_min[0]) * inv_d[0]).floor());
+        let ix1 = f_to_idx(((px + sup - bbox_min[0]) * inv_d[0]).ceil());
+        let iy0 = f_to_idx(((py - sup - bbox_min[1]) * inv_d[1]).floor());
+        let iy1 = f_to_idx(((py + sup - bbox_min[1]) * inv_d[1]).ceil());
+        let iz0 = f_to_idx(((pz - sup - bbox_min[2]) * inv_d[2]).floor());
+        let iz1 = f_to_idx(((pz + sup - bbox_min[2]) * inv_d[2]).ceil());
+        for iz in iz0..=iz1 {
+            let gz = bbox_min[2] + f64::from(u32::try_from(iz).unwrap_or(0)) / inv_d[2];
+            let dz = gz - pz;
+            for iy in iy0..=iy1 {
+                let gy =
+                    bbox_min[1] + f64::from(u32::try_from(iy).unwrap_or(0)) / inv_d[1];
+                let dy = gy - py;
+                for ix in ix0..=ix1 {
+                    let gx = bbox_min[0]
+                        + f64::from(u32::try_from(ix).unwrap_or(0)) / inv_d[0];
+                    let dx = gx - px;
+                    let q = (dx * dx + dy * dy + dz * dz).sqrt() / h;
+                    if q < 2.0 {
+                        let t = 1.0 - 0.5 * q;
+                        let t2 = t * t;
+                        let w = mass * (t2 * t2) * (1.0 + 2.0 * q);
+                        let off = ((iz * gn_u + iy) * gn_u + ix) * 4;
+                        if let Some(c0) = data.get_mut(off) {
+                            *c0 += w;
+                        }
+                        if let Some(c1) = data.get_mut(off + 1) {
+                            *c1 += w * tk;
+                        }
+                        if let Some(c2) = data.get_mut(off + 2) {
+                            *c2 += w * vx;
+                        }
+                        if let Some(c3) = data.get_mut(off + 3) {
+                            *c3 += w * vy;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rho_max = 0.0_f64;
+    for v in 0..n_vox {
+        let off = v * 4;
+        let rho = data.get(off).copied().unwrap_or(0.0);
+        if rho > 1.0e-18 {
+            let inv_r = 1.0 / rho;
+            if let Some(c1) = data.get_mut(off + 1) {
+                *c1 *= inv_r;
+            }
+            if let Some(c2) = data.get_mut(off + 2) {
+                *c2 *= inv_r;
+            }
+            if let Some(c3) = data.get_mut(off + 3) {
+                *c3 *= inv_r;
+            }
+            if rho > rho_max {
+                rho_max = rho;
+            }
+        }
+    }
+
+    TdeVoxelField {
+        grid_n: gn,
+        bbox_min,
+        inv_d,
+        rho_max,
+        data,
+    }
+}
+
+/// Deterministic small `8x8x8` voxel field shared identically by CPU/C++20 parity.
+#[must_use]
+pub fn build_parity_tde_voxel_field() -> TdeVoxelField {
+    let gn = 8_u32;
+    let gn_u = 8_usize;
+    let mut data = vec![0.0_f64; gn_u * gn_u * gn_u * 4];
+    let bbox_min = [-10.0, -10.0, -4.0];
+    let inv_d = [7.0 / 20.0, 7.0 / 20.0, 7.0 / 8.0];
+    let mut rho_max = 0.0_f64;
+    for iz in 0..gn_u {
+        let z = bbox_min[2] + f64::from(u32::try_from(iz).unwrap_or(0)) / inv_d[2];
+        for iy in 0..gn_u {
+            let y = bbox_min[1] + f64::from(u32::try_from(iy).unwrap_or(0)) / inv_d[1];
+            for ix in 0..gn_u {
+                let x =
+                    bbox_min[0] + f64::from(u32::try_from(ix).unwrap_or(0)) / inv_d[0];
+                let r = x.hypot(y);
+                let d_ring = (r - 4.5) / 2.6;
+                let d_z = z / 1.8;
+                let rho = (-(d_ring * d_ring) - d_z * d_z).exp();
+                let tk = 6_000.0 + 12_000.0 * rho;
+                let vx = -y * 0.08;
+                let vy = x * 0.08;
+                let off = ((iz * gn_u + iy) * gn_u + ix) * 4;
+                if let Some(s) = data.get_mut(off..off + 4) {
+                    s.copy_from_slice(&[rho, tk, vx, vy]);
+                }
+                if rho > rho_max {
+                    rho_max = rho;
+                }
+            }
+        }
+    }
+    TdeVoxelField {
+        grid_n: gn,
+        bbox_min,
+        inv_d,
+        rho_max,
+        data,
+    }
+}
+
+/// Trilinearly samples the packed 4-channel SPH voxel grid `[rho, T, vx, vy]`
+/// (exact `0`-ULP mirror of `s_sample_tde_voxel` in `stars_rt.cu`).
+#[must_use]
+pub fn sample_tde_voxel_trilinear(
+    field: &[f64],
+    grid_n: u32,
+    bbox_min: [f64; 3],
+    inv_d: [f64; 3],
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> [f64; 4] {
+    if grid_n < 2 || inv_d[0] <= 0.0 || inv_d[1] <= 0.0 || inv_d[2] <= 0.0 {
+        return [0.0; 4];
+    }
+    let gn = usize::try_from(grid_n).unwrap_or(2);
+    let need = gn.saturating_mul(gn).saturating_mul(gn).saturating_mul(4);
+    if field.len() < need {
+        return [0.0; 4];
+    }
+    let max_f = f64::from(grid_n - 1);
+    let gx = (px - bbox_min[0]) * inv_d[0];
+    let gy = (py - bbox_min[1]) * inv_d[1];
+    let gz = (pz - bbox_min[2]) * inv_d[2];
+    if gx < 0.0 || gx > max_f || gy < 0.0 || gy > max_f || gz < 0.0 || gz > max_f {
+        return [0.0; 4];
+    }
+    let ix0_f = gx.floor().clamp(0.0, max_f);
+    let iy0_f = gy.floor().clamp(0.0, max_f);
+    let iz0_f = gz.floor().clamp(0.0, max_f);
+    let fx = gx - ix0_f;
+    let fy = gy - iy0_f;
+    let fz = gz - iz0_f;
+    let mut ix0 = 0_usize;
+    let mut iy0 = 0_usize;
+    let mut iz0 = 0_usize;
+    for k in 0..gn {
+        let kf = f64::from(u32::try_from(k).unwrap_or(0));
+        if kf <= ix0_f {
+            ix0 = k;
+        }
+        if kf <= iy0_f {
+            iy0 = k;
+        }
+        if kf <= iz0_f {
+            iz0 = k;
+        }
+    }
+    let ix1 = (ix0 + 1).min(gn - 1);
+    let iy1 = (iy0 + 1).min(gn - 1);
+    let iz1 = (iz0 + 1).min(gn - 1);
+    let mut out = [0.0_f64; 4];
+    for (ch, slot) in out.iter_mut().enumerate() {
+        let rd = |ix: usize, iy: usize, iz: usize| -> f64 {
+            let off = ((iz * gn + iy) * gn + ix) * 4 + ch;
+            field.get(off).copied().unwrap_or(0.0)
+        };
+        let c000 = rd(ix0, iy0, iz0);
+        let c100 = rd(ix1, iy0, iz0);
+        let c010 = rd(ix0, iy1, iz0);
+        let c110 = rd(ix1, iy1, iz0);
+        let c001 = rd(ix0, iy0, iz1);
+        let c101 = rd(ix1, iy0, iz1);
+        let c011 = rd(ix0, iy1, iz1);
+        let c111 = rd(ix1, iy1, iz1);
+        let c00 = c000 + fx * (c100 - c000);
+        let c10 = c010 + fx * (c110 - c010);
+        let c01 = c001 + fx * (c101 - c001);
+        let c11 = c011 + fx * (c111 - c011);
+        let c0 = c00 + fy * (c10 - c00);
+        let c1 = c01 + fy * (c11 - c01);
+        *slot = c0 + fz * (c1 - c0);
+    }
+    out
+}
+
 // - tde ray-tracing renderer section                                                 - //
+
+/// Packs TDE camera/stream uniforms (`24` `f64`s) with evolved SPH voxel metadata.
+#[must_use]
+pub fn pack_tde_uniforms_with_field(
+    cfg: &TdeConfig,
+    phase: f64,
+    field: &TdeVoxelField,
+) -> [f64; 24] {
+    let mut u = pack_tde_uniforms(cfg, phase);
+    u[17] = 1.0 / field.rho_max.max(1.0e-12);
+    u[18] = field.bbox_min[0];
+    u[19] = field.bbox_min[1];
+    u[20] = field.bbox_min[2];
+    u[21] = field.inv_d[0];
+    u[22] = field.inv_d[1];
+    u[23] = field.inv_d[2];
+    u
+}
 
 /// Packs TDE camera/stream uniforms (`24` `f64`s) for `stars_tde_trace`.
 #[must_use]
@@ -599,19 +937,37 @@ pub fn eval_tde_pixel(
     seed: u64,
 ) -> [f64; 3] {
     let nodes = build_tde_stream_nodes(u[13], u[14]);
-    eval_tde_pixel_with_nodes(u, px, py, width, height, seed, &nodes)
+    eval_tde_pixel_with_field(u, &[], 0, px, py, width, height, seed, &nodes)
 }
 
 /// Fast-path TDE pixel evaluator accepting frame-cached stream nodes.
+#[must_use]
+pub fn eval_tde_pixel_with_nodes(
+    u: &[f64; 24],
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    seed: u64,
+    stream_nodes: &[([f64; 3], f64, f64); 72],
+) -> [f64; 3] {
+    eval_tde_pixel_with_field(u, &[], 0, px, py, width, height, seed, stream_nodes)
+}
+
+/// Field-coupled TDE pixel evaluator sampling the evolved 3D SPH voxel grid
+/// (exact `0`-ULP mirror of `stars_tde_trace` in `stars_rt.cu`).
 #[must_use]
 #[allow(
     clippy::too_many_lines,
     clippy::manual_midpoint,
     clippy::imprecise_flops,
+    clippy::too_many_arguments,
     reason = "exact 0-ULP expression mirror of stars_tde_trace in stars_rt.cu"
 )]
-pub fn eval_tde_pixel_with_nodes(
+pub fn eval_tde_pixel_with_field(
     u: &[f64; 24],
+    field_f64: &[f64],
+    field_n: u32,
     px: u32,
     py: u32,
     width: u32,
@@ -682,52 +1038,75 @@ pub fn eval_tde_pixel_with_nodes(
         let zm = 0.5 * (z + nz);
         let rm = (xm * xm + ym * ym + zm * zm).sqrt().max(r_s);
 
-        // 1. Newborn eccentric shock-heated accretion torus around the BH.
-        let r_cyl = (xm * xm + ym * ym).sqrt();
-        if r_cyl > r_s * 1.35 && r_cyl < 11.5 && zm.abs() < 2.4 {
-            let e_ecc = 0.42;
-            let phi_d = 0.35 + phase * 0.2;
-            let cos_d = (xm * phi_d.cos() + ym * phi_d.sin()) / r_cyl.max(1.0e-6);
-            let r_ell = r_cyl * (1.0 + e_ecc * cos_d);
-            let d_ring = ((r_ell - 4.1) / 2.3).abs();
-            let h_scale = 0.22 + 0.08 * r_cyl;
-            let vert = (-(zm * zm) / (2.0 * h_scale * h_scale)).exp();
-            let swirl = 0.62
-                + 0.38 * ((r_cyl * 1.9 + xm * 0.7 - ym * 0.6 - phase * 2.0).sin())
-                + 0.22 * fbm_vnoise3(xm * 1.45, ym * 1.45, zm * 1.45);
-            let disk_em = 0.34 * (-d_ring * d_ring).exp() * vert * swirl.max(0.08);
-            // Relativistic Doppler beaming of prograde orbit.
-            let b_orb = (0.48 * (r_s / rm).sqrt()).min(0.62);
-            let vtx = -ym / r_cyl.max(1.0e-6);
-            let vty = xm / r_cyl.max(1.0e-6);
-            let mu_v = -(vtx * vx + vty * vy);
-            let dop = (1.0 / (1.0 - b_orb * mu_v)).clamp(0.45, 2.8);
-            let t_disk =
-                (4_200.0 + 14_500.0 * (r_s / rm).sqrt() * dop).clamp(2_000.0, 35_000.0);
-            let tint = star_blackbody_tint(t_disk);
-            let boost = dop * dop * 0.55;
-            er += disk_em * boost * tint[0] * ds;
-            eg += disk_em * boost * tint[1] * ds;
-            eb += disk_em * boost * tint[2] * ds;
-        }
+        if field_n >= 2 && u[21] > 0.0 {
+            let smp = sample_tde_voxel_trilinear(
+                field_f64,
+                field_n,
+                [u[18], u[19], u[20]],
+                [u[21], u[22], u[23]],
+                xm,
+                ym,
+                zm,
+            );
+            let rho_n = (smp[0] * u[17]).clamp(0.0, 2.0);
+            if rho_n > 1.0e-4 {
+                let b_dot = (smp[2] * vx + smp[3] * vy).clamp(-0.55, 0.55);
+                let dop = (1.0 / (1.0 - b_dot)).clamp(0.45, 2.8);
+                let t_sph = (smp[1] * dop).clamp(2_000.0, 38_000.0);
+                let tint = star_blackbody_tint(t_sph);
+                let turb = (0.70 + 0.60 * fbm_vnoise3(xm * 1.45, ym * 1.45, zm * 1.45))
+                    .clamp(0.15, 1.8);
+                let em = 0.24 * rho_n * (dop * dop) * turb * ds;
+                er += em * tint[0];
+                eg += em * tint[1];
+                eb += em * tint[2];
+            }
+        } else {
+            // 1. Analytic eccentric accretion torus (legacy field_n == 0 path).
+            let r_cyl = (xm * xm + ym * ym).sqrt();
+            if r_cyl > r_s * 1.35 && r_cyl < 11.5 && zm.abs() < 2.4 {
+                let e_ecc = 0.42;
+                let phi_d = 0.35 + phase * 0.2;
+                let cos_d = (xm * phi_d.cos() + ym * phi_d.sin()) / r_cyl.max(1.0e-6);
+                let r_ell = r_cyl * (1.0 + e_ecc * cos_d);
+                let d_ring = ((r_ell - 4.1) / 2.3).abs();
+                let h_scale = 0.22 + 0.08 * r_cyl;
+                let vert = (-(zm * zm) / (2.0 * h_scale * h_scale)).exp();
+                let swirl = 0.62
+                    + 0.38 * ((r_cyl * 1.9 + xm * 0.7 - ym * 0.6 - phase * 2.0).sin())
+                    + 0.22 * fbm_vnoise3(xm * 1.45, ym * 1.45, zm * 1.45);
+                let disk_em = 0.34 * (-d_ring * d_ring).exp() * vert * swirl.max(0.08);
+                let b_orb = (0.48 * (r_s / rm).sqrt()).min(0.62);
+                let vtx = -ym / r_cyl.max(1.0e-6);
+                let vty = xm / r_cyl.max(1.0e-6);
+                let mu_v = -(vtx * vx + vty * vy);
+                let dop = (1.0 / (1.0 - b_orb * mu_v)).clamp(0.45, 2.8);
+                let t_disk = (4_200.0 + 14_500.0 * (r_s / rm).sqrt() * dop)
+                    .clamp(2_000.0, 35_000.0);
+                let tint = star_blackbody_tint(t_disk);
+                let boost = dop * dop * 0.55;
+                er += disk_em * boost * tint[0] * ds;
+                eg += disk_em * boost * tint[1] * ds;
+                eb += disk_em * boost * tint[2] * ds;
+            }
 
-        // 2. Continuous curved parabolic tidal debris stream + outer tail (72 nodes).
-        for &(node_pos, w_stream, heat) in stream_nodes {
-            let ddx = xm - node_pos[0];
-            let ddy = ym - node_pos[1];
-            let ddz = zm - node_pos[2];
-            let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-            if d2 < w_stream * w_stream * 8.0 {
-                let core = (-d2 / (w_stream * w_stream)).exp();
-                let turb = (0.78
-                    + 0.22 * ((xm * 2.3 - ym * 1.9 + zm * 2.7).sin())
-                    + 0.28 * fbm_vnoise3(xm * 1.45, ym * 1.45, zm * 1.45))
-                .max(0.15);
-                // Shock-heated blue-white inner stream cooling to amber tail.
-                let em = (0.052 + 0.105 * heat) * core * turb * ds;
-                er += em * (0.98 + 0.42 * (1.0 - heat));
-                eg += em * (0.56 + 0.52 * heat);
-                eb += em * (0.24 + 0.92 * heat);
+            // 2. Analytic parabolic stream nodes (legacy field_n == 0 path).
+            for &(node_pos, w_stream, heat) in stream_nodes {
+                let ddx = xm - node_pos[0];
+                let ddy = ym - node_pos[1];
+                let ddz = zm - node_pos[2];
+                let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                if d2 < w_stream * w_stream * 8.0 {
+                    let core = (-d2 / (w_stream * w_stream)).exp();
+                    let turb = (0.78
+                        + 0.22 * ((xm * 2.3 - ym * 1.9 + zm * 2.7).sin())
+                        + 0.28 * fbm_vnoise3(xm * 1.45, ym * 1.45, zm * 1.45))
+                    .max(0.15);
+                    let em = (0.052 + 0.105 * heat) * core * turb * ds;
+                    er += em * (0.98 + 0.42 * (1.0 - heat));
+                    eg += em * (0.56 + 0.52 * heat);
+                    eb += em * (0.24 + 0.92 * heat);
+                }
             }
         }
 
@@ -790,7 +1169,8 @@ pub fn render_tde_cpu(
         step_tde_sph(&mut state, &mut gas, cfg, steps)?;
     }
     let diag = compute_tde_fallback_diagnostics(&state, cfg);
-    let u = pack_tde_uniforms(cfg, state.time * 0.08);
+    let field = deposit_tde_sph_voxel_grid(&state, &gas, 32);
+    let u = pack_tde_uniforms_with_field(cfg, state.time * 0.08, &field);
     let nodes = build_tde_stream_nodes(u[13], u[14]);
     let img = render_tile_parallel_rows(
         width,
@@ -799,7 +1179,17 @@ pub fn render_tde_cpu(
         height,
         default_cpu_threads(),
         |px_u, py_u, w_u32, h_u32| {
-            eval_tde_pixel_with_nodes(&u, px_u, py_u, w_u32, h_u32, cfg.seed, &nodes)
+            eval_tde_pixel_with_field(
+                &u,
+                &field.data,
+                field.grid_n,
+                px_u,
+                py_u,
+                w_u32,
+                h_u32,
+                cfg.seed,
+                &nodes,
+            )
         },
     );
     Ok((img, diag))

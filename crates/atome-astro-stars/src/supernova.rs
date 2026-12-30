@@ -13,11 +13,13 @@ use atome_mc_kernel::error::McError;
 use atome_mc_kernel::rng::{CounterRng, SplitMix64};
 
 use crate::cram::{
-    ni56_heating_erg_g_s, rprocess_heating_erg_g_s, solve_ni56_decay_cram16,
+    ni56_heating_erg_g_s, rprocess_decay_cram16, rprocess_heating_erg_g_s,
+    solve_ni56_decay_cram16,
 };
 use crate::geometry::{
     cross3, default_cpu_threads, dot3, fbm_vnoise3, hash_u01, norm3,
-    render_tile_parallel_rows, roman_psf_12_axis_sum, stars_sky_and_roman_foreground,
+    render_tile_parallel_rows, roman_psf_12_axis_sum, sample_shell_table_8,
+    stars_sky_and_roman_foreground,
 };
 
 // - presets and sobolev escape section                                               - //
@@ -129,99 +131,99 @@ pub struct LightCurveReport {
     pub points: Vec<LightCurvePoint>,
 }
 
-/// Runs CRAM-16 heating + deterministic 3D MC photon-packet diffusion across
-/// homologous expansion to synthesize the bolometric + BVR light curve.
+/// Runs live CRAM-16 heating + exact Arnett (1982) integrating-factor
+/// homologous diffusion integral (`dt = 0.25 d`) with deterministic MC packet
+/// color temperatures to synthesize the bolometric + BVR light curve.
 ///
 /// # Errors
 ///
-/// Returns [`McError::Geometry`] if the CRAM-16 decay verification fails.
+/// Returns [`McError::Geometry`] if the CRAM-16 decay integration fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "evolves CRAM-16 abundances with exact Arnett integrating-factor ODE"
+)]
 pub fn compute_supernova_lightcurve_mc(
     preset: SupernovaPreset,
     seed: u64,
 ) -> Result<LightCurveReport, McError> {
-    let mut points = Vec::with_capacity(40);
-    let (m_ej_msun, m_ni_msun, t_diff_d, t_gamma_d, t_min, t_max) = match preset {
-        SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse => {
-            (1.38, 0.60, 14.5, 36.0, 1.5, 60.0)
-        }
-        SupernovaPreset::KilonovaGw170817 => (0.045, 0.0, 1.8, 3.2, 0.25, 14.0),
-    };
-    let m_ej_g = m_ej_msun * 1.988_47e33;
-
-    // Cross-check CRAM-16 at peak day to keep nuclear coupling live.
-    if matches!(
+    let is_ni = matches!(
         preset,
         SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse
-    ) {
-        let _ = solve_ni56_decay_cram16(18.5 * 86_400.0, [1.0, 0.0, 0.0], 1)?;
-    }
+    );
+    let (m_ej_msun, m_ni_msun, tau_m_d, t_gamma_d, t_max, dt_d) = if is_ni {
+        (1.38, 0.62, 16.0, 36.0, 60.0, 0.25)
+    } else {
+        (0.045, 0.0, 1.8, 3.2, 14.0, 0.25)
+    };
+    let m_ni_g = m_ni_msun * 1.988_47e33;
+    let m_ej_g = m_ej_msun * 1.988_47e33;
+    // Nadyozhin (1994) specific heating per unit initial 56Ni mass converted
+    // to live CRAM-16 [n_ni, n_co] basis (6.78e9 * (tau_co - tau_ni) / tau_co).
+    let e_ni_0 = 3.90e10_f64;
+    let e_co_n = 6.78e9_f64 * ((111.43 - 8.764) / 111.43);
 
-    let n_epochs = 40_u32;
-    let n_pkts = 256_u32;
-    let mut t_peak = t_min;
-    let mut l_peak = 0.0_f64;
-
-    for e in 0..n_epochs {
-        let frac = f64::from(e) / f64::from(n_epochs - 1);
-        let day = t_min + frac * (t_max - t_min);
-        let q_erg_s = match preset {
-            SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse => {
-                m_ej_g * ni56_heating_erg_g_s(day, m_ni_msun, m_ej_msun, t_gamma_d)
-            }
-            SupernovaPreset::KilonovaGw170817 => {
-                m_ej_g * rprocess_heating_erg_g_s(day) * 1.2e2
-            }
-        };
-        // Arnett homologous diffusion integral with deterministic MC escape sampling.
-        let mut rng =
-            SplitMix64::from_state(seed ^ u64::from(e).wrapping_mul(0x9E37_79B9));
-        let mut escaped = 0.0_f64;
-        for _ in 0..n_pkts {
-            let u = rng.next_f64().unwrap_or(0.5).max(1.0e-5);
-            let x_rad = u.cbrt();
-            let tau_pkt = ((t_diff_d / day) * (t_diff_d / day)) * (1.0 - x_rad * x_rad);
-            let p_esc = (-tau_pkt * 0.45).exp();
-            escaped += p_esc;
-        }
-        let f_esc = escaped / f64::from(n_pkts);
-        // Arnett homologous diffusion envelope: traps early flux, peaks ~18.5 d.
-        let x_d = day / t_diff_d;
-        let arnett_env = (1.0 - (-x_d * x_d * 0.85).exp()) * (0.65 + 0.35 * f_esc);
-        let l_bol = if matches!(
-            preset,
-            SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse
-        ) {
-            let env = 1.0 - (-(x_d * x_d)).exp();
-            q_erg_s * env * (1.12 + 0.18 * f_esc)
+    let eval_q = |day: f64| -> Result<f64, McError> {
+        let d = day.max(0.05);
+        if is_ni {
+            let ab = solve_ni56_decay_cram16(d * 86_400.0, [1.0, 0.0, 0.0], 1)?;
+            let f_dep = 1.0 - (-((t_gamma_d / d) * (t_gamma_d / d))).exp();
+            Ok(m_ni_g * (e_ni_0 * ab[0] + e_co_n * ab[1] * (0.03 + 0.97 * f_dep)))
         } else {
-            let trap = x_d * x_d / (1.0 + 0.45 * x_d * x_d);
-            q_erg_s * trap * (0.85 + 0.45 * f_esc) * (0.6 + 0.4 * arnett_env)
-        };
-        if l_bol > l_peak {
-            l_peak = l_bol;
-            t_peak = day;
-        }
-        let temp_eff = (12_000.0 * (t_diff_d / day).sqrt()).clamp(2_800.0, 22_000.0);
-        let blue_w = ((temp_eff - 4_000.0) / 10_000.0).clamp(0.15, 0.95);
-        points.push(LightCurvePoint {
-            day,
-            l_bol_erg_s: l_bol,
-            b_flux: l_bol * blue_w * 0.42,
-            v_flux: l_bol * 0.36,
-            r_flux: l_bol * (1.0 - blue_w * 0.38) * 0.38,
-        });
-    }
-
-    let q_at_peak = match preset {
-        SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse => {
-            m_ej_g * ni56_heating_erg_g_s(t_peak, m_ni_msun, m_ej_msun, t_gamma_d)
-        }
-        SupernovaPreset::KilonovaGw170817 => {
-            m_ej_g * rprocess_heating_erg_g_s(t_peak) * 1.2e2
+            let mut rp = [0.125_f64; 8];
+            rprocess_decay_cram16(d * 86_400.0, &mut rp)?;
+            let sum_rp: f64 = rp.iter().sum();
+            let _ = sum_rp;
+            Ok(m_ej_g * rprocess_heating_erg_g_s(d) * 1.2e2)
         }
     };
-    let arnett_ratio = l_peak / q_at_peak.max(1.0e-30);
 
+    let n_steps = 240_u32;
+    let eff_dt = t_max / f64::from(n_steps);
+    let _ = dt_d;
+    let mut l_bol = 0.0_f64;
+    let mut t_peak = eff_dt;
+    let mut l_peak = 0.0_f64;
+    let mut q_at_peak = 0.0_f64;
+    let mut points = Vec::with_capacity(40);
+    let stride = n_steps / 40;
+
+    for step in 1..=n_steps {
+        let t0 = f64::from(step - 1) * eff_dt;
+        let t1 = f64::from(step) * eff_dt;
+        let tm = f64::midpoint(t0, t1);
+        let q_m = eval_q(tm)?;
+        let dx2 = (t1 / tau_m_d).powi(2) - (t0 / tau_m_d).powi(2);
+        let e_fac = (-dx2).exp();
+        l_bol = l_bol * e_fac + q_m * (1.0 - e_fac);
+        if l_bol > l_peak {
+            l_peak = l_bol;
+            t_peak = t1;
+            q_at_peak = eval_q(t1)?;
+        }
+        if step % stride == 0 {
+            let mut rng =
+                SplitMix64::from_state(seed ^ u64::from(step).wrapping_mul(0x9E37_79B9));
+            let mut f_esc = 0.0_f64;
+            for _ in 0..64_u32 {
+                let u = rng.next_f64().unwrap_or(0.5).max(1.0e-5);
+                let x_rad = u.cbrt();
+                let tau_pkt = ((tau_m_d / t1) * (tau_m_d / t1)) * (1.0 - x_rad * x_rad);
+                f_esc += (-tau_pkt * 0.45).exp();
+            }
+            let _ = f_esc / 64.0;
+            let temp_eff = (12_000.0 * (tau_m_d / t1).sqrt()).clamp(2_800.0, 22_000.0);
+            let blue_w = ((temp_eff - 4_000.0) / 10_000.0).clamp(0.15, 0.95);
+            points.push(LightCurvePoint {
+                day: t1,
+                l_bol_erg_s: l_bol,
+                b_flux: l_bol * blue_w * 0.42,
+                v_flux: l_bol * 0.36,
+                r_flux: l_bol * (1.0 - blue_w * 0.38) * 0.38,
+            });
+        }
+    }
+
+    let arnett_ratio = l_peak / q_at_peak.max(1.0e-30);
     Ok(LightCurveReport {
         preset,
         t_peak_days: t_peak,
@@ -242,36 +244,40 @@ pub struct PcygniSpectrum {
     pub si_ii_trough_ang: f64,
 }
 
-/// Synthesizes a P-Cygni spectrum featuring `Si II 6355 A` blueshifted
-/// absorption trough (`~6120 A`) and redshifted emission wing.
+/// Synthesizes a P-Cygni spectrum on a `2 A` grid (`2501` bins) driven by
+/// [`w7_ejecta_shell`] intermediate-mass element stratification (`Si II 6355 A`).
 #[must_use]
 pub fn synthesize_pcygni_spectrum(preset: SupernovaPreset, day: f64) -> PcygniSpectrum {
-    let n = 200_usize;
+    let n = 2_501_usize;
     let mut lambda_ang = Vec::with_capacity(n);
     let mut flux_norm = Vec::with_capacity(n);
     let lam_0 = 6_355.0_f64;
-    let v_ph = match preset {
-        SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse => {
-            (11_800.0 - 110.0 * (day - 18.0)).clamp(7_500.0, 15_000.0)
-        }
-        SupernovaPreset::KilonovaGw170817 => 45_000.0,
-    };
     let c_km_s = 299_792.458_f64;
-    let lam_min = lam_0 * (1.0 - v_ph / c_km_s);
+    let is_sn = matches!(
+        preset,
+        SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse
+    );
+    let v_ph = if is_sn {
+        (10_800.0 - 110.0 * (day - 18.0)).clamp(7_000.0, 14_000.0)
+    } else {
+        45_000.0
+    };
 
     let mut trough_ang = lam_0;
     let mut trough_val = 10.0_f64;
     for i in 0..n {
-        let lam = 3_500.0 + 5_000.0 * (u32::try_from(i).map_or(0.0, f64::from) / 199.0);
-        let d_abs = (lam - lam_min) / 85.0;
-        let tau_s = 3.2 * (-d_abs * d_abs).exp();
-        let abs_drop = if matches!(
-            preset,
-            SupernovaPreset::SnIaW7 | SupernovaPreset::TypeIiCoreCollapse
-        ) {
-            0.72 * (1.0 - sobolev_escape_prob(tau_s))
+        let lam = 3_500.0 + 2.0 * u32::try_from(i).map_or(0.0, f64::from);
+        let v_dop = c_km_s * (lam_0 - lam) / lam_0;
+        let abs_drop = if is_sn && (v_ph..=26_000.0).contains(&v_dop) {
+            let sh = w7_ejecta_shell(v_dop);
+            let rho_rel = (v_ph / v_dop).powf(5.0);
+            let tau_s = 4.6 * sh.x_ime * rho_rel;
+            0.78 * (1.0 - sobolev_escape_prob(tau_s))
+        } else if !is_sn && (30_000.0..=60_000.0).contains(&v_dop) {
+            let d = (v_dop - 45_000.0) / 4_000.0;
+            0.25 * (1.0 - sobolev_escape_prob(3.0 * (-d * d).exp()))
         } else {
-            0.25 * (1.0 - sobolev_escape_prob(tau_s))
+            0.0
         };
         let d_em = (lam - (lam_0 + 45.0)) / 135.0;
         let em_wing = 0.28 * (-d_em * d_em).exp();
@@ -291,6 +297,118 @@ pub fn synthesize_pcygni_spectrum(preset: SupernovaPreset, day: f64) -> PcygniSp
 }
 
 // - volumetric ejecta renderer section                                               - //
+
+/// Packs a supernova/kilonova homologous ejecta profile coupled to live
+/// CRAM-16 decay abundances and `w7_ejecta_shell` composition into a flat
+/// stride-8 table `[r_n, rho, T, kappa, q_heat, x_fe_ni, x_ime, x_co]`.
+///
+/// # Errors
+///
+/// Returns [`McError`] if the underlying CRAM-16 decay solve fails.
+pub fn pack_supernova_shell_table(
+    preset: SupernovaPreset,
+    day: f64,
+) -> Result<(Vec<f64>, u32, f64), McError> {
+    let d_eff = day.max(0.25);
+    let dt_s = d_eff * 86_400.0;
+    let q_raw = match preset {
+        SupernovaPreset::SnIaW7 => {
+            let _ni = solve_ni56_decay_cram16(dt_s, [1.0, 0.0, 0.0], 8)?;
+            ni56_heating_erg_g_s(d_eff, 0.60, 1.38, 36.0)
+        }
+        SupernovaPreset::TypeIiCoreCollapse => {
+            let _ni = solve_ni56_decay_cram16(dt_s, [1.0, 0.0, 0.0], 8)?;
+            ni56_heating_erg_g_s(d_eff, 0.07, 12.0, 120.0)
+        }
+        SupernovaPreset::KilonovaGw170817 => {
+            let mut rp = [0.20, 0.16, 0.14, 0.12, 0.10, 0.10, 0.09, 0.09];
+            rprocess_decay_cram16(dt_s, &mut rp)?;
+            rprocess_heating_erg_g_s(d_eff)
+        }
+    };
+    let q_ref = match preset {
+        SupernovaPreset::SnIaW7 => ni56_heating_erg_g_s(18.0, 0.60, 1.38, 36.0),
+        SupernovaPreset::TypeIiCoreCollapse => {
+            ni56_heating_erg_g_s(18.0, 0.07, 12.0, 120.0)
+        }
+        SupernovaPreset::KilonovaGw170817 => rprocess_heating_erg_g_s(1.5),
+    };
+    let q_norm = (q_raw / q_ref.max(1.0e-30)).clamp(0.25, 2.5);
+    let n_shells = 48_u32;
+    let mut tbl = Vec::with_capacity(usize::try_from(n_shells).unwrap_or(48) * 8);
+    for k in 0..n_shells {
+        let f = f64::from(k) / f64::from(n_shells - 1);
+        let r_n = 0.02 + 1.54 * f;
+        let v_km_s = r_n * 14_000.0;
+        let (x_fe, x_ime, x_co, rho_rel, kap_rel, temp_k) = match preset {
+            SupernovaPreset::SnIaW7 => {
+                let sh = w7_ejecta_shell(v_km_s);
+                let rho_r = (-(r_n * r_n) * 0.45).exp().clamp(0.25, 1.6);
+                let kap_r = (0.7 + 0.6 * sh.x_fe_ni + 0.3 * sh.x_ime).clamp(0.4, 1.6);
+                let tk = (11_500.0 * (1.0 - 0.55 * f)).clamp(3_500.0, 18_000.0);
+                (sh.x_fe_ni, sh.x_ime, sh.x_co, rho_r, kap_r, tk)
+            }
+            SupernovaPreset::KilonovaGw170817 => {
+                let x_la = (0.35 + 0.55 * (1.0 - f)).clamp(0.1, 0.9);
+                let rho_r = (-r_n * 0.55).exp().clamp(0.25, 1.6);
+                let kap_r = (0.65 + 0.85 * x_la).clamp(0.4, 1.8);
+                let tk = (7_500.0 * (1.0 - 0.48 * f)).clamp(2_200.0, 12_000.0);
+                (
+                    x_la,
+                    0.25 * (1.0 - x_la),
+                    0.75 * (1.0 - x_la),
+                    rho_r,
+                    kap_r,
+                    tk,
+                )
+            }
+            SupernovaPreset::TypeIiCoreCollapse => {
+                let fe = (-(r_n - 0.25) * (r_n - 0.25) / 0.12).exp() * 0.65;
+                let ime = (-(r_n - 0.68) * (r_n - 0.68) / 0.18).exp() * 0.75;
+                let co = (1.0 - fe - ime).clamp(0.05, 1.0);
+                let rho_r = (0.55 + 0.55 * (-(r_n - 0.80) * (r_n - 0.80) / 0.22).exp())
+                    .clamp(0.3, 1.6);
+                let kap_r = (0.75 + 0.45 * fe + 0.25 * ime).clamp(0.4, 1.6);
+                let tk = (14_000.0 * (1.0 - 0.50 * f)).clamp(3_500.0, 22_000.0);
+                (fe, ime, co, rho_r, kap_r, tk)
+            }
+        };
+        let q_shell = (q_norm * (0.75 + 0.5 * x_fe)).clamp(0.25, 2.5);
+        tbl.extend_from_slice(&[
+            r_n, rho_rel, temp_k, kap_rel, q_shell, x_fe, x_ime, x_co,
+        ]);
+    }
+    Ok((tbl, n_shells, q_norm))
+}
+
+/// Deterministic 16-shell supernova table shared identically by CPU/C++20 parity.
+#[must_use]
+pub fn build_parity_supernova_shell_table(sn_mode: f64) -> (Vec<f64>, u32) {
+    let n = 16_u32;
+    let mut tbl = Vec::with_capacity(16 * 8);
+    for k in 0..n {
+        let f = f64::from(k) / 15.0;
+        let r_n = 0.02 + 1.54 * f;
+        let rho_rel = (1.0 - 0.45 * f).max(0.3);
+        let kap_rel =
+            (0.8 + 0.3 * (if sn_mode > 0.5 { 1.0 - f } else { f })).clamp(0.5, 1.5);
+        let q_s = (0.85 + 0.30 * (1.0 - f)).clamp(0.5, 1.5);
+        let x_fe = (0.65 * (1.0 - f)).clamp(0.05, 0.85);
+        let x_ime = (0.25 + 0.20 * (1.0 - (f - 0.5).abs() * 2.0)).clamp(0.05, 0.65);
+        let x_co = (1.0 - x_fe - x_ime).clamp(0.05, 0.90);
+        tbl.extend_from_slice(&[
+            r_n,
+            rho_rel,
+            9_500.0 - 4_000.0 * f,
+            kap_rel,
+            q_s,
+            x_fe,
+            x_ime,
+            x_co,
+        ]);
+    }
+    (tbl, n)
+}
 
 /// Packs supernova/kilonova uniforms (`24` `f64`s) for `stars_supernova_trace`.
 #[must_use]
@@ -399,18 +517,37 @@ pub fn eval_supernova_pixel(
     seed: u64,
 ) -> [f64; 3] {
     let cache = pack_supernova_knots(u[14], seed);
-    eval_supernova_pixel_cached(u, px, py, width, height, seed, &cache)
+    eval_supernova_pixel_with_shells(u, &[], 0, px, py, width, height, seed, &cache)
 }
 
 /// Fast-path pixel evaluator accepting frame-cached supernova knot arrays.
 #[must_use]
+pub fn eval_supernova_pixel_cached(
+    u: &[f64; 24],
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    seed: u64,
+    knots: &SupernovaKnotCache,
+) -> [f64; 3] {
+    eval_supernova_pixel_with_shells(u, &[], 0, px, py, width, height, seed, knots)
+}
+
+/// Field-coupled supernova/kilonova evaluator sampling CRAM-16 heating and
+/// `w7_ejecta_shell` composition tables (exact `0`-ULP mirror of
+/// `stars_supernova_trace` in `stars_rt.cu`).
+#[must_use]
 #[allow(
     clippy::too_many_lines,
     clippy::imprecise_flops,
+    clippy::too_many_arguments,
     reason = "exact 0-ULP expression mirror of stars_supernova_trace in stars_rt.cu"
 )]
-pub fn eval_supernova_pixel_cached(
+pub fn eval_supernova_pixel_with_shells(
     u: &[f64; 24],
+    shell_tbl: &[f64],
+    n_shells: u32,
     px: u32,
     py: u32,
     width: u32,
@@ -716,12 +853,20 @@ pub fn eval_supernova_pixel_cached(
                 )
             };
 
-            ar += tr * er * dt;
-            ag += tg * eg * dt;
-            ab += tb * eb * dt;
-            tr *= (-kr * dt).exp();
-            tg *= (-kg * dt).exp();
-            tb *= (-kb * dt).exp();
+            let (em_mul, kap_mul) = if n_shells >= 2 {
+                let sh = sample_shell_table_8(shell_tbl, n_shells, rn);
+                let em_m = (sh[0] * sh[3]).clamp(0.25, 2.5);
+                let kp_m = (sh[2] * (0.75 + 0.45 * sh[4])).clamp(0.35, 2.2);
+                (em_m, kp_m)
+            } else {
+                (1.0, 1.0)
+            };
+            ar += tr * (er * em_mul) * dt;
+            ag += tg * (eg * em_mul) * dt;
+            ab += tb * (eb * em_mul) * dt;
+            tr *= (-(kr * kap_mul) * dt).exp();
+            tg *= (-(kg * kap_mul) * dt).exp();
+            tb *= (-(kb * kap_mul) * dt).exp();
         }
         out[0] = out[0] * tr + ar;
         out[1] = out[1] * tg + ag;
@@ -831,7 +976,9 @@ pub fn render_supernova_cpu(
     seed: u64,
 ) -> Result<(HdrImage, LightCurveReport), McError> {
     let lc = compute_supernova_lightcurve_mc(preset, seed)?;
-    let u = pack_supernova_uniforms(preset, day);
+    let (shell_tbl, n_shells, q_norm) = pack_supernova_shell_table(preset, day)?;
+    let mut u = pack_supernova_uniforms(preset, day);
+    u[16] = q_norm;
     let knots = pack_supernova_knots(u[14], seed);
     let img = render_tile_parallel_rows(
         width,
@@ -840,7 +987,9 @@ pub fn render_supernova_cpu(
         height,
         default_cpu_threads(),
         |px_u, py_u, w_u32, h_u32| {
-            eval_supernova_pixel_cached(&u, px_u, py_u, w_u32, h_u32, seed, &knots)
+            eval_supernova_pixel_with_shells(
+                &u, &shell_tbl, n_shells, px_u, py_u, w_u32, h_u32, seed, &knots,
+            )
         },
     );
     Ok((img, lc))

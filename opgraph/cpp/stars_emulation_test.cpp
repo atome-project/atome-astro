@@ -68,6 +68,8 @@ template <class Fn>
 uint64_t launch_and_sum(
     Fn kernel,
     const double u[24],
+    const double* field,
+    const uint32_t field_n,
     const uint32_t w,
     const uint32_t h,
     const uint64_t seed)
@@ -81,7 +83,8 @@ uint64_t launch_and_sum(
         blockIdx = {bx, 0U, 0U};
         for (uint32_t tx = 0U; tx < 256U; ++tx) {
             threadIdx = {tx, 0U, 0U};
-            kernel(u, r.data(), g.data(), b.data(), w, h, 0U, h, seed);
+            kernel(u, field, r.data(), g.data(), b.data(),
+                w, h, 0U, h, field_n, seed);
         }
     }
     double s = 0.0;
@@ -95,6 +98,8 @@ template <class Fn>
 uint64_t launch_tiled_and_sum(
     Fn kernel,
     const double u[24],
+    const double* field,
+    const uint32_t field_n,
     const uint32_t w,
     const uint32_t h,
     const uint32_t tile_h,
@@ -112,7 +117,8 @@ uint64_t launch_tiled_and_sum(
             blockIdx = {bx, 0U, 0U};
             for (uint32_t tx = 0U; tx < 256U; ++tx) {
                 threadIdx = {tx, 0U, 0U};
-                kernel(u, r.data(), g.data(), b.data(), w, h, y0, tr, seed);
+                kernel(u, field, r.data(), g.data(), b.data(),
+                    w, h, y0, tr, field_n, seed);
             }
         }
         for (uint32_t i = 0U; i < n; ++i) {
@@ -126,6 +132,8 @@ template <class Fn>
 uint64_t launch_permuted_and_sum(
     Fn kernel,
     const double u[24],
+    const double* field,
+    const uint32_t field_n,
     const uint32_t w,
     const uint32_t h,
     const uint64_t seed,
@@ -135,13 +143,89 @@ uint64_t launch_permuted_and_sum(
     std::vector<double> r(n, 0.0), g(n, 0.0), b(n, 0.0);
     const uint32_t grid = (n + 255U) / 256U;
     atome_astro_shim::launch_permuted_1d(sched, grid, 256U, [&] {
-        kernel(u, r.data(), g.data(), b.data(), w, h, 0U, h, seed);
+        kernel(u, field, r.data(), g.data(), b.data(),
+            w, h, 0U, h, field_n, seed);
     });
     double s = 0.0;
     for (uint32_t i = 0U; i < n; ++i) {
         s += r[i] + g[i] + b[i];
     }
     return f64_bits(s);
+}
+
+std::vector<double> build_parity_tde_voxel_field(double& rho_max_out)
+{
+    constexpr uint32_t GN = 8U;
+    std::vector<double> data(GN * GN * GN * 4U, 0.0);
+    const double bx = -10.0, by = -10.0, bz = -4.0;
+    const double idx = 7.0 / 20.0, idy = 7.0 / 20.0, idz = 7.0 / 8.0;
+    rho_max_out = 0.0;
+    for (uint32_t iz = 0U; iz < GN; ++iz) {
+        const double z = bz + static_cast<double>(iz) / idz;
+        for (uint32_t iy = 0U; iy < GN; ++iy) {
+            const double y = by + static_cast<double>(iy) / idy;
+            for (uint32_t ix = 0U; ix < GN; ++ix) {
+                const double x = bx + static_cast<double>(ix) / idx;
+                const double r = std::sqrt(x * x + y * y);
+                const double dr = (r - 4.5) / 2.6;
+                const double dz = z / 1.8;
+                const double rho = std::exp(-(dr * dr) - dz * dz);
+                const double tk = 6000.0 + 12000.0 * rho;
+                const double vx = -y * 0.08;
+                const double vy = x * 0.08;
+                const size_t off = ((iz * GN + iy) * GN + ix) * 4U;
+                data[off] = rho;
+                data[off + 1U] = tk;
+                data[off + 2U] = vx;
+                data[off + 3U] = vy;
+                if (rho > rho_max_out) { rho_max_out = rho; }
+            }
+        }
+    }
+    return data;
+}
+
+std::vector<double> build_parity_stellar_tbl(
+    const double t_eff, const double wind)
+{
+    std::vector<double> tbl;
+    tbl.reserve(16U * 8U);
+    for (uint32_t k = 0U; k < 16U; ++k) {
+        const double f = static_cast<double>(k) / 15.0;
+        const double rn = 0.2 + 2.4 * f;
+        const double rho_rel = std::max(1.0 - 0.55 * f, 0.25);
+        const double tk = t_eff * (1.08 - 0.16 * f);
+        const double kap_rel = std::clamp(
+            0.85 + 0.25 * wind * (1.0 - f), 0.4, 1.8);
+        const double tau_o = std::max(1.0 - f, 0.0) * 1.5;
+        tbl.push_back(rn); tbl.push_back(rho_rel); tbl.push_back(tk);
+        tbl.push_back(kap_rel); tbl.push_back(tau_o); tbl.push_back(1.0);
+        tbl.push_back(0.35); tbl.push_back(0.63);
+    }
+    return tbl;
+}
+
+std::vector<double> build_parity_sn_tbl(const double sn_mode)
+{
+    std::vector<double> tbl;
+    tbl.reserve(16U * 8U);
+    for (uint32_t k = 0U; k < 16U; ++k) {
+        const double f = static_cast<double>(k) / 15.0;
+        const double rn = 0.02 + 1.54 * f;
+        const double rho_rel = std::max(1.0 - 0.45 * f, 0.3);
+        const double kap_rel = std::clamp(
+            0.8 + 0.3 * ((sn_mode > 0.5) ? (1.0 - f) : f), 0.5, 1.5);
+        const double q_s = std::clamp(0.85 + 0.30 * (1.0 - f), 0.5, 1.5);
+        const double x_fe = std::clamp(0.65 * (1.0 - f), 0.05, 0.85);
+        const double x_ime = std::clamp(
+            0.25 + 0.20 * (1.0 - std::abs(f - 0.5) * 2.0), 0.05, 0.65);
+        const double x_co = std::clamp(1.0 - x_fe - x_ime, 0.05, 0.90);
+        tbl.push_back(rn); tbl.push_back(rho_rel);
+        tbl.push_back(9500.0 - 4000.0 * f); tbl.push_back(kap_rel);
+        tbl.push_back(q_s); tbl.push_back(x_fe);
+        tbl.push_back(x_ime); tbl.push_back(x_co);
+    }
+    return tbl;
 }
 
 }  // namespace
@@ -153,7 +237,17 @@ int main()
     constexpr uint64_t SEED = 0x57A40001ULL;
     constexpr double TAU = 6.28318530717958647692;
 
-    // 1. E1 TDE uniforms (matching TdeConfig::default(), phase=0.2)
+    double tde_rho_max = 0.0;
+    const std::vector<double> tde_field =
+        build_parity_tde_voxel_field(tde_rho_max);
+    const std::vector<double> pho_tbl = build_parity_stellar_tbl(5778.0, 0.25);
+    const std::vector<double> wr_tbl = build_parity_stellar_tbl(45000.0, 1.35);
+    const std::vector<double> sn_tbl = build_parity_sn_tbl(1.0);
+    const std::vector<double> snw7_tbl = build_parity_sn_tbl(0.0);
+    const std::vector<double> snrem_tbl = build_parity_sn_tbl(2.0);
+    const double dummy_f = 0.0;
+
+    // 1. E1 TDE uniforms (matching TdeConfig::default(), phase=0.2 + voxel field)
     double u_tde[24] = {};
     {
         const double cam_d = 24.0, el = 0.42, az = 0.55 + 0.2 * 0.25;
@@ -176,7 +270,9 @@ int main()
         u_tde[14] = 1.75;
         u_tde[15] = 0.52;
         u_tde[16] = 0.2;
-        u_tde[17] = 1.0;
+        u_tde[17] = 1.0 / std::max(tde_rho_max, 1.0e-12);
+        u_tde[18] = -10.0; u_tde[19] = -10.0; u_tde[20] = -4.0;
+        u_tde[21] = 7.0 / 20.0; u_tde[22] = 7.0 / 20.0; u_tde[23] = 7.0 / 8.0;
     }
 
     // 2. E2 Pulsar uniforms (matching PulsarConfig::default(), r_km=11.8)
@@ -300,20 +396,20 @@ int main()
         u_snrem[12] = 2.0;
     }
 
-    const uint64_t wr_full =
-        launch_and_sum(stars_photosphere_trace, u_wr, W, H, SEED);
-    const uint64_t wr_tiled =
-        launch_tiled_and_sum(stars_photosphere_trace, u_wr, W, H, 6U, SEED);
+    const uint64_t wr_full = launch_and_sum(
+        stars_photosphere_trace, u_wr, wr_tbl.data(), 16U, W, H, SEED);
+    const uint64_t wr_tiled = launch_tiled_and_sum(
+        stars_photosphere_trace, u_wr, wr_tbl.data(), 16U, W, H, 6U, SEED);
     if (wr_full != wr_tiled) {
         std::fprintf(stderr, "FAIL: WR tile-split mismatch 0x%016llx vs 0x%016llx\n",
             static_cast<unsigned long long>(wr_full),
             static_cast<unsigned long long>(wr_tiled));
         return 1;
     }
-    const uint64_t snrem_full =
-        launch_and_sum(stars_supernova_trace, u_snrem, W, H, SEED);
-    const uint64_t snrem_tiled =
-        launch_tiled_and_sum(stars_supernova_trace, u_snrem, W, H, 6U, SEED);
+    const uint64_t snrem_full = launch_and_sum(
+        stars_supernova_trace, u_snrem, snrem_tbl.data(), 16U, W, H, SEED);
+    const uint64_t snrem_tiled = launch_tiled_and_sum(
+        stars_supernova_trace, u_snrem, snrem_tbl.data(), 16U, W, H, 6U, SEED);
     if (snrem_full != snrem_tiled) {
         std::fprintf(stderr, "FAIL: SNREM tile-split mismatch 0x%016llx vs 0x%016llx\n",
             static_cast<unsigned long long>(snrem_full),
@@ -322,22 +418,22 @@ int main()
     }
 
     std::printf("STARS_CUDA_TDE_BITS=0x%016llx\n",
-        static_cast<unsigned long long>(
-            launch_and_sum(stars_tde_trace, u_tde, W, H, SEED)));
+        static_cast<unsigned long long>(launch_and_sum(
+            stars_tde_trace, u_tde, tde_field.data(), 8U, W, H, SEED)));
     std::printf("STARS_CUDA_PULSAR_BITS=0x%016llx\n",
-        static_cast<unsigned long long>(
-            launch_and_sum(stars_pulsar_trace, u_pul, W, H, SEED)));
+        static_cast<unsigned long long>(launch_and_sum(
+            stars_pulsar_trace, u_pul, &dummy_f, 0U, W, H, SEED)));
     std::printf("STARS_CUDA_PHOTO_BITS=0x%016llx\n",
-        static_cast<unsigned long long>(
-            launch_and_sum(stars_photosphere_trace, u_pho, W, H, SEED)));
+        static_cast<unsigned long long>(launch_and_sum(
+            stars_photosphere_trace, u_pho, pho_tbl.data(), 16U, W, H, SEED)));
     std::printf("STARS_CUDA_WR_BITS=0x%016llx\n",
         static_cast<unsigned long long>(wr_full));
     std::printf("STARS_CUDA_SN_BITS=0x%016llx\n",
-        static_cast<unsigned long long>(
-            launch_and_sum(stars_supernova_trace, u_sn, W, H, SEED)));
+        static_cast<unsigned long long>(launch_and_sum(
+            stars_supernova_trace, u_sn, sn_tbl.data(), 16U, W, H, SEED)));
     std::printf("STARS_CUDA_SNW7_BITS=0x%016llx\n",
-        static_cast<unsigned long long>(
-            launch_and_sum(stars_supernova_trace, u_snw7, W, H, SEED)));
+        static_cast<unsigned long long>(launch_and_sum(
+            stars_supernova_trace, u_snw7, snw7_tbl.data(), 16U, W, H, SEED)));
     std::printf("STARS_CUDA_SNREM_BITS=0x%016llx\n",
         static_cast<unsigned long long>(snrem_full));
 
@@ -346,14 +442,14 @@ int main()
     constexpr uint32_t MH = 16U;
     const std::vector<unsigned> asc_s{0U, 1U};
     const std::vector<unsigned> rev_s{1U, 0U};
-    if (launch_permuted_and_sum(stars_tde_trace, u_tde, MW, MH, SEED, asc_s)
-            != launch_permuted_and_sum(stars_tde_trace, u_tde, MW, MH, SEED, rev_s)
-        || launch_permuted_and_sum(stars_pulsar_trace, u_pul, MW, MH, SEED, asc_s)
-            != launch_permuted_and_sum(stars_pulsar_trace, u_pul, MW, MH, SEED, rev_s)
-        || launch_permuted_and_sum(stars_photosphere_trace, u_pho, MW, MH, SEED, asc_s)
-            != launch_permuted_and_sum(stars_photosphere_trace, u_pho, MW, MH, SEED, rev_s)
-        || launch_permuted_and_sum(stars_supernova_trace, u_sn, MW, MH, SEED, asc_s)
-            != launch_permuted_and_sum(stars_supernova_trace, u_sn, MW, MH, SEED, rev_s)) {
+    if (launch_permuted_and_sum(stars_tde_trace, u_tde, tde_field.data(), 8U, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_tde_trace, u_tde, tde_field.data(), 8U, MW, MH, SEED, rev_s)
+        || launch_permuted_and_sum(stars_pulsar_trace, u_pul, &dummy_f, 0U, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_pulsar_trace, u_pul, &dummy_f, 0U, MW, MH, SEED, rev_s)
+        || launch_permuted_and_sum(stars_photosphere_trace, u_pho, pho_tbl.data(), 16U, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_photosphere_trace, u_pho, pho_tbl.data(), 16U, MW, MH, SEED, rev_s)
+        || launch_permuted_and_sum(stars_supernova_trace, u_sn, sn_tbl.data(), 16U, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_supernova_trace, u_sn, sn_tbl.data(), 16U, MW, MH, SEED, rev_s)) {
         std::fprintf(stderr, "FAIL: stars_rt multi-CTA permutation mismatch\n");
         return 1;
     }

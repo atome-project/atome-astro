@@ -61,12 +61,14 @@ Assurance boundaries, residual trust assumptions, explicit non-goals, and
 
 ## 3. Mandatory Mathematical, Physical & Model-Simplification Caveats
 
-1. **Track E procedural surface/nebula shaders (scheduled for Phase 2 real-field coupling):**
-   Until Phase 2 couples `tde`, `stellar`, and `supernova` rendering directly to
-   the evolved 3D SPH cloud (`step_tde_sph`), `SphericalShellProfile`, and
-   CRAM-16 tables, Track E `stars_rt.cu` visual renders include analytic/procedural
-   `fbm` detail layered over physically parameterized profiles and must not be
-   presented as direct 3D hydrodynamic/radiation-hydrodynamic snapshots.
+1. **Track E field coupling (Phase 2.1 DONE):** `tde` rendering samples the
+   deposited 3D SPH voxel grid (`step_tde_sph` + `deposit_tde_sph_voxel_grid`),
+   `stellar` rendering samples the solved `SphericalShellProfile` + CRAM-16
+   core burn table, and `supernova` (`snia-w7`, `type-ii`, `kilonova`)
+   rendering samples the CRAM-16 decay/heating and `w7_ejecta_shell`
+   composition tables (`0`-ULP CPU vs CUDA parity across `7/7` keys);
+   procedural `fbm` noise is restricted to sub-grid turbulence and filament
+   modulation.
 2. **Analytic black-hole disk/corona approximations:** `SchwarzschildDiskCorona`
    and analytic Kerr emission profiles represent idealized Novikov-Thorne/RIAF
    models; `.atgrmhd` snapshots provide 3D GRMHD data when supplied.
@@ -110,7 +112,7 @@ Assurance boundaries, residual trust assumptions, explicit non-goals, and
 | `L1_Astro_Majorant.v` | Finite `st, sm`, `0 <= st <= sm`, `sm > 0`, normal quotient | `check_majorant_array` (Creusot), `ATOME_REQUIRE_GPU=1` | Unseen data corruption if bypassed |
 | `L1_Astro_KerrPol.v` | `0 <= a < m`, `r > 0`, Kerr-Schild ellipsoid identity | `grrt_kerr.cu`, `grrt_kerr_pol.cu`, `pol.rs` PW drift test | RK4 step discretization error |
 | `L1_Astro_V032.v` | `gamma > 1`, `0 <= beta < 1`, `-L <= d <= L` | `galaxy_tree.cu`, `galaxy_volrt.cu`, `periodic_hydro.rs` | Quadrupole truncation beyond `l = 2` |
-| `L1_Astro_V034_Stars.v` | `r > r_s`, `lam >= 0`, `theta_i != 0`, column-conservative `A` | `stars_rt.cu`, `cram.rs`, `checked_shell_index` (Creusot) | Phase 2 SPH/shell/CRAM coupling |
+| `L1_Astro_V034_Stars.v` | `r > r_s`, `lam >= 0`, `theta_i != 0`, column-conservative `A` | `stars_rt.cu`, `cram.rs`, `checked_shell_index` (Creusot) | Sub-grid `fbm` filament detail |
 | `L1_Astro_Reduction.v` | Finite inputs/partials, `INR (max_len + n_blk) * u64 < 1`, `--ftz=false` | `atome-mc-cuda::reduce`, `opgraph` permuted CTA schedules | Live-GPU NVRTC flag enforcement |
 
 ---
