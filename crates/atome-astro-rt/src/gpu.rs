@@ -2579,8 +2579,11 @@ mod tests {
     )]
     #[expect(
         clippy::too_many_lines,
-        clippy::cognitive_complexity,
         reason = "verifies both grrt_kerr_pol_step and grrt_kerr_pol_transport on GPU"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "fires on rustc 1.100 clippy but not 1.101; verifies both kernels"
     )]
     #[test]
     fn gpu_grrt_kerr_pol_matches_cpu_parity() -> Result<(), McError> {

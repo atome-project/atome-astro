@@ -35,12 +35,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: atome-astro
-      - working-directory: atome-astro
-        run: |
-          make fmt-check rust-style cuda-style check-rocq-style \
-            check-axioms-strict check-trusted check-bridge-map \
-            check-status-claims clippy doc-check cuda-check test
-          cargo clippy --workspace --all-targets --features cuda -- -D warnings
+      - name: Check formatting
+        working-directory: atome-astro
+        run: make fmt-check
+      - name: Check Rust style
+        working-directory: atome-astro
+        run: make rust-style
+      - name: Check CUDA style
+        working-directory: atome-astro
+        run: make cuda-style
+      - name: Check Rocq style & axioms
+        working-directory: atome-astro
+        run: make check-rocq-style check-axioms-strict
+      - name: Check trusted count, bridge map & status claims
+        working-directory: atome-astro
+        run: make check-trusted check-bridge-map check-status-claims
+      - name: Clippy (default features, -D warnings)
+        working-directory: atome-astro
+        run: make clippy
+      - name: Clippy (--features cuda, -D warnings)
+        working-directory: atome-astro
+        run: cargo clippy --workspace --all-targets --features cuda -- -D warnings
+      - name: Rustdoc (-D warnings)
+        working-directory: atome-astro
+        run: make doc-check
+      - name: Check (--features cuda)
+        working-directory: atome-astro
+        run: make cuda-check
+      - name: Workspace tests
+        working-directory: atome-astro
+        run: make test
 
   rocq-replay:
     name: L1 Rocq 9.3.1 / Flocq 4.2.2 replay & strict assumptions audit
