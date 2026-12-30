@@ -1,0 +1,29 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 27 0 27 48 *)
+
+let%span slbvh_index = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 28 12 28 20
+
+use creusot.int.UInt32
+use creusot.int.UInt64
+use creusot.prelude.Any
+
+constant const_MAX: UInt32.t = (4294967295: UInt32.t)
+
+type t_Option_u32 = None | Some UInt32.t
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let usize_to_u32_checked [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 27 0 27 48]
+  (v: UInt64.t) (return (x: t_Option_u32)) = (! bb0
+  [ bb0 = s0
+    [ s0 = [ &_4 <- UInt64.of_int (UInt32.t'int ([%#slbvh_index] const_MAX)) ] s1
+    | s1 = [ &_2 <- UInt64.le v _4 ] s2
+    | s2 = any [ br0 -> {_2 = false} (! bb2) | br1 -> {_2} (! bb1) ] ]
+  | bb1 = s0 [ s0 = [ &_5 <- UInt32.of_int (UInt64.t'int v) ] s1 | s1 = [ &_ret <- Some _5 ] s2 | s2 = return {_ret} ]
+  | bb2 = s0 [ s0 = [ &_ret <- None ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: t_Option_u32 = Any.any_l ()
+  | & v: UInt64.t = v
+  | & _2: bool = Any.any_l ()
+  | & _4: UInt64.t = Any.any_l ()
+  | & _5: UInt32.t = Any.any_l () ]) [ return (result: t_Option_u32) -> (! return {result}) ]

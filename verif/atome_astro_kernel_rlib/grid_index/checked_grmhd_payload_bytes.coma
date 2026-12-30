@@ -1,0 +1,190 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 77 0 82 18 *)
+
+let%span sord = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 58 8 58 20
+let%span snum = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/num.rs" 428 20 429 89
+let%span snum'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/num.rs" 432 26 432 26
+let%span sgrid_index = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 83 13 83 14
+let%span sgrid_index'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 83 28 83 29
+let%span sgrid_index'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 83 41 83 42
+let%span sgrid_index'2 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 83 65 83 66
+let%span sgrid_index'3 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 86 4 86 26
+let%span sgrid_index'4 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 86 4 86 27
+let%span sgrid_index'5 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 86 4 87 26
+let%span sgrid_index'6 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 86 4 87 27
+let%span sgrid_index'7 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 86 4 88 37
+let%span sgrid_index'8 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 86 4 88 38
+let%span sgrid_index'9 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 89 21 89 22
+let%span sgrid_index'10 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 86 4 89 23
+let%span sgrid_index'11 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 71 10 76 1
+let%span sops = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/ops.rs" 690 18 693 9
+let%span sops'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/ops.rs" 704 18 704 32
+
+use creusot.int.UInt64
+use creusot.prelude.Any
+use int.Int
+
+type t_Option_usize = None | Some UInt64.t
+
+constant const_MIN: UInt64.t = (0: UInt64.t)
+
+predicate gt_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord] other < self
+
+meta "rewrite_def" predicate gt_log_Int
+
+constant const_MAX: UInt64.t = (18446744073709551615: UInt64.t)
+
+let checked_mul (self: UInt64.t) (rhs: UInt64.t) (return (x: t_Option_usize)) = any
+  [ return (result: t_Option_usize) ->
+  {[@stop_split] [@expl:checked_mul ensures] ([@stop_split] [@expl:checked_mul ensures #0] [%#snum] (result = None)
+      = (UInt64.t'int self * UInt64.t'int rhs < UInt64.t'int const_MIN
+      \/ gt_log_Int (UInt64.t'int self * UInt64.t'int rhs) (UInt64.t'int const_MAX)))
+    /\ ([@stop_split] [@expl:checked_mul ensures #1] [%#snum'0] forall r: UInt64.t. result = Some r
+      -> UInt64.t'int r = UInt64.t'int self * UInt64.t'int rhs)}
+    (! return {result}) ]
+
+type t_Option_never = None'0 | Some'0 ()
+
+type t_ControlFlow_Option_never_usize = Continue UInt64.t | Break t_Option_never
+
+predicate inv_never [@inline:trivial] (_1: ()) = false
+
+meta "rewrite_def" predicate inv_never
+
+predicate inv_Option_never (_1: t_Option_never)
+
+axiom inv_axiom [@rewrite]: forall _1: t_Option_never [inv_Option_never _1]. inv_Option_never _1
+    = match _1 with
+      | None'0 -> true
+      | Some'0 f0 -> inv_never f0
+      end
+
+predicate inv_ControlFlow_Option_never_usize (_1: t_ControlFlow_Option_never_usize)
+
+axiom inv_axiom'0 [@rewrite]:
+  forall _1: t_ControlFlow_Option_never_usize [inv_ControlFlow_Option_never_usize _1]. inv_ControlFlow_Option_never_usize _1
+    = match _1 with
+      | Continue f0 -> true
+      | Break f0 -> inv_Option_never f0
+      end
+
+let branch_Option_usize (self: t_Option_usize) (return (x: t_ControlFlow_Option_never_usize)) = any
+  [ return (result: t_ControlFlow_Option_never_usize) ->
+  {[@stop_split] [@expl:branch_Option_usize ensures] ([@stop_split] [@expl:branch result type invariant] inv_ControlFlow_Option_never_usize result)
+    /\ ([@stop_split] [@expl:branch ensures] [%#sops] match self with
+      | Some v -> result = Continue v
+      | None -> result = Break (None'0)
+      end)}
+    (! return {result}) ]
+
+let elim_Break (_x: t_ControlFlow_Option_never_usize) (return (f0: t_Option_never)) = any
+  [ _k (f0: t_Option_never) -> {Break f0 = _x} (! return {f0})
+  | _chk -> (! {[@expl:elim Break] match _x with
+      | Break _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+let from_residual_Option_usize (residual: t_Option_never) (return (x: t_Option_usize)) =
+{[@stop_split] [@expl:from_residual 'residual' type invariant] inv_Option_never residual}
+  any
+  [ return (result: t_Option_usize) -> {[@stop_split] [@expl:from_residual ensures] [%#sops'0] result = None}
+    (! return {result}) ]
+
+let elim_Continue (_x: t_ControlFlow_Option_never_usize) (return (f0: UInt64.t)) = any
+  [ _k (f0: UInt64.t) -> {Continue f0 = _x} (! return {f0})
+  | _chk -> (! {[@expl:elim Continue] match _x with
+      | Continue _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let checked_grmhd_payload_bytes [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 77 0 82 18]
+  (nr: UInt64.t) (ntheta: UInt64.t) (nphi: UInt64.t) (fields_per_cell: UInt64.t) (return (x: t_Option_usize)) = (! bb0
+  [ bb0 = s0
+    [ s0 = [ &_11 <- nr = ([%#sgrid_index] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_11 = false} (! bb2) | br1 -> {_11} (! bb8) ] ]
+  | bb2 = s0
+    [ s0 = [ &_13 <- ntheta = ([%#sgrid_index'0] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_13 = false} (! bb4) | br1 -> {_13} (! bb8) ] ]
+  | bb4 = s0
+    [ s0 = [ &_15 <- nphi = ([%#sgrid_index'1] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_15 = false} (! bb6) | br1 -> {_15} (! bb8) ] ]
+  | bb6 = s0
+    [ s0 = [ &_17 <- fields_per_cell = ([%#sgrid_index'2] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_17 = false} (! bb9) | br1 -> {_17} (! bb8) ] ]
+  | bb8 = s0 [ s0 = [ &_ret <- None ] s1 | s1 = return {_ret} ]
+  | bb9 = s0
+    [ s0 = checked_mul [%#sgrid_index'3] {nr} {ntheta} (fun (_x: t_Option_usize) -> [ &_28 <- _x ] s1)
+    | s1 = branch_Option_usize [%#sgrid_index'4] {_28} (fun (_x: t_ControlFlow_Option_never_usize) -> [ &_27 <- _x ] s2)
+    | s2 = any
+      [ br0 (x0: UInt64.t) -> {_27 = Continue x0} (! bb14) | br1 (x0: t_Option_never) -> {_27 = Break x0} (! bb15) ] ]
+  | bb15 = s0
+    [ s0 = elim_Break {_27} (fun (r0: t_Option_never) -> [ &residual <- r0 ] s1)
+    | s1 = from_residual_Option_usize [%#sgrid_index'4] {residual} (fun (_x: t_Option_usize) -> [ &_ret <- _x ] s2)
+    | s2 = return {_ret} ]
+  | bb14 = s0
+    [ s0 = elim_Continue {_27} (fun (r0: UInt64.t) -> [ &val' <- r0 ] s1)
+    | s1 = checked_mul [%#sgrid_index'5] {val'} {nphi} (fun (_x: t_Option_usize) -> [ &_25 <- _x ] s2)
+    | s2 = branch_Option_usize [%#sgrid_index'6] {_25} (fun (_x: t_ControlFlow_Option_never_usize) -> [ &_24 <- _x ] s3)
+    | s3 = any
+      [ br0 (x0: UInt64.t) -> {_24 = Continue x0} (! bb21) | br1 (x0: t_Option_never) -> {_24 = Break x0} (! bb22) ] ]
+  | bb22 = s0
+    [ s0 = elim_Break {_24} (fun (r0: t_Option_never) -> [ &residual'0 <- r0 ] s1)
+    | s1 = from_residual_Option_usize [%#sgrid_index'6] {residual'0} (fun (_x: t_Option_usize) -> [ &_ret <- _x ] s2)
+    | s2 = return {_ret} ]
+  | bb21 = s0
+    [ s0 = elim_Continue {_24} (fun (r0: UInt64.t) -> [ &val''0 <- r0 ] s1)
+    | s1 = checked_mul [%#sgrid_index'7] {val''0} {fields_per_cell} (fun (_x: t_Option_usize) -> [ &_22 <- _x ] s2)
+    | s2 = branch_Option_usize [%#sgrid_index'8] {_22} (fun (_x: t_ControlFlow_Option_never_usize) -> [ &_21 <- _x ] s3)
+    | s3 = any
+      [ br0 (x0: UInt64.t) -> {_21 = Continue x0} (! bb28) | br1 (x0: t_Option_never) -> {_21 = Break x0} (! bb29) ] ]
+  | bb29 = s0
+    [ s0 = elim_Break {_21} (fun (r0: t_Option_never) -> [ &residual'1 <- r0 ] s1)
+    | s1 = from_residual_Option_usize [%#sgrid_index'8] {residual'1} (fun (_x: t_Option_usize) -> [ &_ret <- _x ] s2)
+    | s2 = return {_ret} ]
+  | bb28 = s0
+    [ s0 = elim_Continue {_21} (fun (r0: UInt64.t) -> [ &val''1 <- r0 ] s1)
+    | s1 = checked_mul [%#sgrid_index'10] {val''1} {[%#sgrid_index'9] (8: UInt64.t)}
+        (fun (_x: t_Option_usize) -> [ &_ret <- _x ] s2)
+    | s2 = return {_ret} ] ]
+  [ & _ret: t_Option_usize = Any.any_l ()
+  | & nr: UInt64.t = nr
+  | & ntheta: UInt64.t = ntheta
+  | & nphi: UInt64.t = nphi
+  | & fields_per_cell: UInt64.t = fields_per_cell
+  | & _11: bool = Any.any_l ()
+  | & _13: bool = Any.any_l ()
+  | & _15: bool = Any.any_l ()
+  | & _17: bool = Any.any_l ()
+  | & _21: t_ControlFlow_Option_never_usize = Any.any_l ()
+  | & _22: t_Option_usize = Any.any_l ()
+  | & _24: t_ControlFlow_Option_never_usize = Any.any_l ()
+  | & _25: t_Option_usize = Any.any_l ()
+  | & _27: t_ControlFlow_Option_never_usize = Any.any_l ()
+  | & _28: t_Option_usize = Any.any_l ()
+  | & residual: t_Option_never = Any.any_l ()
+  | & val': UInt64.t = Any.any_l ()
+  | & residual'0: t_Option_never = Any.any_l ()
+  | & val''0: UInt64.t = Any.any_l ()
+  | & residual'1: t_Option_never = Any.any_l ()
+  | & val''1: UInt64.t = Any.any_l () ])
+  [ return (result: t_Option_usize) ->
+  {[@stop_split] [@expl:checked_grmhd_payload_bytes ensures] [%#sgrid_index'11] match result with
+      | Some bytes -> gt_log_Int (UInt64.t'int nr) 0
+      /\ gt_log_Int (UInt64.t'int ntheta) 0
+      /\ gt_log_Int (UInt64.t'int nphi) 0
+      /\ gt_log_Int (UInt64.t'int fields_per_cell) 0
+      /\ UInt64.t'int bytes
+      = UInt64.t'int nr * UInt64.t'int ntheta * UInt64.t'int nphi * UInt64.t'int fields_per_cell * 8
+      | None -> UInt64.t'int nr = 0
+      \/ UInt64.t'int ntheta = 0
+      \/ UInt64.t'int nphi = 0
+      \/ UInt64.t'int fields_per_cell = 0
+      \/ gt_log_Int (UInt64.t'int nr * UInt64.t'int ntheta * UInt64.t'int nphi * UInt64.t'int fields_per_cell
+      * 8) (UInt64.t'int const_MAX)
+      end}
+    (! return {result}) ]

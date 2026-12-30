@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: MIT
+# Weekly extended verification workflow for atome-astro.
+name: atome-astro Weekly Verification
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  msrv:
+    name: MSRV 1.89.0 check & test
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.89.0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: atome-astro
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: atome-mc
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: atome-astro
+      - working-directory: atome-astro
+        run: cargo test --workspace
+
+  coverage:
+    name: Line coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: atome-astro
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: atome-mc
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: atome-astro
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - working-directory: atome-astro
+        run: cargo llvm-cov --workspace --summary-only
+
+  semver-checks:
+    name: Semver compatibility (informational pre-1.0)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: atome-astro
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: atome-mc
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: atome-astro
+      - uses: taiki-e/install-action@cargo-semver-checks
+      - working-directory: atome-astro
+        run: cargo semver-checks check-release
+
+  container-proof-replay:
+    name: Weekly containerized proof replay (Rocq / Creusot / Faial)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/atome-project/rocq:9.3.1
+    env:
+      ATOME_REQUIRE_ROCQ: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          make check-rocq-switch
+          make rocq
+          make check-axioms-strict
+          make check-rocq-style
+          make check-assumptions
+          make check-bridge-map

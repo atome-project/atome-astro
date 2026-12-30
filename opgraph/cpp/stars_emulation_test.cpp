@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 
+#include "cuda_host_shim.h"
 #include "stars_rt.cu"
 
 namespace {
@@ -117,6 +118,28 @@ uint64_t launch_tiled_and_sum(
         for (uint32_t i = 0U; i < n; ++i) {
             s += r[i] + g[i] + b[i];
         }
+    }
+    return f64_bits(s);
+}
+
+template <class Fn>
+uint64_t launch_permuted_and_sum(
+    Fn kernel,
+    const double u[24],
+    const uint32_t w,
+    const uint32_t h,
+    const uint64_t seed,
+    const std::vector<unsigned>& sched)
+{
+    const uint32_t n = w * h;
+    std::vector<double> r(n, 0.0), g(n, 0.0), b(n, 0.0);
+    const uint32_t grid = (n + 255U) / 256U;
+    atome_astro_shim::launch_permuted_1d(sched, grid, 256U, [&] {
+        kernel(u, r.data(), g.data(), b.data(), w, h, 0U, h, seed);
+    });
+    double s = 0.0;
+    for (uint32_t i = 0U; i < n; ++i) {
+        s += r[i] + g[i] + b[i];
     }
     return f64_bits(s);
 }
@@ -317,5 +340,23 @@ int main()
             launch_and_sum(stars_supernova_trace, u_snw7, W, H, SEED)));
     std::printf("STARS_CUDA_SNREM_BITS=0x%016llx\n",
         static_cast<unsigned long long>(snrem_full));
+
+    // Multi-CTA (32x16 = 512 px = 2 blocks of 256) permutation invariance.
+    constexpr uint32_t MW = 32U;
+    constexpr uint32_t MH = 16U;
+    const std::vector<unsigned> asc_s{0U, 1U};
+    const std::vector<unsigned> rev_s{1U, 0U};
+    if (launch_permuted_and_sum(stars_tde_trace, u_tde, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_tde_trace, u_tde, MW, MH, SEED, rev_s)
+        || launch_permuted_and_sum(stars_pulsar_trace, u_pul, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_pulsar_trace, u_pul, MW, MH, SEED, rev_s)
+        || launch_permuted_and_sum(stars_photosphere_trace, u_pho, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_photosphere_trace, u_pho, MW, MH, SEED, rev_s)
+        || launch_permuted_and_sum(stars_supernova_trace, u_sn, MW, MH, SEED, asc_s)
+            != launch_permuted_and_sum(stars_supernova_trace, u_sn, MW, MH, SEED, rev_s)) {
+        std::fprintf(stderr, "FAIL: stars_rt multi-CTA permutation mismatch\n");
+        return 1;
+    }
+    std::printf("stars_emulation_test: PASS (4/4 kernels multi-CTA 0-bit invariant)\n");
     return 0;
 }

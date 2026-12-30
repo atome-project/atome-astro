@@ -1,0 +1,41 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 40 0 40 48 *)
+
+let%span sbounds = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 41 12 41 20
+let%span sbounds'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 29 10 32 1
+let%span sord = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 58 8 58 20
+
+use creusot.int.UInt32
+use creusot.int.UInt64
+use creusot.prelude.Any
+use int.Int
+
+constant const_MAX: UInt32.t = (4294967295: UInt32.t)
+
+type t_Option_u32 = None | Some UInt32.t
+
+predicate gt_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord] other < self
+
+meta "rewrite_def" predicate gt_log_Int
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let usize_to_u32_checked [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 40 0 40 48]
+  (v: UInt64.t) (return (x: t_Option_u32)) = (! bb0
+  [ bb0 = s0
+    [ s0 = [ &_6 <- UInt64.of_int (UInt32.t'int ([%#sbounds] const_MAX)) ] s1
+    | s1 = [ &_4 <- UInt64.le v _6 ] s2
+    | s2 = any [ br0 -> {_4 = false} (! bb2) | br1 -> {_4} (! bb1) ] ]
+  | bb1 = s0 [ s0 = [ &_7 <- UInt32.of_int (UInt64.t'int v) ] s1 | s1 = [ &_ret <- Some _7 ] s2 | s2 = return {_ret} ]
+  | bb2 = s0 [ s0 = [ &_ret <- None ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: t_Option_u32 = Any.any_l ()
+  | & v: UInt64.t = v
+  | & _4: bool = Any.any_l ()
+  | & _6: UInt64.t = Any.any_l ()
+  | & _7: UInt32.t = Any.any_l () ])
+  [ return (result: t_Option_u32) -> {[@stop_split] [@expl:usize_to_u32_checked ensures] [%#sbounds'0] match result with
+      | Some u -> UInt32.t'int u = UInt64.t'int v /\ UInt64.t'int v <= UInt32.t'int const_MAX
+      | None -> gt_log_Int (UInt64.t'int v) (UInt32.t'int const_MAX)
+      end}
+    (! return {result}) ]

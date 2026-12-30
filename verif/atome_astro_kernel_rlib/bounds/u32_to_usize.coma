@@ -1,0 +1,14 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 22 0 22 32 *)
+
+use creusot.int.UInt32
+use creusot.int.UInt64
+use creusot.prelude.Any
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let u32_to_usize [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 22 0 22 32]
+  (v: UInt32.t) (return (x: UInt64.t)) = (! bb0
+  [ bb0 = s0 [ s0 = [ &_ret <- UInt64.of_int (UInt32.t'int v) ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: UInt64.t = Any.any_l () | & v: UInt32.t = v ]) [ return (result: UInt64.t) -> (! return {result}) ]

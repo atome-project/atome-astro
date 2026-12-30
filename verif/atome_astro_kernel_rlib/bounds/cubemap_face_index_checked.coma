@@ -1,0 +1,56 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 171 0 171 53 *)
+
+let%span sbounds = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 172 15 172 16
+let%span sbounds'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 173 8 173 9
+let%span sbounds'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 174 22 174 23
+let%span sbounds'2 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 175 8 175 9
+let%span sbounds'3 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 176 22 176 23
+let%span sbounds'4 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 177 8 177 9
+let%span sbounds'5 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 178 22 178 23
+let%span sbounds'6 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 179 8 179 9
+let%span sbounds'7 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 180 22 180 23
+let%span sbounds'8 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 181 8 181 9
+let%span sbounds'9 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 183 8 183 9
+let%span sbounds'10 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 170 10 170 21
+
+use creusot.int.UInt64
+use creusot.prelude.Any
+use int.Int
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let cubemap_face_index_checked [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 171 0 171 53]
+  (face: UInt64.t) (return (x: UInt64.t)) = (! bb0
+  [ bb0 = s0
+    [ s0 = [ &_3 <- face = ([%#sbounds] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_3 = false} (! bb2) | br1 -> {_3} (! bb1) ] ]
+  | bb1 = s0 [ s0 = [ &_ret <- [%#sbounds'0] (0: UInt64.t) ] s1 | s1 = return {_ret} ]
+  | bb2 = s0
+    [ s0 = [ &_5 <- face = ([%#sbounds'1] (1: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_5 = false} (! bb4) | br1 -> {_5} (! bb3) ] ]
+  | bb3 = s0 [ s0 = [ &_ret <- [%#sbounds'2] (1: UInt64.t) ] s1 | s1 = return {_ret} ]
+  | bb4 = s0
+    [ s0 = [ &_7 <- face = ([%#sbounds'3] (2: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_7 = false} (! bb6) | br1 -> {_7} (! bb5) ] ]
+  | bb5 = s0 [ s0 = [ &_ret <- [%#sbounds'4] (2: UInt64.t) ] s1 | s1 = return {_ret} ]
+  | bb6 = s0
+    [ s0 = [ &_9 <- face = ([%#sbounds'5] (3: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_9 = false} (! bb8) | br1 -> {_9} (! bb7) ] ]
+  | bb7 = s0 [ s0 = [ &_ret <- [%#sbounds'6] (3: UInt64.t) ] s1 | s1 = return {_ret} ]
+  | bb8 = s0
+    [ s0 = [ &_11 <- face = ([%#sbounds'7] (4: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_11 = false} (! bb10) | br1 -> {_11} (! bb9) ] ]
+  | bb9 = s0 [ s0 = [ &_ret <- [%#sbounds'8] (4: UInt64.t) ] s1 | s1 = return {_ret} ]
+  | bb10 = s0 [ s0 = [ &_ret <- [%#sbounds'9] (5: UInt64.t) ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: UInt64.t = Any.any_l ()
+  | & face: UInt64.t = face
+  | & _3: bool = Any.any_l ()
+  | & _5: bool = Any.any_l ()
+  | & _7: bool = Any.any_l ()
+  | & _9: bool = Any.any_l ()
+  | & _11: bool = Any.any_l () ])
+  [ return (result: UInt64.t) ->
+  {[@stop_split] [@expl:cubemap_face_index_checked ensures] [%#sbounds'10] UInt64.t'int result < 6}
+    (! return {result}) ]

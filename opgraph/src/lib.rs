@@ -366,3 +366,187 @@ pub fn sobolev_pcygni_sexpr(mutate_id: u32) -> String {
     };
     d.sexpr(root)
 }
+
+/// Exact `galaxy_lbvh_aabb_merge` center-of-mass x-coordinate DAG.
+#[must_use]
+pub fn lbvh_aabb_merge_com_sexpr(mutate_id: u32) -> String {
+    let mut d = Dag::new();
+    let lm = d.input("lm");
+    let rm = d.input("rm");
+    let lcx = d.input("lcx");
+    let rcx = d.input("rcx");
+    let c1 = d.c(1.0);
+    let num = if mutate_id == 14 {
+        let a = d.mul(rm, lcx); // swapped masses
+        let b = d.mul(lm, rcx);
+        d.add(a, b)
+    } else {
+        let a = d.mul(lm, lcx);
+        let b = d.mul(rm, rcx);
+        d.add(a, b)
+    };
+    let m = d.add(lm, rm);
+    let root = if mutate_id == 13 {
+        d.div(num, m) // direct division instead of mul by inverse
+    } else {
+        let inv_m = d.div(c1, m);
+        d.mul(num, inv_m)
+    };
+    d.sexpr(root)
+}
+
+/// Exact `galaxy_kick_close` KDK closing kick and kinetic energy lane DAG.
+#[must_use]
+pub fn galaxy_nbody_kick_ke_sexpr(mutate_id: u32) -> String {
+    let mut d = Dag::new();
+    let dt = d.input("dt");
+    let vx = d.input("vx");
+    let vy = d.input("vy");
+    let vz = d.input("vz");
+    let ax = d.input("ax");
+    let ay = d.input("ay");
+    let az = d.input("az");
+    let m = d.input("m");
+    let ch = d.c(0.5);
+    let half_dt = d.mul(ch, dt);
+    let kick_x = if mutate_id == 16 {
+        d.mul(dt, ax) // full dt instead of half_dt
+    } else {
+        d.mul(half_dt, ax)
+    };
+    let kick_y = d.mul(half_dt, ay);
+    let kick_z = d.mul(half_dt, az);
+    let nvx = d.add(vx, kick_x);
+    let nvy = d.add(vy, kick_y);
+    let nvz = d.add(vz, kick_z);
+    let nvx2 = d.mul(nvx, nvx);
+    let nvy2 = d.mul(nvy, nvy);
+    let nvz2 = d.mul(nvz, nvz);
+    let v2 = if mutate_id == 15 {
+        let yz = d.add(nvy2, nvz2); // reassociated sum
+        d.add(nvx2, yz)
+    } else {
+        let xy = d.add(nvx2, nvy2);
+        d.add(xy, nvz2)
+    };
+    let hm = d.mul(ch, m);
+    let root = d.mul(hm, v2);
+    d.sexpr(root)
+}
+
+/// Exact `volrt_sample_hg` Henyey-Greenstein cosine scattering angle DAG.
+#[must_use]
+pub fn volrt_henyey_greenstein_sexpr(mutate_id: u32) -> String {
+    let mut d = Dag::new();
+    let g = d.input("g");
+    let u1 = d.input("u1");
+    let c1 = d.c(1.0);
+    let c2 = d.c(2.0);
+    let g2 = d.mul(g, g);
+    let num_s = d.sub(c1, g2);
+    let one_m_g = if mutate_id == 17 {
+        d.add(c1, g) // flipped sign in denominator
+    } else {
+        d.sub(c1, g)
+    };
+    let two_g = d.mul(c2, g);
+    let two_g_u = d.mul(two_g, u1);
+    let den_s = d.add(one_m_g, two_g_u);
+    let s = d.div(num_s, den_s);
+    let one_p_g2 = d.add(c1, g2);
+    let s2 = d.mul(s, s);
+    let num_ct = if mutate_id == 18 {
+        d.add(one_p_g2, s2) // flipped sign on s^2
+    } else {
+        d.sub(one_p_g2, s2)
+    };
+    let root = d.div(num_ct, two_g);
+    d.sexpr(root)
+}
+
+/// Exact `astro_bend_geodesic` Schwarzschild deflection `du` update DAG.
+#[must_use]
+pub fn grrt_woodcock_bend_du_sexpr(mutate_id: u32) -> String {
+    let mut d = Dag::new();
+    let px = d.input("px");
+    let py = d.input("py");
+    let pz = d.input("pz");
+    let du = d.input("du");
+    let dv = d.input("dv");
+    let dw = d.input("dw");
+    let r_s = d.input("r_s");
+    let ds = d.input("ds");
+    let c_coeff = if mutate_id == 19 {
+        d.c(1.5) // flipped deflection sign
+    } else {
+        d.c(-1.5)
+    };
+    let px2 = d.mul(px, px);
+    let py2 = d.mul(py, py);
+    let pz2 = d.mul(pz, pz);
+    let pxy = d.add(px2, py2);
+    let r2 = d.add(pxy, pz2);
+    let r = d.sqrt(r2);
+    let pydw = d.mul(py, dw);
+    let pzdv = d.mul(pz, dv);
+    let hx = d.sub(pydw, pzdv);
+    let pzdu = d.mul(pz, du);
+    let pxdw = d.mul(px, dw);
+    let hy = d.sub(pzdu, pxdw);
+    let pxdv = d.mul(px, dv);
+    let pydu = d.mul(py, du);
+    let hz = d.sub(pxdv, pydu);
+    let hx2 = d.mul(hx, hx);
+    let hy2 = d.mul(hy, hy);
+    let hz2 = d.mul(hz, hz);
+    let hxy = d.add(hx2, hy2);
+    let h2 = d.add(hxy, hz2);
+    let r5 = if mutate_id == 20 {
+        d.mul(r2, r) // r^3 instead of r^5
+    } else {
+        let r4 = d.mul(r2, r2);
+        d.mul(r4, r)
+    };
+    let crs = d.mul(c_coeff, r_s);
+    let crsh2 = d.mul(crs, h2);
+    let k = d.div(crsh2, r5);
+    let kpx = d.mul(k, px);
+    let dskpx = d.mul(ds, kpx);
+    let root = d.add(du, dskpx);
+    d.sexpr(root)
+}
+
+/// Exact `pp_aces` ACES filmic tone-mapping rational curve DAG.
+#[must_use]
+pub fn postproc_aces_filmic_sexpr(mutate_id: u32) -> String {
+    let mut d = Dag::new();
+    let v = d.input("v");
+    let c_a = if mutate_id == 21 {
+        d.c(2.43) // swapped numerator/denominator coefficient
+    } else {
+        d.c(2.51)
+    };
+    let c_b = d.c(0.03);
+    let c_c = if mutate_id == 21 {
+        d.c(2.51) // swapped numerator/denominator coefficient
+    } else {
+        d.c(2.43)
+    };
+    let c_d = d.c(0.59);
+    let c_e = d.c(0.14);
+    let num = if mutate_id == 22 {
+        let va = d.mul(v, c_a); // reassociated Horner form
+        let vav = d.mul(va, v);
+        d.add(vav, c_b)
+    } else {
+        let av = d.mul(c_a, v);
+        let avb = d.add(av, c_b);
+        d.mul(v, avb)
+    };
+    let cv = d.mul(c_c, v);
+    let cvd = d.add(cv, c_d);
+    let vcvd = d.mul(v, cvd);
+    let den = d.add(vcvd, c_e);
+    let root = d.div(num, den);
+    d.sexpr(root)
+}

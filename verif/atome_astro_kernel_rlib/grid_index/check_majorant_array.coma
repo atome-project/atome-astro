@@ -1,0 +1,128 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 150 0 150 61 *)
+
+let%span sgrid_index = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 151 7 151 16
+let%span sgrid_index'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 151 20 151 29
+let%span sgrid_index'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 152 15 152 20
+let%span sgrid_index'2 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 154 16 154 23
+let%span sgrid_index'3 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 155 14 155 23
+let%span sgrid_index'4 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 156 36 156 46
+let%span sgrid_index'5 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 156 48 156 58
+let%span sgrid_index'6 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 159 12 159 28
+let%span sgrid_index'7 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 159 33 159 49
+let%span sgrid_index'8 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 159 57 159 60
+let%span sgrid_index'9 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 162 13 162 14
+let%span sgrid_index'10 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 162 8 162 14
+let%span sgrid_index'11 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 157 19 157 24
+let%span sgrid_index'12 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 160 19 160 24
+let%span sgrid_index'13 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 164 4 164 8
+let%span sslice = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 335 18 335 22
+let%span sslice'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 349 18 349 96
+let%span sslice'1 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 350 18 350 55
+let%span sslice'2 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 155 20 155 37
+let%span sslice'3 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 160 20 160 37
+
+use creusot.slice.Slice64
+use creusot.float.Float64
+use creusot.int.UInt64
+use seq.Seq
+use creusot.prelude.Any
+use int.Int
+
+let len_f64 (self: Slice64.slice Float64.t) (return (x: UInt64.t)) = any
+  [ return (result: UInt64.t) -> {[@stop_split] [@expl:len ensures] [%#sslice] Seq.length (Slice64.view self)
+    = UInt64.t'int result}
+    (! return {result}) ]
+
+type t_Option_ref_f64 = None | Some Float64.t
+
+predicate in_bounds_usize [@inline:trivial] (self: UInt64.t) (seq: Seq.seq Float64.t) =
+  [%#sslice'2] UInt64.t'int self < Seq.length seq
+
+meta "rewrite_def" predicate in_bounds_usize
+
+predicate has_value_usize [@inline:trivial] (self: UInt64.t) (seq: Seq.seq Float64.t) (out: Float64.t) =
+  [%#sslice'3] Seq.get seq (UInt64.t'int self) = out
+
+meta "rewrite_def" predicate has_value_usize
+
+let get_f64 (self: Slice64.slice Float64.t) (index: UInt64.t) (return (x: t_Option_ref_f64)) = any
+  [ return (result: t_Option_ref_f64) ->
+  {[@stop_split] [@expl:get_f64 ensures] ([@stop_split] [@expl:get ensures #0] [%#sslice'0] in_bounds_usize index (Slice64.view self)
+      -> (exists r: Float64.t. result = Some r /\ has_value_usize index (Slice64.view self) r))
+    /\ ([@stop_split] [@expl:get ensures #1] [%#sslice'1] in_bounds_usize index (Slice64.view self) \/ result = None)}
+    (! return {result}) ]
+
+type tup2_Option_ref_f64_Option_ref_f64 = { f0: t_Option_ref_f64; f1: t_Option_ref_f64 }
+
+let elim_Some (_x: t_Option_ref_f64) (return (f0'0: Float64.t)) = any
+  [ _k (f0'0: Float64.t) -> {Some f0'0 = _x} (! return {f0'0})
+  | _chk -> (! {[@expl:elim Some] match _x with
+      | Some _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+let is_finite_f64 (x: Float64.t) (return (x'0: bool)) = any [ return (result: bool) -> (! return {result}) ]
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let check_majorant_array [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 150 0 150 61]
+  (tot: Slice64.slice Float64.t) (maj: Slice64.slice Float64.t) (return (x: bool)) = (! bb0
+  [ bb0 = s0
+    [ s0 = len_f64 [%#sgrid_index] {tot} (fun (_x: UInt64.t) -> [ &_5 <- _x ] s1)
+    | s1 = len_f64 [%#sgrid_index'0] {maj} (fun (_x: UInt64.t) -> [ &_7 <- _x ] s2)
+    | s2 = [ &_4 <- _5 <> _7 ] s3
+    | s3 = any [ br0 -> {_4 = false} (! bb4) | br1 -> {_4} (! bb3) ] ]
+  | bb3 = s0 [ s0 = [ &_ret <- [%#sgrid_index'1] false ] s1 | s1 = return {_ret} ]
+  | bb4 = s0 [ s0 = [ &i <- [%#sgrid_index'2] (0: UInt64.t) ] s1 | s1 = bb6 ]
+  | bb6 = bb6
+    [ bb6 = (! s0
+      [ s0 = len_f64 [%#sgrid_index'3] {tot} (fun (_x: UInt64.t) -> [ &_15 <- _x ] s1)
+      | s1 = [ &_13 <- UInt64.lt i _15 ] s2
+      | s2 = any [ br0 -> {_13 = false} (! bb26) | br1 -> {_13} (! bb8) ] ])
+      [ bb8 = s0
+        [ s0 = get_f64 [%#sgrid_index'4] {tot} {i} (fun (_x: t_Option_ref_f64) -> [ &_21 <- _x ] s1)
+        | s1 = get_f64 [%#sgrid_index'5] {maj} {i} (fun (_x: t_Option_ref_f64) -> [ &_24 <- _x ] s2)
+        | s2 = [ &_20 <- { f0 = _21; f1 = _24 } ] s3
+        | s3 = any [ br0 -> {_20.f0 = None} (! bb14) | br1 (x0: Float64.t) -> {_20.f0 = Some x0} (! bb11) ] ]
+      | bb11 = any [ br0 -> {_20.f1 = None} (! bb14) | br1 (x0: Float64.t) -> {_20.f1 = Some x0} (! bb13) ]
+      | bb13 = s0
+        [ s0 = elim_Some {_20.f0} (fun (r0: Float64.t) -> [ &t <- r0 ] s1)
+        | s1 = elim_Some {_20.f1} (fun (r0: Float64.t) -> [ &m <- r0 ] s2)
+        | s2 = is_finite_f64 [%#sgrid_index'6] {t} (fun (_x: bool) -> [ &_30 <- _x ] s3)
+        | s3 = any [ br0 -> {_30 = false} (! bb25) | br1 -> {_30} (! bb16) ] ]
+      | bb16 = s0
+        [ s0 = is_finite_f64 [%#sgrid_index'7] {m} (fun (_x: bool) -> [ &_32 <- _x ] s1)
+        | s1 = any [ br0 -> {_32 = false} (! bb25) | br1 -> {_32} (! bb19) ] ]
+      | bb19 = s0
+        [ s0 = [ &_34 <- Float64.lt t ([%#sgrid_index'8] (0.0: Float64.t)) ] s1
+        | s1 = any [ br0 -> {_34 = false} (! bb22) | br1 -> {_34} (! bb25) ] ]
+      | bb22 = s0
+        [ s0 = [ &_36 <- Float64.lt m t ] s1 | s1 = any [ br0 -> {_36 = false} (! bb24) | br1 -> {_36} (! bb25) ] ]
+      | bb24 = s0
+        [ s0 = UInt64.add [%#sgrid_index'10] {i} {[%#sgrid_index'9] (1: UInt64.t)}
+            (fun (_x: UInt64.t) -> [ &i <- _x ] s1)
+        | s1 = bb6 ] ] ]
+  | bb14 = s0 [ s0 = [ &_ret <- [%#sgrid_index'11] false ] s1 | s1 = return {_ret} ]
+  | bb25 = s0 [ s0 = [ &_ret <- [%#sgrid_index'12] false ] s1 | s1 = return {_ret} ]
+  | bb26 = s0 [ s0 = [ &_ret <- [%#sgrid_index'13] true ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: bool = Any.any_l ()
+  | & tot: Slice64.slice Float64.t = tot
+  | & maj: Slice64.slice Float64.t = maj
+  | & _4: bool = Any.any_l ()
+  | & _5: UInt64.t = Any.any_l ()
+  | & _7: UInt64.t = Any.any_l ()
+  | & i: UInt64.t = Any.any_l ()
+  | & _13: bool = Any.any_l ()
+  | & _15: UInt64.t = Any.any_l ()
+  | & t: Float64.t = Any.any_l ()
+  | & m: Float64.t = Any.any_l ()
+  | & _20: tup2_Option_ref_f64_Option_ref_f64 = Any.any_l ()
+  | & _21: t_Option_ref_f64 = Any.any_l ()
+  | & _24: t_Option_ref_f64 = Any.any_l ()
+  | & _30: bool = Any.any_l ()
+  | & _32: bool = Any.any_l ()
+  | & _34: bool = Any.any_l ()
+  | & _36: bool = Any.any_l () ]) [ return (result: bool) -> (! return {result}) ]

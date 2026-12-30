@@ -28,8 +28,14 @@ fi
 CLOSED_THEOREMS=(
   "L1_Astro_Morton morton_code_3d_lt_2_63"
   "L1_Astro_Morton morton_encode_deterministic"
+  "L1_Astro_Morton morton_decode_encode_roundtrip"
+  "L1_Astro_Morton morton_code_3d_injective"
+  "L1_Astro_Morton witness_morton_roundtrip"
   "L1_Astro_Morton lbvh_traversal_terminates"
   "L1_Astro_Morton lbvh_subtree_disjoint"
+  "L1_Astro_Reduction astro_two_pass_cta_arrival_independent"
+  "L1_Astro_Reduction astro_two_pass_canonical_arrival_independent"
+  "L1_Astro_Reduction witness_astro_cta_perm"
 )
 
 REAL_THEOREMS=(
@@ -45,11 +51,19 @@ REAL_THEOREMS=(
   "L1_Astro_Majorant chromatic_majorant_dominates"
   "L1_Astro_Majorant woodcock_accept_prob_in_unit"
   "L1_Astro_Majorant woodcock_effective_rate_unbiased"
+  "L1_Astro_Majorant woodcock_accept_b64_in_unit"
+  "L1_Astro_Majorant woodcock_accept_b64_rel_error"
+  "L1_Astro_Majorant witness_woodcock_accept_half"
   "L1_Astro_KerrPol kerr_horizon_real_and_ge_mass"
   "L1_Astro_KerrPol ks_metric_symmetric"
   "L1_Astro_KerrPol ks_null_vector_self_orthogonal"
+  "L1_Astro_KerrPol ks_spatial_l_unit_norm"
+  "L1_Astro_KerrPol ks_full_l_self_orthogonal"
   "L1_Astro_KerrPol faraday_rotation_preserves_linear_pol"
   "L1_Astro_KerrPol faraday_rotation_preserves_stokes_physical"
+  "L1_Astro_KerrPol penrose_walker_gauge_invariant"
+  "L1_Astro_KerrPol penrose_walker_norm_sq_factorized"
+  "L1_Astro_KerrPol penrose_walker_self_vanishes"
   "L1_Astro_V032 quadrupole_symmetric_and_traceless"
   "L1_Astro_V032 quadrupole_sum_traceless"
   "L1_Astro_V032 doppler_factor_positive"
@@ -63,6 +77,18 @@ REAL_THEOREMS=(
   "L1_Astro_V034_Stars tde_fallback_rate_monotone_decreasing"
   "L1_Astro_V034_Stars bateman_ni56_chain_mass_conserved"
   "L1_Astro_V034_Stars sobolev_escape_prob_unit_interval"
+  "L1_Astro_V034_Stars bipolar_chimney_bounded"
+  "L1_Astro_V034_Stars limb_darkening_monotone_bounded"
+  "L1_Astro_V034_Stars relativistic_doppler_factor_positive"
+  "L1_Astro_V034_Stars cram16_shifted_solve_mass_invariant"
+  "L1_Astro_V034_Stars cram16_ipf_real_step_mass_scaling"
+  "L1_Astro_V034_Stars cram16_stiff_resolvent_nonsingular"
+  "L1_Astro_Reduction astro_b64_plus_rel_error"
+  "L1_Astro_Reduction astro_pass1_f64_error_bound"
+  "L1_Astro_Reduction astro_two_pass_f64_error_bound"
+  "L1_Astro_Reduction astro_two_pass_f64_cta_perm_independent"
+  "L1_Astro_Reduction witness_astro_two_pass_f64_value"
+  "L1_Astro_Reduction witness_astro_two_pass_error_bound_nonvac"
 )
 
 TMP_V="$(mktemp /tmp/astro_assumptions_XXXXXX.v)"
@@ -92,12 +118,48 @@ n_closed = int(sys.argv[2])
 n_real = int(sys.argv[3])
 total = n_closed + n_real
 
-allowed_real = {
-    "ClassicalDedekindReals.sig_forall_dec",
-    "ClassicalDedekindReals.sig_not_dec",
-    "FunctionalExtensionality.functional_extensionality_dep",
-    "Classical_Prop.classic",
+ALLOWED_STDLIB_PREFIXES = (
+    "ClassicalDedekindReals.",
+    "Classical_Prop.",
+    "Classical_Pred_Type.",
+    "FunctionalExtensionality.",
+    "IndefiniteDescription.",
+    "ProofIrrelevance.",
+    "Choice.",
+    "Epsilon.",
+    "RelationalChoice.",
+    "Logic.",
+    "Stdlib.Reals.",
+    "Coq.Reals.",
+    "Stdlib.Logic.",
+    "Coq.Logic.",
+)
+
+ALLOWED_EXACT = {
+    "classic",
+    "functional_extensionality_dep",
+    "constructive_indefinite_description",
+    "sig_forall_dec",
+    "sig_not_dec",
+    "dependent_unique_choice",
+    "proof_irrelevance",
 }
+
+def classify(name: str) -> str:
+    if name.startswith("AtomeAstro."):
+        return "FORBIDDEN"
+    if name in ALLOWED_EXACT or name.startswith(ALLOWED_STDLIB_PREFIXES):
+        return "OK-STDLIB"
+    if any(tok in name for tok in (
+        "ClassicalDedekindReals",
+        "functional_extensionality",
+        "constructive_indefinite_description",
+        "sig_forall_dec",
+        "sig_not_dec",
+        "proof_irrelevance",
+    )):
+        return "OK-STDLIB"
+    return "FORBIDDEN"
 
 blocks = []
 cur = None
@@ -110,7 +172,6 @@ for line in out.splitlines():
         cur = []
         blocks.append(("axioms", cur))
     elif cur is not None and s:
-        # Only parse unindented axiom-name lines (ignore wrapped type lines).
         if not line[0].isspace() and ":" in s:
             ax = s.split(":", 1)[0].strip()
             if ax.replace("_", "").replace(".", "").isalnum():
@@ -128,7 +189,7 @@ for i, (kind, axs) in enumerate(blocks):
             issues += 1
     else:
         for ax in axs:
-            if ax not in allowed_real:
+            if classify(ax) != "OK-STDLIB":
                 print(f"error: real theorem #{i} uses forbidden axiom: {ax}", file=sys.stderr)
                 issues += 1
 

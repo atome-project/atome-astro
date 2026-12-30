@@ -1,0 +1,60 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 43 0 43 55 *)
+
+let%span smorton = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 44 13 44 32
+let%span smorton'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 45 13 45 32
+let%span smorton'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 46 13 46 32
+let%span smorton'2 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 47 11 47 12
+let%span smorton'3 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 47 4 47 13
+let%span smorton'4 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 47 23 47 24
+let%span smorton'5 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 47 16 47 25
+let%span smorton'6 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 41 11 41 67
+let%span smorton'7 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 42 10 42 43
+let%span smorton'8 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 25 11 25 26
+let%span smorton'9 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 26 10 26 44
+
+use creusot.int.UInt32BW
+use creusot.int.UInt64BW
+use creusot.int.Int32BW
+use creusot.prelude.Any
+use int.Int
+
+let morton_expand21 (v: UInt32BW.t) (return (x: UInt64BW.t)) =
+{[@stop_split] [@expl:morton_expand21 requires] [%#smorton'8] UInt32BW.t'int v <= 2097151}
+  any
+  [ return (result: UInt64BW.t) ->
+  {[@stop_split] [@expl:morton_expand21 ensures] [%#smorton'9] UInt64BW.le result (1317624576693539401: UInt64BW.t)}
+    (! return {result}) ]
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let morton_code_3d [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/morton.rs" 43 0 43 55]
+  (ix: UInt32BW.t) (iy: UInt32BW.t) (iz: UInt32BW.t) (return (x: UInt64BW.t)) =
+{[@stop_split] [@expl:morton_code_3d requires] [%#smorton'6] UInt32BW.t'int ix <= 2097151
+  /\ UInt32BW.t'int iy <= 2097151 /\ UInt32BW.t'int iz <= 2097151}
+  (! bb0
+  [ bb0 = s0
+    [ s0 = morton_expand21 [%#smorton] {ix} (fun (_x: UInt64BW.t) -> [ &ex <- _x ] s1)
+    | s1 = morton_expand21 [%#smorton'0] {iy} (fun (_x: UInt64BW.t) -> [ &ey <- _x ] s2)
+    | s2 = morton_expand21 [%#smorton'1] {iz} (fun (_x: UInt64BW.t) -> [ &ez <- _x ] s3)
+    | s3 = UInt64BW.shl [%#smorton'3] {ex} {Int32BW.to_BV256 ([%#smorton'2] (2: Int32BW.t))}
+        (fun (_x: UInt64BW.t) -> [ &_16 <- _x ] s4)
+    | s4 = UInt64BW.shl [%#smorton'5] {ey} {Int32BW.to_BV256 ([%#smorton'4] (1: Int32BW.t))}
+        (fun (_x: UInt64BW.t) -> [ &_18 <- _x ] s5)
+    | s5 = [ &_15 <- UInt64BW.bw_or _16 _18 ] s6
+    | s6 = [ &_ret <- UInt64BW.bw_or _15 ez ] s7
+    | s7 = return {_ret} ] ]
+  [ & _ret: UInt64BW.t = Any.any_l ()
+  | & ix: UInt32BW.t = ix
+  | & iy: UInt32BW.t = iy
+  | & iz: UInt32BW.t = iz
+  | & ex: UInt64BW.t = Any.any_l ()
+  | & ey: UInt64BW.t = Any.any_l ()
+  | & ez: UInt64BW.t = Any.any_l ()
+  | & _15: UInt64BW.t = Any.any_l ()
+  | & _16: UInt64BW.t = Any.any_l ()
+  | & _18: UInt64BW.t = Any.any_l () ])
+  [ return (result: UInt64BW.t) ->
+  {[@stop_split] [@expl:morton_code_3d ensures] [%#smorton'7] UInt64BW.lt result (9223372036854775808: UInt64BW.t)}
+    (! return {result}) ]

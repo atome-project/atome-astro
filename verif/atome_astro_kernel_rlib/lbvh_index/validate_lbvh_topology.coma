@@ -1,0 +1,331 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 66 0 73 9 *)
+
+let%span sord = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 70 8 70 21
+let%span sord'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 58 8 58 20
+let%span snum = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/num.rs" 428 20 429 89
+let%span snum'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/num.rs" 432 26 432 26
+let%span sslice = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 335 18 335 22
+let%span sslice'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 349 18 349 96
+let%span sslice'1 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 350 18 350 55
+let%span sslice'2 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 155 20 155 37
+let%span sslice'3 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/slice.rs" 160 20 160 37
+let%span slbvh_index = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 74 24 74 52
+let%span slbvh_index'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 75 15 75 20
+let%span slbvh_index'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 77 7 77 17
+let%span slbvh_index'2 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 78 11 78 22
+let%span slbvh_index'3 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 79 11 79 21
+let%span slbvh_index'4 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 80 11 80 27
+let%span slbvh_index'5 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 81 11 81 27
+let%span slbvh_index'6 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 83 15 83 20
+let%span slbvh_index'7 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 85 28 85 57
+let%span slbvh_index'8 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 86 15 86 20
+let%span slbvh_index'9 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 88 27 88 60
+let%span slbvh_index'10 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 89 15 89 20
+let%span slbvh_index'11 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 92 16 92 23
+let%span slbvh_index'12 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 95 12 95 23
+let%span slbvh_index'13 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 96 12 96 24
+let%span slbvh_index'14 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 97 12 97 23
+let%span slbvh_index'15 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 98 12 98 29
+let%span slbvh_index'16 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 99 12 99 29
+let%span slbvh_index'17 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 103 26 103 49
+let%span slbvh_index'18 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 106 17 106 27
+let%span slbvh_index'19 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 109 27 109 37
+let%span slbvh_index'20 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 109 46 109 56
+let%span slbvh_index'21 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 109 22 109 56
+let%span slbvh_index'22 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 111 21 111 22
+let%span slbvh_index'23 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 114 28 114 46
+let%span slbvh_index'24 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 121 20 121 30
+let%span slbvh_index'25 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 121 39 121 49
+let%span slbvh_index'26 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 128 13 128 14
+let%span slbvh_index'27 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 128 8 128 14
+let%span slbvh_index'28 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 101 19 101 24
+let%span slbvh_index'29 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 104 19 104 24
+let%span slbvh_index'30 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 107 19 107 24
+let%span slbvh_index'31 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 112 23 112 28
+let%span slbvh_index'32 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 115 23 115 28
+let%span slbvh_index'33 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 118 23 118 28
+let%span slbvh_index'34 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 122 23 122 28
+let%span slbvh_index'35 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 125 23 125 28
+let%span slbvh_index'36 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 130 4 130 8
+let%span slbvh_index'37 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 38 10 43 1
+let%span slbvh_index'38 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 14 28 14 36
+
+use creusot.int.UInt64
+use creusot.int.UInt32
+use creusot.slice.Slice64
+use seq.Seq
+use creusot.prelude.Any
+use int.Int
+
+type t_Option_usize = None | Some UInt64.t
+
+predicate ge_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord] other <= self
+
+meta "rewrite_def" predicate ge_log_Int
+
+constant const_MAX: UInt32.t = (4294967295: UInt32.t)
+
+let lbvh_node_count (n_particles: UInt64.t) (return (x: t_Option_usize)) = any
+  [ return (result: t_Option_usize) ->
+  {[@stop_split] [@expl:lbvh_node_count ensures] [%#slbvh_index'37] match result with
+      | Some count -> ge_log_Int (UInt64.t'int n_particles) 1
+      /\ UInt64.t'int count = 2 * UInt64.t'int n_particles - 1 /\ UInt64.t'int count < UInt32.t'int const_MAX
+      | None -> UInt64.t'int n_particles = 0 \/ ge_log_Int (2 * UInt64.t'int n_particles - 1) (UInt32.t'int const_MAX)
+      end}
+    (! return {result}) ]
+
+let elim_Some (_x: t_Option_usize) (return (f0: UInt64.t)) = any
+  [ _k (f0: UInt64.t) -> {Some f0 = _x} (! return {f0})
+  | _chk -> (! {[@expl:elim Some] match _x with
+      | Some _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+let len_u32 (self: Slice64.slice UInt32.t) (return (x: UInt64.t)) = any
+  [ return (result: UInt64.t) -> {[@stop_split] [@expl:len ensures] [%#sslice] Seq.length (Slice64.view self)
+    = UInt64.t'int result}
+    (! return {result}) ]
+
+type t_Option_u32 = None'0 | Some'0 UInt32.t
+
+let usize_to_u32_checked (v: UInt64.t) (return (x: t_Option_u32)) = any
+  [ return (result: t_Option_u32) -> (! return {result}) ]
+
+let elim_Some'0 (_x: t_Option_u32) (return (f0: UInt32.t)) = any
+  [ _k (f0: UInt32.t) -> {Some'0 f0 = _x} (! return {f0})
+  | _chk -> (! {[@expl:elim Some] match _x with
+      | Some'0 _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+type t_Option_ref_u32 = None'1 | Some'1 UInt32.t
+
+predicate in_bounds_usize [@inline:trivial] (self: UInt64.t) (seq: Seq.seq UInt32.t) =
+  [%#sslice'2] UInt64.t'int self < Seq.length seq
+
+meta "rewrite_def" predicate in_bounds_usize
+
+predicate has_value_usize [@inline:trivial] (self: UInt64.t) (seq: Seq.seq UInt32.t) (out: UInt32.t) =
+  [%#sslice'3] Seq.get seq (UInt64.t'int self) = out
+
+meta "rewrite_def" predicate has_value_usize
+
+let get_u32 (self: Slice64.slice UInt32.t) (index: UInt64.t) (return (x: t_Option_ref_u32)) = any
+  [ return (result: t_Option_ref_u32) ->
+  {[@stop_split] [@expl:get_u32 ensures] ([@stop_split] [@expl:get ensures #0] [%#sslice'0] in_bounds_usize index (Slice64.view self)
+      -> (exists r: UInt32.t. result = Some'1 r /\ has_value_usize index (Slice64.view self) r))
+    /\ ([@stop_split] [@expl:get ensures #1] [%#sslice'1] in_bounds_usize index (Slice64.view self) \/ result = None'1)}
+    (! return {result}) ]
+
+type tup5_Option_ref_u32_Option_ref_u32_Option_ref_u32_Option_ref_u32_Option_ref_u32 = {
+  f0: t_Option_ref_u32;
+  f1: t_Option_ref_u32;
+  f2: t_Option_ref_u32;
+  f3: t_Option_ref_u32;
+  f4: t_Option_ref_u32 }
+
+let elim_Some'1 (_x: t_Option_ref_u32) (return (f0'0: UInt32.t)) = any
+  [ _k (f0'0: UInt32.t) -> {Some'1 f0'0 = _x} (! return {f0'0})
+  | _chk -> (! {[@expl:elim Some] match _x with
+      | Some'1 _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+constant const_LBVH_EMPTY: UInt32.t = [%#slbvh_index'38] const_MAX
+
+constant const_MIN: UInt32.t = (0: UInt32.t)
+
+predicate gt_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord'0] other < self
+
+meta "rewrite_def" predicate gt_log_Int
+
+let checked_add (self: UInt32.t) (rhs: UInt32.t) (return (x: t_Option_u32)) = any
+  [ return (result: t_Option_u32) ->
+  {[@stop_split] [@expl:checked_add ensures] ([@stop_split] [@expl:checked_add ensures #0] [%#snum] (result = None'0)
+      = (UInt32.t'int self + UInt32.t'int rhs < UInt32.t'int const_MIN
+      \/ gt_log_Int (UInt32.t'int self + UInt32.t'int rhs) (UInt32.t'int const_MAX)))
+    /\ ([@stop_split] [@expl:checked_add ensures #1] [%#snum'0] forall r: UInt32.t. result = Some'0 r
+      -> UInt32.t'int r = UInt32.t'int self + UInt32.t'int rhs)}
+    (! return {result}) ]
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let validate_lbvh_topology [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/lbvh_index.rs" 66 0 73 9]
+  (n_particles: UInt64.t) (left: Slice64.slice UInt32.t) (right: Slice64.slice UInt32.t) (skip: Slice64.slice UInt32.t)
+  (leaf_start: Slice64.slice UInt32.t) (leaf_count: Slice64.slice UInt32.t) (return (x: bool)) = (! bb0
+  [ bb0 = s0
+    [ s0 = lbvh_node_count [%#slbvh_index] {n_particles} (fun (_x: t_Option_usize) -> [ &_9 <- _x ] s1)
+    | s1 = any [ br0 -> {_9 = None} (! bb4) | br1 (x0: UInt64.t) -> {_9 = Some x0} (! bb3) ] ]
+  | bb4 = s0 [ s0 = [ &_ret <- [%#slbvh_index'0] false ] s1 | s1 = return {_ret} ]
+  | bb3 = s0
+    [ s0 = elim_Some {_9} (fun (r0: UInt64.t) -> [ &n_nodes <- r0 ] s1)
+    | s1 = len_u32 [%#slbvh_index'1] {left} (fun (_x: UInt64.t) -> [ &_14 <- _x ] s2)
+    | s2 = [ &_13 <- _14 <> n_nodes ] s3
+    | s3 = any [ br0 -> {_13 = false} (! bb7) | br1 -> {_13} (! bb19) ] ]
+  | bb7 = s0
+    [ s0 = len_u32 [%#slbvh_index'2] {right} (fun (_x: UInt64.t) -> [ &_18 <- _x ] s1)
+    | s1 = [ &_17 <- _18 <> n_nodes ] s2
+    | s2 = any [ br0 -> {_17 = false} (! bb10) | br1 -> {_17} (! bb19) ] ]
+  | bb10 = s0
+    [ s0 = len_u32 [%#slbvh_index'3] {skip} (fun (_x: UInt64.t) -> [ &_22 <- _x ] s1)
+    | s1 = [ &_21 <- _22 <> n_nodes ] s2
+    | s2 = any [ br0 -> {_21 = false} (! bb13) | br1 -> {_21} (! bb19) ] ]
+  | bb13 = s0
+    [ s0 = len_u32 [%#slbvh_index'4] {leaf_start} (fun (_x: UInt64.t) -> [ &_26 <- _x ] s1)
+    | s1 = [ &_25 <- _26 <> n_nodes ] s2
+    | s2 = any [ br0 -> {_25 = false} (! bb16) | br1 -> {_25} (! bb19) ] ]
+  | bb16 = s0
+    [ s0 = len_u32 [%#slbvh_index'5] {leaf_count} (fun (_x: UInt64.t) -> [ &_30 <- _x ] s1)
+    | s1 = [ &_29 <- _30 <> n_nodes ] s2
+    | s2 = any [ br0 -> {_29 = false} (! bb20) | br1 -> {_29} (! bb19) ] ]
+  | bb19 = s0 [ s0 = [ &_ret <- [%#slbvh_index'6] false ] s1 | s1 = return {_ret} ]
+  | bb20 = s0
+    [ s0 = usize_to_u32_checked [%#slbvh_index'7] {n_nodes} (fun (_x: t_Option_u32) -> [ &_36 <- _x ] s1)
+    | s1 = any [ br0 -> {_36 = None'0} (! bb24) | br1 (x0: UInt32.t) -> {_36 = Some'0 x0} (! bb23) ] ]
+  | bb24 = s0 [ s0 = [ &_ret <- [%#slbvh_index'8] false ] s1 | s1 = return {_ret} ]
+  | bb23 = s0
+    [ s0 = elim_Some'0 {_36} (fun (r0: UInt32.t) -> [ &n_nodes_u32 <- r0 ] s1)
+    | s1 = usize_to_u32_checked [%#slbvh_index'9] {n_particles} (fun (_x: t_Option_u32) -> [ &_41 <- _x ] s2)
+    | s2 = any [ br0 -> {_41 = None'0} (! bb28) | br1 (x0: UInt32.t) -> {_41 = Some'0 x0} (! bb27) ] ]
+  | bb28 = s0 [ s0 = [ &_ret <- [%#slbvh_index'10] false ] s1 | s1 = return {_ret} ]
+  | bb27 = s0
+    [ s0 = elim_Some'0 {_41} (fun (r0: UInt32.t) -> [ &n_part_u32 <- r0 ] s1)
+    | s1 = [ &u <- [%#slbvh_index'11] (0: UInt64.t) ] s2
+    | s2 = bb30 ]
+  | bb30 = bb30
+    [ bb30 = (! s0
+      [ s0 = [ &_47 <- UInt64.lt u n_nodes ] s1 | s1 = any [ br0 -> {_47 = false} (! bb84) | br1 -> {_47} (! bb31) ] ])
+      [ bb31 = s0
+        [ s0 = get_u32 [%#slbvh_index'12] {left} {u} (fun (_x: t_Option_ref_u32) -> [ &_57 <- _x ] s1)
+        | s1 = get_u32 [%#slbvh_index'13] {right} {u} (fun (_x: t_Option_ref_u32) -> [ &_60 <- _x ] s2)
+        | s2 = get_u32 [%#slbvh_index'14] {skip} {u} (fun (_x: t_Option_ref_u32) -> [ &_63 <- _x ] s3)
+        | s3 = get_u32 [%#slbvh_index'15] {leaf_start} {u} (fun (_x: t_Option_ref_u32) -> [ &_66 <- _x ] s4)
+        | s4 = get_u32 [%#slbvh_index'16] {leaf_count} {u} (fun (_x: t_Option_ref_u32) -> [ &_69 <- _x ] s5)
+        | s5 = [ &_56 <- { f0 = _57; f1 = _60; f2 = _63; f3 = _66; f4 = _69 } ] s6
+        | s6 = any [ br0 -> {_56.f0 = None'1} (! bb43) | br1 (x0: UInt32.t) -> {_56.f0 = Some'1 x0} (! bb37) ] ]
+      | bb37 = any [ br0 -> {_56.f1 = None'1} (! bb43) | br1 (x0: UInt32.t) -> {_56.f1 = Some'1 x0} (! bb38) ]
+      | bb38 = any [ br0 -> {_56.f2 = None'1} (! bb43) | br1 (x0: UInt32.t) -> {_56.f2 = Some'1 x0} (! bb39) ]
+      | bb39 = any [ br0 -> {_56.f3 = None'1} (! bb43) | br1 (x0: UInt32.t) -> {_56.f3 = Some'1 x0} (! bb40) ]
+      | bb40 = any [ br0 -> {_56.f4 = None'1} (! bb43) | br1 (x0: UInt32.t) -> {_56.f4 = Some'1 x0} (! bb42) ]
+      | bb42 = s0
+        [ s0 = elim_Some'1 {_56.f0} (fun (r0: UInt32.t) -> [ &l <- r0 ] s1)
+        | s1 = elim_Some'1 {_56.f1} (fun (r0: UInt32.t) -> [ &r <- r0 ] s2)
+        | s2 = elim_Some'1 {_56.f2} (fun (r0: UInt32.t) -> [ &sk <- r0 ] s3)
+        | s3 = elim_Some'1 {_56.f3} (fun (r0: UInt32.t) -> [ &ls <- r0 ] s4)
+        | s4 = elim_Some'1 {_56.f4} (fun (r0: UInt32.t) -> [ &lc <- r0 ] s5)
+        | s5 = usize_to_u32_checked [%#slbvh_index'17] {u} (fun (_x: t_Option_u32) -> [ &_79 <- _x ] s6)
+        | s6 = any [ br0 -> {_79 = None'0} (! bb47) | br1 (x0: UInt32.t) -> {_79 = Some'0 x0} (! bb46) ] ]
+      | bb46 = s0
+        [ s0 = elim_Some'0 {_79} (fun (r0: UInt32.t) -> [ &u_u32 <- r0 ] s1)
+        | s1 = [ &_83 <- sk <> ([%#slbvh_index'18] const_LBVH_EMPTY) ] s2
+        | s2 = any [ br0 -> {_83 = false} (! bb55) | br1 -> {_83} (! bb48) ] ]
+      | bb48 = s0
+        [ s0 = [ &_85 <- UInt32.le sk u_u32 ] s1 | s1 = any [ br0 -> {_85 = false} (! bb50) | br1 -> {_85} (! bb52) ] ]
+      | bb50 = s0
+        [ s0 = [ &_88 <- UInt32.ge sk n_nodes_u32 ] s1
+        | s1 = any [ br0 -> {_88 = false} (! bb55) | br1 -> {_88} (! bb52) ] ]
+      | bb55 = s0
+        [ s0 = [ &_93 <- l = ([%#slbvh_index'19] const_LBVH_EMPTY) ] s1
+        | s1 = any [ br0 -> {_93 = false} (! bb57) | br1 -> {_93} (! bb56) ] ]
+      | bb56 = s0 [ s0 = [ &is_leaf <- r = ([%#slbvh_index'20] const_LBVH_EMPTY) ] s1 | s1 = bb58 ]
+      | bb57 = s0 [ s0 = [ &is_leaf <- [%#slbvh_index'21] false ] s1 | s1 = bb58 ]
+      | bb58 = any [ br0 -> {is_leaf = false} (! bb68) | br1 -> {is_leaf} (! bb59) ]
+      | bb59 = s0
+        [ s0 = [ &_99 <- lc = ([%#slbvh_index'22] (0: UInt32.t)) ] s1
+        | s1 = any [ br0 -> {_99 = false} (! bb61) | br1 -> {_99} (! bb60) ] ]
+      | bb61 = s0
+        [ s0 = checked_add [%#slbvh_index'23] {ls} {lc} (fun (_x: t_Option_u32) -> [ &_104 <- _x ] s1)
+        | s1 = any [ br0 -> {_104 = None'0} (! bb65) | br1 (x0: UInt32.t) -> {_104 = Some'0 x0} (! bb64) ] ]
+      | bb64 = s0
+        [ s0 = elim_Some'0 {_104} (fun (r0: UInt32.t) -> [ &end' <- r0 ] s1)
+        | s1 = [ &_108 <- UInt32.gt end' n_part_u32 ] s2
+        | s2 = any [ br0 -> {_108 = false} (! bb83) | br1 -> {_108} (! bb66) ] ]
+      | bb68 = s0
+        [ s0 = [ &_113 <- l = ([%#slbvh_index'24] const_LBVH_EMPTY) ] s1
+        | s1 = any [ br0 -> {_113 = false} (! bb70) | br1 -> {_113} (! bb72) ] ]
+      | bb70 = s0
+        [ s0 = [ &_115 <- r = ([%#slbvh_index'25] const_LBVH_EMPTY) ] s1
+        | s1 = any [ br0 -> {_115 = false} (! bb73) | br1 -> {_115} (! bb72) ] ]
+      | bb73 = s0
+        [ s0 = [ &_118 <- UInt32.le l u_u32 ] s1
+        | s1 = any [ br0 -> {_118 = false} (! bb75) | br1 -> {_118} (! bb82) ] ]
+      | bb75 = s0
+        [ s0 = [ &_121 <- UInt32.ge l n_nodes_u32 ] s1
+        | s1 = any [ br0 -> {_121 = false} (! bb77) | br1 -> {_121} (! bb82) ] ]
+      | bb77 = s0
+        [ s0 = [ &_124 <- UInt32.le r u_u32 ] s1
+        | s1 = any [ br0 -> {_124 = false} (! bb79) | br1 -> {_124} (! bb82) ] ]
+      | bb79 = s0
+        [ s0 = [ &_127 <- UInt32.ge r n_nodes_u32 ] s1
+        | s1 = any [ br0 -> {_127 = false} (! bb83) | br1 -> {_127} (! bb82) ] ]
+      | bb83 = s0
+        [ s0 = UInt64.add [%#slbvh_index'27] {u} {[%#slbvh_index'26] (1: UInt64.t)}
+            (fun (_x: UInt64.t) -> [ &u <- _x ] s1)
+        | s1 = bb30 ] ] ]
+  | bb43 = s0 [ s0 = [ &_ret <- [%#slbvh_index'28] false ] s1 | s1 = return {_ret} ]
+  | bb47 = s0 [ s0 = [ &_ret <- [%#slbvh_index'29] false ] s1 | s1 = return {_ret} ]
+  | bb52 = s0 [ s0 = [ &_ret <- [%#slbvh_index'30] false ] s1 | s1 = return {_ret} ]
+  | bb60 = s0 [ s0 = [ &_ret <- [%#slbvh_index'31] false ] s1 | s1 = return {_ret} ]
+  | bb65 = s0 [ s0 = [ &_ret <- [%#slbvh_index'32] false ] s1 | s1 = return {_ret} ]
+  | bb66 = s0 [ s0 = [ &_ret <- [%#slbvh_index'33] false ] s1 | s1 = return {_ret} ]
+  | bb72 = s0 [ s0 = [ &_ret <- [%#slbvh_index'34] false ] s1 | s1 = return {_ret} ]
+  | bb82 = s0 [ s0 = [ &_ret <- [%#slbvh_index'35] false ] s1 | s1 = return {_ret} ]
+  | bb84 = s0 [ s0 = [ &_ret <- [%#slbvh_index'36] true ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: bool = Any.any_l ()
+  | & n_particles: UInt64.t = n_particles
+  | & left: Slice64.slice UInt32.t = left
+  | & right: Slice64.slice UInt32.t = right
+  | & skip: Slice64.slice UInt32.t = skip
+  | & leaf_start: Slice64.slice UInt32.t = leaf_start
+  | & leaf_count: Slice64.slice UInt32.t = leaf_count
+  | & n_nodes: UInt64.t = Any.any_l ()
+  | & _9: t_Option_usize = Any.any_l ()
+  | & _13: bool = Any.any_l ()
+  | & _14: UInt64.t = Any.any_l ()
+  | & _17: bool = Any.any_l ()
+  | & _18: UInt64.t = Any.any_l ()
+  | & _21: bool = Any.any_l ()
+  | & _22: UInt64.t = Any.any_l ()
+  | & _25: bool = Any.any_l ()
+  | & _26: UInt64.t = Any.any_l ()
+  | & _29: bool = Any.any_l ()
+  | & _30: UInt64.t = Any.any_l ()
+  | & n_nodes_u32: UInt32.t = Any.any_l ()
+  | & _36: t_Option_u32 = Any.any_l ()
+  | & n_part_u32: UInt32.t = Any.any_l ()
+  | & _41: t_Option_u32 = Any.any_l ()
+  | & u: UInt64.t = Any.any_l ()
+  | & _47: bool = Any.any_l ()
+  | & l: UInt32.t = Any.any_l ()
+  | & r: UInt32.t = Any.any_l ()
+  | & sk: UInt32.t = Any.any_l ()
+  | & ls: UInt32.t = Any.any_l ()
+  | & lc: UInt32.t = Any.any_l ()
+  | & _56: tup5_Option_ref_u32_Option_ref_u32_Option_ref_u32_Option_ref_u32_Option_ref_u32 = Any.any_l ()
+  | & _57: t_Option_ref_u32 = Any.any_l ()
+  | & _60: t_Option_ref_u32 = Any.any_l ()
+  | & _63: t_Option_ref_u32 = Any.any_l ()
+  | & _66: t_Option_ref_u32 = Any.any_l ()
+  | & _69: t_Option_ref_u32 = Any.any_l ()
+  | & u_u32: UInt32.t = Any.any_l ()
+  | & _79: t_Option_u32 = Any.any_l ()
+  | & _83: bool = Any.any_l ()
+  | & _85: bool = Any.any_l ()
+  | & _88: bool = Any.any_l ()
+  | & is_leaf: bool = Any.any_l ()
+  | & _93: bool = Any.any_l ()
+  | & _99: bool = Any.any_l ()
+  | & end': UInt32.t = Any.any_l ()
+  | & _104: t_Option_u32 = Any.any_l ()
+  | & _108: bool = Any.any_l ()
+  | & _113: bool = Any.any_l ()
+  | & _115: bool = Any.any_l ()
+  | & _118: bool = Any.any_l ()
+  | & _121: bool = Any.any_l ()
+  | & _124: bool = Any.any_l ()
+  | & _127: bool = Any.any_l () ]) [ return (result: bool) -> (! return {result}) ]

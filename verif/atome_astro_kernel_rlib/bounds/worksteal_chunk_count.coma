@@ -1,0 +1,71 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 194 0 194 67 *)
+
+let%span sbounds = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 195 14 195 15
+let%span sbounds'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 196 8 196 9
+let%span sbounds'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 198 16 198 31
+let%span sbounds'2 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 199 16 199 31
+let%span sbounds'3 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 200 16 200 17
+let%span sbounds'4 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 200 35 200 36
+let%span sbounds'5 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 200 31 200 36
+let%span sbounds'6 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 191 11 191 26
+let%span sbounds'7 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 192 10 192 36
+let%span sbounds'8 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 193 10 193 35
+let%span sord = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 70 8 70 21
+let%span sord'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 58 8 58 20
+
+use creusot.int.UInt64
+use creusot.prelude.Any
+use int.Int
+
+predicate ge_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord] other <= self
+
+meta "rewrite_def" predicate ge_log_Int
+
+predicate gt_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord'0] other < self
+
+meta "rewrite_def" predicate gt_log_Int
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let worksteal_chunk_count [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 194 0 194 67]
+  (len: UInt64.t) (chunk_len: UInt64.t) (return (x: UInt64.t)) =
+{[@stop_split] [@expl:worksteal_chunk_count requires] [%#sbounds'6] ge_log_Int (UInt64.t'int chunk_len) 1}
+  (! bb0
+  [ bb0 = s0
+    [ s0 = [ &_9 <- len = ([%#sbounds] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_9 = false} (! bb2) | br1 -> {_9} (! bb1) ] ]
+  | bb1 = s0 [ s0 = [ &_ret <- [%#sbounds'0] (0: UInt64.t) ] s1 | s1 = return {_ret} ]
+  | bb2 = s0
+    [ s0 = [ &_13 <- chunk_len ] s1
+    | s1 = [ &_14 <- _13 = ([%#sbounds'1] (0: UInt64.t)) ] s2
+    | s2 = {[@expl:division by zero] [%#sbounds'1] not _14} s3
+    | s3 = UInt64.div [%#sbounds'1] {len} {_13} (fun (_x: UInt64.t) -> [ &q <- _x ] s4)
+    | s4 = [ &_17 <- chunk_len ] s5
+    | s5 = [ &_18 <- _17 = ([%#sbounds'2] (0: UInt64.t)) ] s6
+    | s6 = {[@expl:remainder by zero] [%#sbounds'2] not _18} s7
+    | s7 = UInt64.rem [%#sbounds'2] {len} {_17} (fun (_x: UInt64.t) -> [ &r <- _x ] s8)
+    | s8 = [ &_19 <- r = ([%#sbounds'3] (0: UInt64.t)) ] s9
+    | s9 = any [ br0 -> {_19 = false} (! bb6) | br1 -> {_19} (! bb5) ] ]
+  | bb5 = s0 [ s0 = [ &_ret <- q ] s1 | s1 = return {_ret} ]
+  | bb6 = s0
+    [ s0 = UInt64.add [%#sbounds'5] {q} {[%#sbounds'4] (1: UInt64.t)} (fun (_x: UInt64.t) -> [ &_ret <- _x ] s1)
+    | s1 = return {_ret} ] ]
+  [ & _ret: UInt64.t = Any.any_l ()
+  | & len: UInt64.t = len
+  | & chunk_len: UInt64.t = chunk_len
+  | & _9: bool = Any.any_l ()
+  | & q: UInt64.t = Any.any_l ()
+  | & _13: UInt64.t = Any.any_l ()
+  | & _14: bool = Any.any_l ()
+  | & r: UInt64.t = Any.any_l ()
+  | & _17: UInt64.t = Any.any_l ()
+  | & _18: bool = Any.any_l ()
+  | & _19: bool = Any.any_l () ])
+  [ return (result: UInt64.t) ->
+  {[@stop_split] [@expl:worksteal_chunk_count ensures] ([@stop_split] [@expl:worksteal_chunk_count ensures #0] [%#sbounds'7] UInt64.t'int len
+        = 0 -> UInt64.t'int result = 0)
+    /\ ([@stop_split] [@expl:worksteal_chunk_count ensures #1] [%#sbounds'8] gt_log_Int (UInt64.t'int len) 0
+    -> ge_log_Int (UInt64.t'int result) 1)}
+    (! return {result}) ]

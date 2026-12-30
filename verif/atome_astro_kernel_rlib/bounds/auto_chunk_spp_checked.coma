@@ -1,0 +1,138 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 55 0 60 8 *)
+
+let%span sbounds = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 61 17 61 18
+let%span sbounds'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 61 39 61 40
+let%span sbounds'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 64 30 64 63
+let%span sbounds'2 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 65 15 65 16
+let%span sbounds'3 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 67 24 67 25
+let%span sbounds'4 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 70 14 70 47
+let%span sbounds'5 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 71 14 71 15
+let%span sbounds'6 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 72 15 72 16
+let%span sbounds'7 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 74 24 74 49
+let%span sbounds'8 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 53 11 53 20
+let%span sbounds'9 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 54 10 54 41
+let%span sbounds'10 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 29 10 32 1
+let%span sord = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 70 8 70 21
+let%span sord'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 58 8 58 20
+let%span snum = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/num.rs" 428 20 429 89
+let%span snum'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/std/num.rs" 432 26 432 26
+
+use creusot.int.UInt64
+use creusot.int.UInt32
+use creusot.prelude.Any
+use int.Int
+
+type t_Option_usize = None | Some UInt64.t
+
+constant const_MIN: UInt64.t = (0: UInt64.t)
+
+predicate gt_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord'0] other < self
+
+meta "rewrite_def" predicate gt_log_Int
+
+constant const_MAX: UInt64.t = (18446744073709551615: UInt64.t)
+
+let checked_mul (self: UInt64.t) (rhs: UInt64.t) (return (x: t_Option_usize)) = any
+  [ return (result: t_Option_usize) ->
+  {[@stop_split] [@expl:checked_mul ensures] ([@stop_split] [@expl:checked_mul ensures #0] [%#snum] (result = None)
+      = (UInt64.t'int self * UInt64.t'int rhs < UInt64.t'int const_MIN
+      \/ gt_log_Int (UInt64.t'int self * UInt64.t'int rhs) (UInt64.t'int const_MAX)))
+    /\ ([@stop_split] [@expl:checked_mul ensures #1] [%#snum'0] forall r: UInt64.t. result = Some r
+      -> UInt64.t'int r = UInt64.t'int self * UInt64.t'int rhs)}
+    (! return {result}) ]
+
+let elim_Some (_x: t_Option_usize) (return (f0: UInt64.t)) = any
+  [ _k (f0: UInt64.t) -> {Some f0 = _x} (! return {f0})
+  | _chk -> (! {[@expl:elim Some] match _x with
+      | Some _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+type t_Option_u32 = None'0 | Some'0 UInt32.t
+
+constant const_MAX'0: UInt32.t = (4294967295: UInt32.t)
+
+let usize_to_u32_checked (v: UInt64.t) (return (x: t_Option_u32)) = any
+  [ return (result: t_Option_u32) ->
+  {[@stop_split] [@expl:usize_to_u32_checked ensures] [%#sbounds'10] match result with
+      | Some'0 u -> UInt32.t'int u = UInt64.t'int v /\ UInt64.t'int v <= UInt32.t'int const_MAX'0
+      | None'0 -> gt_log_Int (UInt64.t'int v) (UInt32.t'int const_MAX'0)
+      end}
+    (! return {result}) ]
+
+let elim_Some'0 (_x: t_Option_u32) (return (f0: UInt32.t)) = any
+  [ _k (f0: UInt32.t) -> {Some'0 f0 = _x} (! return {f0})
+  | _chk -> (! {[@expl:elim Some] match _x with
+      | Some'0 _ -> true
+      | _ -> false
+      end}
+    any) ]
+
+predicate ge_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord] other <= self
+
+meta "rewrite_def" predicate ge_log_Int
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let auto_chunk_spp_checked [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/bounds.rs" 55 0 60 8]
+  (pixels: UInt64.t) (spp: UInt32.t) (vram_budget_bytes: UInt64.t) (bytes_per_ray: UInt64.t) (return (x: UInt32.t)) =
+{[@stop_split] [@expl:auto_chunk_spp_checked requires] [%#sbounds'8] ge_log_Int (UInt32.t'int spp) 1}
+  (! bb0
+  [ bb0 = s0
+    [ s0 = [ &_10 <- pixels = ([%#sbounds] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_10 = false} (! bb2) | br1 -> {_10} (! bb4) ] ]
+  | bb2 = s0
+    [ s0 = [ &_12 <- bytes_per_ray = ([%#sbounds'0] (0: UInt64.t)) ] s1
+    | s1 = any [ br0 -> {_12 = false} (! bb5) | br1 -> {_12} (! bb4) ] ]
+  | bb4 = s0 [ s0 = [ &_ret <- spp ] s1 | s1 = return {_ret} ]
+  | bb5 = s0
+    [ s0 = checked_mul [%#sbounds'1] {pixels} {bytes_per_ray} (fun (_x: t_Option_usize) -> [ &_17 <- _x ] s1)
+    | s1 = any [ br0 -> {_17 = None} (! bb9) | br1 (x0: UInt64.t) -> {_17 = Some x0} (! bb8) ] ]
+  | bb9 = s0 [ s0 = [ &_ret <- [%#sbounds'2] (1: UInt32.t) ] s1 | s1 = return {_ret} ]
+  | bb8 = s0
+    [ s0 = elim_Some {_17} (fun (r0: UInt64.t) -> [ &bytes_per_spp <- r0 ] s1)
+    | s1 = [ &_22 <- bytes_per_spp = ([%#sbounds'3] (0: UInt64.t)) ] s2
+    | s2 = any [ br0 -> {_22 = false} (! bb11) | br1 -> {_22} (! bb10) ] ]
+  | bb10 = s0 [ s0 = [ &_ret <- spp ] s1 | s1 = return {_ret} ]
+  | bb11 = s0
+    [ s0 = [ &_27 <- bytes_per_spp ] s1
+    | s1 = [ &_28 <- _27 = ([%#sbounds'4] (0: UInt64.t)) ] s2
+    | s2 = {[@expl:division by zero] [%#sbounds'4] not _28} s3
+    | s3 = UInt64.div [%#sbounds'4] {vram_budget_bytes} {_27} (fun (_x: UInt64.t) -> [ &fit <- _x ] s4)
+    | s4 = [ &_30 <- fit = ([%#sbounds'5] (0: UInt64.t)) ] s5
+    | s5 = any [ br0 -> {_30 = false} (! bb14) | br1 -> {_30} (! bb13) ] ]
+  | bb13 = s0 [ s0 = [ &_ret <- [%#sbounds'6] (1: UInt32.t) ] s1 | s1 = return {_ret} ]
+  | bb14 = s0
+    [ s0 = usize_to_u32_checked [%#sbounds'7] {fit} (fun (_x: t_Option_u32) -> [ &_35 <- _x ] s1)
+    | s1 = any [ br0 -> {_35 = None'0} (! bb18) | br1 (x0: UInt32.t) -> {_35 = Some'0 x0} (! bb17) ] ]
+  | bb18 = s0 [ s0 = [ &_ret <- spp ] s1 | s1 = return {_ret} ]
+  | bb17 = s0
+    [ s0 = elim_Some'0 {_35} (fun (r0: UInt32.t) -> [ &fit_u32 <- r0 ] s1)
+    | s1 = [ &_38 <- UInt32.lt fit_u32 spp ] s2
+    | s2 = any [ br0 -> {_38 = false} (! bb20) | br1 -> {_38} (! bb19) ] ]
+  | bb19 = s0 [ s0 = [ &_ret <- fit_u32 ] s1 | s1 = return {_ret} ]
+  | bb20 = s0 [ s0 = [ &_ret <- spp ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: UInt32.t = Any.any_l ()
+  | & pixels: UInt64.t = pixels
+  | & spp: UInt32.t = spp
+  | & vram_budget_bytes: UInt64.t = vram_budget_bytes
+  | & bytes_per_ray: UInt64.t = bytes_per_ray
+  | & _10: bool = Any.any_l ()
+  | & _12: bool = Any.any_l ()
+  | & bytes_per_spp: UInt64.t = Any.any_l ()
+  | & _17: t_Option_usize = Any.any_l ()
+  | & _22: bool = Any.any_l ()
+  | & fit: UInt64.t = Any.any_l ()
+  | & _27: UInt64.t = Any.any_l ()
+  | & _28: bool = Any.any_l ()
+  | & _30: bool = Any.any_l ()
+  | & fit_u32: UInt32.t = Any.any_l ()
+  | & _35: t_Option_u32 = Any.any_l ()
+  | & _38: bool = Any.any_l () ])
+  [ return (result: UInt32.t) ->
+  {[@stop_split] [@expl:auto_chunk_spp_checked ensures] [%#sbounds'9] ge_log_Int (UInt32.t'int result) 1
+    /\ UInt32.t'int result <= UInt32.t'int spp}
+    (! return {result}) ]

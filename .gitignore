@@ -17,6 +17,14 @@ __pycache__/
 *.pyc
 
 # Proof build caches
-verif/
 rocq/_build/
+rocq/.*.cache
+rocq/theories/*.vo
+rocq/theories/*.vok
+rocq/theories/*.vos
+rocq/theories/*.glob
+rocq/theories/.*.aux
+.lia.cache
+.nia.cache
+.nra.cache
 .why3find/

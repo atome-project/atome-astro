@@ -1,0 +1,37 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 143 0 143 32 *)
+
+let%span sgrid_index = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 144 18 144 35
+let%span sgrid_index'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 144 43 144 56
+let%span sgrid_index'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 144 4 144 56
+
+use creusot.float.Float64
+use creusot.prelude.Any
+
+constant const_NEG_INFINITY : Float64.t
+
+let set_NEG_INFINITY (return) = bb0
+  [ bb0 = s0 [ s0 = [ &_ret <- Float64.div (-1.0: Float64.t) (0.0: Float64.t) ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: Float64.t = Any.any_l () ] [ return (_const: Float64.t) -> -{const_NEG_INFINITY = _const}- return ]
+
+constant const_INFINITY : Float64.t
+
+let set_INFINITY (return) = bb0
+  [ bb0 = s0 [ s0 = [ &_ret <- Float64.div (1.0: Float64.t) (0.0: Float64.t) ] s1 | s1 = return {_ret} ] ]
+  [ & _ret: Float64.t = Any.any_l () ] [ return (_const: Float64.t) -> -{const_INFINITY = _const}- return ]
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let is_finite_f64 [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 143 0 143 32]
+  (x: Float64.t) (return (x'0: bool)) = (! set_INFINITY
+    (set_NEG_INFINITY
+      (bb0
+      [ bb0 = s0 [ s0 = [ &_2 <- Float64.eq x x ] s1 | s1 = any [ br0 -> {_2 = false} (! bb5) | br1 -> {_2} (! bb1) ] ]
+      | bb1 = s0
+        [ s0 = [ &_5 <- Float64.gt x ([%#sgrid_index] const_NEG_INFINITY) ] s1
+        | s1 = any [ br0 -> {_5 = false} (! bb5) | br1 -> {_5} (! bb2) ] ]
+      | bb2 = s0 [ s0 = [ &_ret <- Float64.lt x ([%#sgrid_index'0] const_INFINITY) ] s1 | s1 = return {_ret} ]
+      | bb5 = s0 [ s0 = [ &_ret <- [%#sgrid_index'1] false ] s1 | s1 = return {_ret} ] ]
+      [ & _ret: bool = Any.any_l () | & x: Float64.t = x | & _2: bool = Any.any_l () | & _5: bool = Any.any_l () ])))
+  [ return (result: bool) -> (! return {result}) ]

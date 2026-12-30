@@ -1,0 +1,11 @@
+{
+  "profile": [],
+  "proofs": {
+    "Coma": {
+      "vc_cubemap_face_index_checked": {
+        "prover": "alt-ergo",
+        "time": 0.012
+      }
+    }
+  }
+}

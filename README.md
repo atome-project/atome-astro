@@ -87,6 +87,22 @@ Verified outputs and manifests from `export/` can be promoted directly into `ato
 
 ---
 
+## Formal Verification Status (5-Layer Proof Stack)
+
+| Layer | Status | Details |
+| :--- | :--- | :--- |
+| L1 — Rocq `9.3.1` + Flocq `4.2.2` | Active | `8` theories, **`88` `Qed.`**, **`60/60` audited theorems** (`10` closed + `50` stdlib-classical, `0` `Admitted`, `0` custom axioms), `10/10` CI / `24/24` local switch lock ([`rocq/README.md`](rocq/README.md)) |
+| L2 — Creusot `0.16` / Why3 | Active | **`22/22`** `.coma` & `.json` proofs in `atome-astro-kernel`, **`0/0`** warnings, **`0/0`** `#[trusted]` ([`verif/README.md`](verif/README.md)) |
+| L3 — Kani `0.68.0` | Active | **`26/26`** symbolic harnesses across `4` crates (`kernel` `6`, `rt` `5`, `galaxy` `8`, `stars` `7`) |
+| L4 — Faial DRF | Active | **`10/10`** header-free `.cu` kernels (`ghcr.io/atome-project/faial-drf:2026.12`, `ATOME_REQUIRE_FAIAL=1`) |
+| L5 — `opgraph` C++20 & `ExprDag` | Active | **`10/10`** `.cu`, `9/9` host-emulation binaries with permuted CTA schedules (`0` ULP), **`11` `ExprDag` / `22/22` mutation-kill** |
+
+Governance: [`doc/BRIDGE-MAP.md`](doc/BRIDGE-MAP.md) (`26` rows) ·
+[`doc/TCB-BOUNDARIES.md`](doc/TCB-BOUNDARIES.md) ·
+[`doc/VALIDATION-THRESHOLDS.md`](doc/VALIDATION-THRESHOLDS.md)
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

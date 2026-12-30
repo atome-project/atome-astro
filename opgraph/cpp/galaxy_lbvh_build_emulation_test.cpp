@@ -10,6 +10,7 @@
 #include <numeric>
 #include <vector>
 
+#include "cuda_host_shim.h"
 #include "galaxy_lbvh_build.cu"
 
 namespace {
@@ -286,5 +287,104 @@ int main()
             return 1;
         }
     }
+
+    // Multi-CTA (N=300, 2 blocks of 256) ascending vs reversed schedule check.
+    auto run_multicta = [&](const std::vector<unsigned>& sched) {
+        constexpr uint32_t NM       = 300U;
+        constexpr uint32_t NM_INT   = NM - 1U;
+        constexpr uint32_t NM_NODES = 2U * NM - 1U;
+        constexpr uint32_t NB       = (NM + 255U) / 256U;
+        std::vector<double> mx(NM), my(NM), mz(NM), mm(NM, 1.0 / NM);
+        for (uint32_t i = 0U; i < NM; ++i) {
+            const uint64_t orig = kSeed + (static_cast<uint64_t>(i) * 16ULL) * kGolden;
+            SplitMix64 rng(orig);
+            const double u1 = rng.next_f64();
+            const double u2 = rng.next_f64();
+            const double u3 = rng.next_f64();
+            const double sr = std::sqrt(u1);
+            const double r  = 1.2 * sr / (1.0 - 0.90 * sr);
+            const double cz = 1.0 - 2.0 * u2;
+            const double sz = std::sqrt(std::max(0.0, 1.0 - cz * cz));
+            const double ph = kTau * u3;
+            mx[i] = r * sz * std::cos(ph);
+            my[i] = r * sz * std::sin(ph);
+            mz[i] = r * cz;
+        }
+        double lx = mx[0], ly = my[0], lz = mz[0];
+        double hx = mx[0], hy = my[0], hz = mz[0];
+        for (uint32_t i = 1U; i < NM; ++i) {
+            lx = std::min(lx, mx[i]); ly = std::min(ly, my[i]); lz = std::min(lz, mz[i]);
+            hx = std::max(hx, mx[i]); hy = std::max(hy, my[i]); hz = std::max(hz, mz[i]);
+        }
+        const double sp = std::max({hx - lx, hy - ly, hz - lz, 1.0e-12});
+        const double sc = 2097151.0 / sp;
+        std::vector<atome_astro::uint64_t> mc(NM, 0ULL);
+        atome_astro_shim::launch_permuted_1d(sched, NB, 256U, [&] {
+            galaxy_lbvh_morton_codes(
+                mx.data(), my.data(), mz.data(), mc.data(), lx, ly, lz, sc, NM);
+        });
+        uint64_t mh = 0ULL;
+        for (uint32_t i = 0U; i < NM; ++i) {
+            const uint64_t w = static_cast<uint64_t>(i) + 1ULL;
+            mh ^= static_cast<uint64_t>(mc[i]) * ((w * kGolden) | 1ULL);
+        }
+        std::vector<uint32_t> ord(NM);
+        std::iota(ord.begin(), ord.end(), 0U);
+        std::sort(ord.begin(), ord.end(), [&](const uint32_t a, const uint32_t b) {
+            return (mc[a] != mc[b]) ? (mc[a] < mc[b]) : (a < b);
+        });
+        std::vector<atome_astro::uint64_t> scodes(NM);
+        for (uint32_t i = 0U; i < NM; ++i) {
+            scodes[i] = mc[ord[i]];
+        }
+        std::vector<atome_astro::uint32_t> lf(NM_INT, 0U), rt(NM_INT, 0U);
+        atome_astro_shim::launch_permuted_1d(sched, NB, 256U, [&] {
+            galaxy_lbvh_karras_ranges(scodes.data(), lf.data(), rt.data(), NM);
+        });
+        uint64_t th = 0ULL;
+        for (uint32_t i = 0U; i < NM_INT; ++i) {
+            const uint64_t iw = static_cast<uint64_t>(i) + 1ULL;
+            th = th * 1099511628211ULL
+                 + (static_cast<uint64_t>(lf[i])
+                    ^ (static_cast<uint64_t>(rt[i]) << 17) ^ iw);
+        }
+        std::vector<double> ax0(NM_NODES, 0.0), ay0(NM_NODES, 0.0), az0(NM_NODES, 0.0),
+            ax1(NM_NODES, 0.0), ay1(NM_NODES, 0.0), az1(NM_NODES, 0.0),
+            cx(NM_NODES, 0.0), cy(NM_NODES, 0.0), cz(NM_NODES, 0.0), nm(NM_NODES, 0.0);
+        atome_astro_shim::launch_permuted_1d(sched, NB, 256U, [&] {
+            galaxy_lbvh_aabb_leaf(
+                mx.data(), my.data(), mz.data(), mm.data(), ord.data(),
+                ax0.data(), ay0.data(), az0.data(), ax1.data(), ay1.data(), az1.data(),
+                cx.data(), cy.data(), cz.data(), nm.data(), NM);
+        });
+        std::vector<std::vector<uint32_t>> lvls;
+        compute_levels_bfs(NM, lf, rt, lvls);
+        for (const auto& lv : lvls) {
+            const uint32_t cnt = static_cast<uint32_t>(lv.size());
+            const uint32_t g   = (cnt + 255U) / 256U;
+            std::vector<unsigned> ls(g);
+            for (unsigned bi = 0U; bi < g; ++bi) {
+                ls[bi] = (sched[0] == 0U) ? bi : (g - 1U - bi);
+            }
+            atome_astro_shim::launch_permuted_1d(ls, g, 256U, [&] {
+                galaxy_lbvh_aabb_merge(
+                    lf.data(), rt.data(),
+                    ax0.data(), ay0.data(), az0.data(), ax1.data(), ay1.data(), az1.data(),
+                    cx.data(), cy.data(), cz.data(), nm.data(), lv.data(), cnt, NM);
+            });
+        }
+        return std::tuple<uint64_t, uint64_t, uint64_t, uint64_t>{
+            mh, th,
+            f64_bits(canonical_reduce_host(ax0) + canonical_reduce_host(az1)),
+            f64_bits(canonical_reduce_host(cx) + canonical_reduce_host(nm)),
+        };
+    };
+    const auto asc_m = run_multicta({0U, 1U});
+    const auto rev_m = run_multicta({1U, 0U});
+    if (asc_m != rev_m) {
+        std::cerr << "FAIL: LBVH build multi-CTA permutation mismatch\n";
+        return 1;
+    }
+    std::cout << "galaxy_lbvh_build_emulation_test: PASS (multi-CTA 0-bit invariant)\n";
     return 0;
 }

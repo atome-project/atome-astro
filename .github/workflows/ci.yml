@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# CI workflow for atome-astro — 5-layer proof, opgraph, style & Faial gates.
+# Fail-closed CI workflow for atome-astro — 5-layer proof, opgraph, style,
+# hygiene, MSRV & Faial gates. Zero silent skips.
 name: CI
 
 on:
@@ -9,47 +10,111 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_ENCODED_RUSTFLAGS: "-Dwarnings"
 
 jobs:
   fast-checks:
-    name: fmt / style / clippy / cuda-clippy / deny / rustdoc / test
-    runs-on: ubuntu-latest
+    name: fmt / style / clippy / cuda-clippy / doc / test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_ENCODED_RUSTFLAGS: "-Dwarnings"
     steps:
       - uses: actions/checkout@v6
+        with:
+          path: atome-astro
       - uses: actions/checkout@v6
         with:
           repository: atome-project/atome-mc
-          path: ../atome-mc
+          path: atome-mc
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Install cargo-deny
-        run: cargo install --locked cargo-deny || true
-      - run: |
-          make fmt-check rust-style cuda-style clippy doc-check cuda-check test \
-            check-trusted check-bridge-map
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: atome-astro
+      - working-directory: atome-astro
+        run: |
+          make fmt-check rust-style cuda-style check-rocq-style \
+            check-axioms-strict check-trusted check-bridge-map \
+            check-status-claims clippy doc-check cuda-check test
           cargo clippy --workspace --all-targets --features cuda -- -D warnings
-          command -v cargo-deny >/dev/null 2>&1 && cargo deny check || true
 
-  opgraph:
-    name: L5 C++20 0-ULP emulation (8/8 .cu) + ExprDag & 100% mutation-kill
+  rocq-replay:
+    name: L1 Rocq 9.3.1 / Flocq 4.2.2 replay & strict assumptions audit
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/atome-project/rocq:9.3.1
     env:
-      ATOME_REQUIRE_CXX: "1"
+      ATOME_REQUIRE_ROCQ: "1"
     steps:
       - uses: actions/checkout@v6
+      - name: Verify switch lock, build 8 theories, audit axioms & assumptions
+        run: |
+          make check-rocq-switch
+          make rocq
+          make check-axioms-strict
+          make check-rocq-style
+          make check-assumptions
+          make check-bridge-map
+
+  creusot-replay:
+    name: L2 Creusot 0.16 / Why3 replay (22/22 proved, 0/0 warnings)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/atome-project/creusot-why3:0.16
+    env:
+      ATOME_REQUIRE_CREUSOT: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: atome-astro
       - uses: actions/checkout@v6
         with:
           repository: atome-project/atome-mc
-          path: ../atome-mc
-      - name: Install clang++ (C++20)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+          path: atome-mc
+      - working-directory: atome-astro
+        run: |
+          make check-trusted
+          make creusot
+          make check-creusot-warnings
+
+  kani-verify:
+    name: L3 Kani 0.68.0 bounded model checking (4 crates, 26/26)
+    runs-on: ubuntu-latest
+    env:
+      KANI_VERSION: 0.68.0
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: atome-astro
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: atome-mc
       - uses: dtolnay/rust-toolchain@stable
-      - run: make opgraph
+      - name: Cache Kani verifier and CBMC bundle
+        id: cache-kani
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+      - name: Install Kani (if cache miss)
+        if: steps.cache-kani.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          cargo kani setup
+      - working-directory: atome-astro
+        run: make kani
 
   faial-drf:
-    name: L4 Faial static DRF verification (8/8 .cu kernels)
+    name: L4 Faial static DRF verification (10/10 .cu kernels)
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/atome-project/faial-drf:2026.12
@@ -59,59 +124,86 @@ jobs:
       - uses: actions/checkout@v6
       - run: make faial-drf
 
-  rocq-replay:
-    name: L1 Rocq 9.3.1 proofs + strict axiom/style/assumptions audit
+  opgraph:
+    name: L5 C++20 0-ULP emulation (10/10 .cu) + ExprDag (22/22 mut-kill)
     runs-on: ubuntu-latest
+    env:
+      ATOME_REQUIRE_CXX: "1"
     steps:
       - uses: actions/checkout@v6
-      - uses: opam/setup-opam@v3
         with:
-          ocaml-compiler: 5.3.0
-      - name: Build and verify L1 theories
-        run: |
-          opam install -y dune rocq-prover || true
-          if command -v rocq >/dev/null 2>&1; then
-            make rocq check-axioms-strict check-rocq-style check-assumptions
-          else
-            ./scripts/check_rocq_axioms.sh --strict
-            ./scripts/check_rocq_style.sh
-          fi
+          path: atome-astro
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: atome-mc
+      - name: Install clang++ (C++20)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - uses: dtolnay/rust-toolchain@stable
+      - working-directory: atome-astro
+        run: make opgraph
 
-  creusot-replay:
-    name: L2 Creusot 0.16 replay (atome-astro-kernel, 0 #[trusted])
+  hygiene:
+    name: shellcheck / cargo-deny / cargo-machete
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          path: atome-astro
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: atome-mc
       - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          ./scripts/check_trusted_count.sh
-          if command -v cargo-creusot >/dev/null 2>&1; then
-            make creusot
-          fi
+      - uses: taiki-e/install-action@cargo-deny
+      - uses: taiki-e/install-action@cargo-machete
+      - working-directory: atome-astro
+        run: |
+          shellcheck -S error scripts/*.sh
+          make deny
+          make machete
 
-  kani-verify:
-    name: L3 Kani 0.68 bounded model checking (3 crates)
+  msrv:
+    name: MSRV 1.89.0 check
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install and run Kani
-        run: |
-          if command -v cargo-kani >/dev/null 2>&1; then
-            make kani
-          fi
+        with:
+          path: atome-astro
+      - uses: actions/checkout@v6
+        with:
+          repository: atome-project/atome-mc
+          path: atome-mc
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: atome-astro
+      - working-directory: atome-astro
+        run: cargo check --workspace --all-targets
 
   ci-gate:
-    name: CI Gate
-    needs: [fast-checks, opgraph, faial-drf, rocq-replay, creusot-replay, kani-verify]
+    name: Required CI Gate
+    needs: [fast-checks, rocq-replay, creusot-replay, kani-verify, faial-drf, opgraph, hygiene, msrv]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Check all required jobs succeeded
+      - name: Require all CI jobs to succeed
         run: |
+          echo "fast-checks=${{ needs.fast-checks.result }}"
+          echo "rocq-replay=${{ needs.rocq-replay.result }}"
+          echo "creusot-replay=${{ needs.creusot-replay.result }}"
+          echo "kani-verify=${{ needs.kani-verify.result }}"
+          echo "faial-drf=${{ needs.faial-drf.result }}"
+          echo "opgraph=${{ needs.opgraph.result }}"
+          echo "hygiene=${{ needs.hygiene.result }}"
+          echo "msrv=${{ needs.msrv.result }}"
           test "${{ needs.fast-checks.result }}" = "success"
-          test "${{ needs.opgraph.result }}" = "success"
-          test "${{ needs.faial-drf.result }}" = "success"
           test "${{ needs.rocq-replay.result }}" = "success"
           test "${{ needs.creusot-replay.result }}" = "success"
           test "${{ needs.kani-verify.result }}" = "success"
+          test "${{ needs.faial-drf.result }}" = "success"
+          test "${{ needs.opgraph.result }}" = "success"
+          test "${{ needs.hygiene.result }}" = "success"
+          test "${{ needs.msrv.result }}" = "success"

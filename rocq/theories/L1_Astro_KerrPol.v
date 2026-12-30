@@ -76,3 +76,103 @@ Proof.
     by (apply faraday_rotation_preserves_linear_pol; exact Hcs).
   lra.
 Qed.
+
+(* - kerr schild ellipsoid nullity section                                  - *)
+
+Definition ks_lx (r a x z : R) : R :=
+  (r * x + a * z) / (r * r + a * a).
+
+Definition ks_ly (r y : R) : R := y / r.
+
+Definition ks_lz (r a x z : R) : R :=
+  (r * z - a * x) / (r * r + a * a).
+
+Theorem ks_spatial_l_unit_norm :
+  forall (r a x y z : R),
+  0 < r ->
+  (x * x + z * z) / (r * r + a * a) + (y * y) / (r * r) = 1 ->
+  ks_lx r a x z * ks_lx r a x z
+    + ks_ly r y * ks_ly r y
+    + ks_lz r a x z * ks_lz r a x z = 1.
+Proof.
+  intros r a x y z Hr Hell.
+  assert (Hr2 : r * r + a * a <> 0) by nra.
+  assert (Hr0 : r <> 0) by lra.
+  unfold ks_lx, ks_ly, ks_lz.
+  rewrite <- Hell.
+  field.
+  split; assumption.
+Qed.
+
+Theorem ks_full_l_self_orthogonal :
+  forall (h r a x y z : R),
+  0 < r ->
+  (x * x + z * z) / (r * r + a * a) + (y * y) / (r * r) = 1 ->
+  let lx := ks_lx r a x z in
+  let ly := ks_ly r y in
+  let lz := ks_lz r a x z in
+  let eta_ll := -1 + lx * lx + ly * ly + lz * lz in
+  ks_inner h eta_ll eta_ll eta_ll = 0.
+Proof.
+  intros h r a x y z Hr Hell lx ly lz eta_ll.
+  apply ks_null_vector_self_orthogonal.
+  unfold lx, ly, lz.
+  apply ks_spatial_l_unit_norm; assumption.
+Qed.
+
+(* - penrose walker invariance section                                      - *)
+
+Definition pw_a (a sin2 kt kr kth kph ft fr fth fph : R) : R :=
+  (kt * fr - kr * ft) + a * sin2 * (kr * fph - kph * fr).
+
+Definition pw_b (r a sin_t kt kr kth kph ft fr fth fph : R) : R :=
+  sin_t * ((r * r + a * a) * (kph * fth - kth * fph)
+           - a * (kt * fth - kth * ft)).
+
+Definition pw_re (r a sin_t cos_t kt kr kth kph ft fr fth fph : R) : R :=
+  let a_t := pw_a a (sin_t * sin_t) kt kr kth kph ft fr fth fph in
+  let b_t := pw_b r a sin_t kt kr kth kph ft fr fth fph in
+  r * a_t - a * cos_t * b_t.
+
+Definition pw_im (r a sin_t cos_t kt kr kth kph ft fr fth fph : R) : R :=
+  let a_t := pw_a a (sin_t * sin_t) kt kr kth kph ft fr fth fph in
+  let b_t := pw_b r a sin_t kt kr kth kph ft fr fth fph in
+  -(r * b_t + a * cos_t * a_t).
+
+Theorem penrose_walker_gauge_invariant :
+  forall (r a sin_t cos_t lam kt kr kth kph ft fr fth fph : R),
+  pw_re r a sin_t cos_t kt kr kth kph
+    (ft + lam * kt) (fr + lam * kr) (fth + lam * kth) (fph + lam * kph) =
+  pw_re r a sin_t cos_t kt kr kth kph ft fr fth fph /\
+  pw_im r a sin_t cos_t kt kr kth kph
+    (ft + lam * kt) (fr + lam * kr) (fth + lam * kth) (fph + lam * kph) =
+  pw_im r a sin_t cos_t kt kr kth kph ft fr fth fph.
+Proof.
+  intros. unfold pw_re, pw_im, pw_a, pw_b. split; ring.
+Qed.
+
+Theorem penrose_walker_norm_sq_factorized :
+  forall (r a sin_t cos_t kt kr kth kph ft fr fth fph : R),
+  let a_t := pw_a a (sin_t * sin_t) kt kr kth kph ft fr fth fph in
+  let b_t := pw_b r a sin_t kt kr kth kph ft fr fth fph in
+  let re := pw_re r a sin_t cos_t kt kr kth kph ft fr fth fph in
+  let im := pw_im r a sin_t cos_t kt kr kth kph ft fr fth fph in
+  re * re + im * im = (r * r + a * a * cos_t * cos_t) * (a_t * a_t + b_t * b_t)
+  /\ 0 <= re * re + im * im.
+Proof.
+  intros r a sin_t cos_t kt kr kth kph ft fr fth fph a_t b_t re im.
+  assert (Hfac : re * re + im * im
+                 = (r * r + a * a * cos_t * cos_t) * (a_t * a_t + b_t * b_t))
+    by (unfold re, im, pw_re, pw_im; fold a_t b_t; ring).
+  split; [exact Hfac |].
+  rewrite Hfac.
+  nra.
+Qed.
+
+Theorem penrose_walker_self_vanishes :
+  forall (r a sin_t cos_t kt kr kth kph : R),
+  pw_re r a sin_t cos_t kt kr kth kph kt kr kth kph = 0 /\
+  pw_im r a sin_t cos_t kt kr kth kph kt kr kth kph = 0.
+Proof.
+  intros. unfold pw_re, pw_im, pw_a, pw_b. split; ring.
+Qed.

@@ -1,0 +1,69 @@
+(* #"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 103 0 110 18 *)
+
+let%span sord = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 70 8 70 21
+let%span sord'0 = "/Users/ugo/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/creusot-std-0.16.0/src/logic/ord.rs" 58 8 58 20
+let%span sgrid_index = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 111 4 111 46
+let%span sgrid_index'0 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 97 10 102 1
+let%span sgrid_index'1 = "/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 16 10 21 1
+
+use creusot.int.UInt64
+use creusot.prelude.Any
+use int.Int
+
+type t_Option_usize = None | Some UInt64.t
+
+predicate ge_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord] other <= self
+
+meta "rewrite_def" predicate ge_log_Int
+
+predicate gt_log_Int [@inline:trivial] (self: int) (other: int) = [%#sord'0] other < self
+
+meta "rewrite_def" predicate gt_log_Int
+
+constant const_MAX: UInt64.t = (18446744073709551615: UInt64.t)
+
+let grmhd_cell_to_flat (ir: UInt64.t) (it: UInt64.t) (ip: UInt64.t) (nr: UInt64.t) (ntheta: UInt64.t) (nphi: UInt64.t)
+  (return (x: t_Option_usize)) = any
+  [ return (result: t_Option_usize) ->
+  {[@stop_split] [@expl:grmhd_cell_to_flat ensures] [%#sgrid_index'1] match result with
+      | Some idx -> UInt64.t'int ir < UInt64.t'int nr
+      /\ UInt64.t'int it < UInt64.t'int ntheta
+      /\ UInt64.t'int ip < UInt64.t'int nphi
+      /\ UInt64.t'int idx
+      = UInt64.t'int ir + UInt64.t'int nr * (UInt64.t'int it + UInt64.t'int ntheta * UInt64.t'int ip)
+      | None -> ge_log_Int (UInt64.t'int ir) (UInt64.t'int nr)
+      \/ ge_log_Int (UInt64.t'int it) (UInt64.t'int ntheta)
+      \/ ge_log_Int (UInt64.t'int ip) (UInt64.t'int nphi)
+      \/ gt_log_Int (UInt64.t'int nr * UInt64.t'int ntheta * UInt64.t'int nphi) (UInt64.t'int const_MAX)
+      end}
+    (! return {result}) ]
+
+meta "compute_max_steps" 1000000
+
+meta "select_lsinst" "all"
+
+let voxel_to_flat [#"/Users/ugo/Info_projet_perso/atome-project/atome-astro/crates/atome-astro-kernel/src/grid_index.rs" 103 0 110 18]
+  (vx: UInt64.t) (vy: UInt64.t) (vz: UInt64.t) (nx: UInt64.t) (ny: UInt64.t) (nz: UInt64.t)
+  (return (x: t_Option_usize)) = (! bb0
+  [ bb0 = s0
+    [ s0 = grmhd_cell_to_flat [%#sgrid_index] {vx} {vy} {vz} {nx} {ny} {nz}
+        (fun (_x: t_Option_usize) -> [ &_ret <- _x ] s1)
+    | s1 = return {_ret} ] ]
+  [ & _ret: t_Option_usize = Any.any_l ()
+  | & vx: UInt64.t = vx
+  | & vy: UInt64.t = vy
+  | & vz: UInt64.t = vz
+  | & nx: UInt64.t = nx
+  | & ny: UInt64.t = ny
+  | & nz: UInt64.t = nz ])
+  [ return (result: t_Option_usize) -> {[@stop_split] [@expl:voxel_to_flat ensures] [%#sgrid_index'0] match result with
+      | Some idx -> UInt64.t'int vx < UInt64.t'int nx
+      /\ UInt64.t'int vy < UInt64.t'int ny
+      /\ UInt64.t'int vz < UInt64.t'int nz
+      /\ UInt64.t'int idx = UInt64.t'int vx + UInt64.t'int nx * (UInt64.t'int vy + UInt64.t'int ny * UInt64.t'int vz)
+      | None -> ge_log_Int (UInt64.t'int vx) (UInt64.t'int nx)
+      \/ ge_log_Int (UInt64.t'int vy) (UInt64.t'int ny)
+      \/ ge_log_Int (UInt64.t'int vz) (UInt64.t'int nz)
+      \/ gt_log_Int (UInt64.t'int nx * UInt64.t'int ny * UInt64.t'int nz) (UInt64.t'int const_MAX)
+      end}
+    (! return {result}) ]
