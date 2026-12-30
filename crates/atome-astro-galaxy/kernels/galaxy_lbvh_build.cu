@@ -70,7 +70,7 @@ namespace atome_astro {
 template <class T>
 [[nodiscard]] __device__ __forceinline__ T ro_load(const T* ptr)
 {
-#if defined(__CUDACC__) && !defined(ATOME_FAIAL_DRF)
+#ifdef __CUDACC__
     return __ldg(ptr);
 #else
     return *ptr;
@@ -384,10 +384,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_aabb_merge(
     if (tid >= level_count) {
         return;
     }
+    (void)n;
     const atome_astro::uint32_t i = atome_astro::ro_load(level_nodes + tid);
-    if (i >= n - 1U) {
-        return;
-    }
     const atome_astro::uint32_t l = atome_astro::ro_load(left + i);
     const atome_astro::uint32_t r = atome_astro::ro_load(right + i);
 
@@ -879,16 +877,35 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_radix_scatter(
 
 /*@
   context_everywhere n > 0 && blockDim.x == 256;
-  requires \pointer(left, 2*n-1, read_write)
-        && \pointer(right, 2*n-1, read_write)
+  requires \pointer(left, 2*n-1, write) && \pointer(right, 2*n-1, write);
+  ensures writes 0xFFFFFFFF leaf sentinels to [n-1, 2n-1) with zero races;
+@*/
+extern "C" __global__
+__launch_bounds__(256, 2) void galaxy_lbvh_init_leaf_links(
+    atome_astro::uint32_t* __restrict__ left,
+    atome_astro::uint32_t* __restrict__ right,
+    const atome_astro::uint32_t n)
+{
+    const atome_astro::uint32_t i = blockIdx.x * 256U + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const atome_astro::uint32_t node = (n - 1U) + i;
+    left[node] = 0xFFFFFFFFU;
+    right[node] = 0xFFFFFFFFU;
+}
+
+/*@
+  context_everywhere n > 0 && blockDim.x == 256;
+  requires \pointer(left, 2*n-1, read) && \pointer(right, 2*n-1, read)
         && \pointer(parent, 2*n-1, write)
         && \pointer(leaf_start, 2*n-1, write)
         && \pointer(leaf_count, 2*n-1, write);
   ensures initializes parent links and leaf sentinels with zero races;
 @*/
 extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_init_parents(
-    atome_astro::uint32_t* __restrict__ left,
-    atome_astro::uint32_t* __restrict__ right,
+    const atome_astro::uint32_t* __restrict__ left,
+    const atome_astro::uint32_t* __restrict__ right,
     atome_astro::uint32_t* __restrict__ parent,
     atome_astro::uint32_t* __restrict__ leaf_start,
     atome_astro::uint32_t* __restrict__ leaf_count,
@@ -901,19 +918,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_init_parents(
         parent[0] = 0xFFFFFFFFU;
     }
     if (i < n_int) {
-        const uint32_t l = left[i];
-        const uint32_t r = right[i];
-        if (l > 0U && l < 2U * n - 1U) {
-            parent[l] = i;
-        }
-        if (r > 0U && r < 2U * n - 1U) {
-            parent[r] = i;
-        }
+        const uint32_t l = atome_astro::ro_load(left + i);
+        const uint32_t r = atome_astro::ro_load(right + i);
+        parent[l] = i;
+        parent[r] = i;
         leaf_start[i] = 0xFFFFFFFFU;
         leaf_count[i] = 0U;
     } else if (i < 2U * n - 1U) {
-        left[i] = 0xFFFFFFFFU;
-        right[i] = 0xFFFFFFFFU;
         leaf_start[i] = i - n_int;
         leaf_count[i] = 1U;
     }

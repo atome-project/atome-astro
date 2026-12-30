@@ -1062,7 +1062,7 @@ astro_local_emission(const f64          px,
                      const f64          py,
                      const f64          pz,
                      const f64          du,
-                     const f64          /*dv*/,
+                     const f64          dv,
                      const f64          dw,
                      const SceneParams& sc,
                      const f64          sigma_disk,
@@ -1073,6 +1073,7 @@ astro_local_emission(const f64          px,
                      f64&               out_g,
                      f64&               out_b)
 {
+    (void)dv;
     const f64 sigma_tot = sigma_disk + sigma_corona;
     if (sigma_tot <= 0.0) {
         out_r = 0.0;

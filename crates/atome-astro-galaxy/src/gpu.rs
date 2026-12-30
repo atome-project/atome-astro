@@ -586,6 +586,17 @@ pub const GALAXY_RADIX_SCATTER_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     ],
 };
 
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_init_leaf_links` (3 params).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_INIT_LEAF_LINKS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_lbvh_build",
+    name: "galaxy_lbvh_init_leaf_links",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::Any,
+    static_shared_bytes: 0,
+    params: &[MutU32, MutU32, U32],
+};
+
 /// Static [`KernelDescriptor`] matching `galaxy_lbvh_init_parents` (6 params).
 #[rustfmt::skip]
 pub const GALAXY_LBVH_INIT_PARENTS_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
@@ -594,7 +605,7 @@ pub const GALAXY_LBVH_INIT_PARENTS_DESCRIPTOR: KernelDescriptor = KernelDescript
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
     static_shared_bytes: 0,
-    params: &[MutU32, MutU32, MutU32, MutU32, MutU32, U32],
+    params: &[ConstU32, ConstU32, MutU32, MutU32, MutU32, U32],
 };
 
 /// Static [`KernelDescriptor`] matching `galaxy_lbvh_compute_skip` (5 params).
@@ -736,7 +747,7 @@ pub const GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR: KernelDescriptor =
     };
 
 /// All descriptors in `kernels/galaxy_lbvh_build.cu` in declaration order.
-pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 23] = [
+pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 24] = [
     GALAXY_LBVH_MORTON_CODES_DESCRIPTOR,
     GALAXY_LBVH_KARRAS_RANGES_DESCRIPTOR,
     GALAXY_LBVH_AABB_LEAF_DESCRIPTOR,
@@ -749,6 +760,7 @@ pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 23] = [
     GALAXY_RADIX_SCAN_TOP_DESCRIPTOR,
     GALAXY_RADIX_ADD_OFFSETS_DESCRIPTOR,
     GALAXY_RADIX_SCATTER_DESCRIPTOR,
+    GALAXY_LBVH_INIT_LEAF_LINKS_DESCRIPTOR,
     GALAXY_LBVH_INIT_PARENTS_DESCRIPTOR,
     GALAXY_LBVH_COMPUTE_SKIP_DESCRIPTOR,
     GALAXY_LBVH_COMPUTE_DEPTHS_DESCRIPTOR,
@@ -3756,6 +3768,7 @@ mod live {
         radix_scan_top: CudaFunction,
         radix_add_offsets: CudaFunction,
         radix_scatter: CudaFunction,
+        init_leaf_links: CudaFunction,
         init_parents: CudaFunction,
         compute_skip: CudaFunction,
         compute_depths: CudaFunction,
@@ -3774,7 +3787,7 @@ mod live {
     }
 
     impl GpuLbvhBuilder {
-        /// Compiles and loads all 21 LBVH build + 3 compaction kernels.
+        /// Compiles and loads all 24 LBVH build + 3 compaction kernels.
         ///
         /// # Errors
         ///
@@ -3815,6 +3828,10 @@ mod live {
                     "galaxy_radix_add_offsets",
                 )?,
                 radix_scatter: CudaRuntime::load_function(&m, "galaxy_radix_scatter")?,
+                init_leaf_links: CudaRuntime::load_function(
+                    &m,
+                    "galaxy_lbvh_init_leaf_links",
+                )?,
                 init_parents: CudaRuntime::load_function(&m, "galaxy_lbvh_init_parents")?,
                 compute_skip: CudaRuntime::load_function(&m, "galaxy_lbvh_compute_skip")?,
                 compute_depths: CudaRuntime::load_function(
@@ -4089,14 +4106,24 @@ mod live {
                 .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
             }
 
+            GpuLaunch::new(
+                s,
+                &self.init_leaf_links,
+                &super::GALAXY_LBVH_INIT_LEAF_LINKS_DESCRIPTOR,
+            )
+            .mut_u32(left, nn)
+            .mut_u32(&mut sc.right, nn)
+            .u32(&n)
+            .launch_1d(n_blk_u32, DEFAULT_BLOCK_DIM)?;
+
             let grid_nn = nn_u32.div_ceil(DEFAULT_BLOCK_DIM).max(1);
             GpuLaunch::new(
                 s,
                 &self.init_parents,
                 &super::GALAXY_LBVH_INIT_PARENTS_DESCRIPTOR,
             )
-            .mut_u32(left, nn)
-            .mut_u32(&mut sc.right, nn)
+            .const_u32(left, nn)
+            .const_u32(&sc.right, nn)
             .mut_u32(&mut sc.parent, nn)
             .mut_u32(leaf_start, nn)
             .mut_u32(leaf_count, nn)

@@ -36,7 +36,7 @@ Assurance boundaries, residual trust assumptions, explicit non-goals, and
 | Layer 1 (`rocq/theories/`, `AtomeAstro`) | Rocq `9.3.1` + Flocq `4.2.2`, `atome-rocq` lock (`10/10` CI / `24/24` local); `88` `Qed.`, `60/60` audited (`10` closed + `50` stdlib-classical, `0` custom axioms) | Morton 63-bit bound, round-trip & injectivity; DFS-preorder termination; KDK reversibility & symplectic Jacobian; Wendland `C2`/Balsara/momentum; Cardelli & Flocq `binary64` Woodcock acceptance; Kerr horizon, KS ellipsoid nullity, Faraday & Penrose-Walker gauge invariance; quadrupole/Doppler/periodic/EOS; TOV/TDE/Bateman/Sobolev/CRAM-16; two-pass CTA invariance & Flocq `binary64` Higham bound | Rocq kernel; stdlib classical-reals axioms for the `50` `R`/Flocq theorems; fidelity between `.v` models and Rust/CUDA |
 | Layer 2 (`atome-astro-kernel`, Creusot `0.16`) | `22/22` `.coma`/`.json`, `0/0` warnings, `0/0` `#[trusted]`, `#![forbid(unsafe_code)]`, zero `as` casts in public API | Overflow-free VRAM chunking, `.atgrmhd` header/payload checks, 3D/GRMHD grid index round-trips, LBVH node count & topology, Morton 63-bit expansion, phase-bin, shell-index, cube-map face, and work-steal chunk bounds | `rustc`/LLVM; `creusot-std`; Why3; Alt-Ergo/Z3 |
 | Layer 3 (Kani `0.68.0`) | `26/26` harnesses across `4` crates | Bounded panic-freedom, IEEE-754 tone-mapping bounds, header parsing, cube-map projection, Roman PSF finiteness, galaxy & stars invariants | CBMC unwind bounds |
-| Layer 4 (`faial-drf:2026.12`) | `10/10` `.cu` files (`ATOME_REQUIRE_FAIAL=1`), header-free, zero `atomicAdd`: `9/10` files (`100%` of kernels) + `17/23` kernels in `galaxy_lbvh_build.cu` (`53/59` kernels) strict zero-alarm; `6` data-dependent radix/LBVH kernels checked with `--find-true-dr` (zero CIDI true alarms, `--list-kernels` locked) | Static CUDA DRF within modeled kernel annotations (plus Caveat 6) | GPU driver, NVRTC/PTXAS, silicon |
+| Layer 4 (`faial-drf:2026.12`) | `10/10` `.cu` files (`65` kernels, `ATOME_REQUIRE_FAIAL=1`), header-free, zero `atomicAdd`: `7/10` files (`32/32` kernels) + `25/33` split-file kernels (`57/65` total) strict zero-alarm; `8/65` data-dependent indirect-index kernels (`6` LBVH/radix + `grrt_kerr_step` + `grrt_woodcock_step`) checked with `--find-true-dr` (zero CIDI true alarms, `--list-kernels` locked) | Static CUDA DRF within modeled kernel annotations (plus Caveat 6) | GPU driver, NVRTC/PTXAS, silicon |
 | Layer 5 (`opgraph/` C++20) | `10/10` `.cu`, `9/9` emulation binaries, permuted multi-CTA schedules, `11` `ExprDag` / `22/22` mutation-kill | Non-reassociating DAG isomorphism and `0`-ULP CPU vs C++20 host-emulated kernel identity on exercised inputs | Unexercised branch paths; GPU compiler & hardware |
 | Drift & style locks | `check_rust_style.sh`, `check_cuda_style.sh`, `check_rocq_style.sh`, `check_bridge_map.sh` (`26` rows), `check_status_claims.sh`, `cargo deny`, `cargo machete` | SPDX headers, column limits, zero `unsafe` in workspace, doc-vs-code count integrity | — |
 
@@ -81,17 +81,20 @@ Assurance boundaries, residual trust assumptions, explicit non-goals, and
    (`0x001F00000000FFFF`, `0x001F0000FF0000FF`, `0x100F00F00F00F00F`,
    `0x10C30C30C30C30C3`, `0x1249249249249249`), verified by the closed round-trip
    and injectivity theorems (`ASTRO-MORT-03`).
-6. **Faial data-dependent LBVH/radix kernels (`galaxy_lbvh_build.cu`):**
-   `9/10` `.cu` files (`100%` of kernels) and `17/23` kernels in
-   `galaxy_lbvh_build.cu` (`53/59` total kernels) pass strict zero-alarm
-   `faial-drf` (zero CIDI and zero CIDD). The remaining `6` data-dependent
-   scatter/level-merge kernels (`galaxy_radix_scatter`,
-   `galaxy_lbvh_init_parents`, `galaxy_lbvh_aabb_merge`,
-   `galaxy_lbvh_merge_depth`, `galaxy_lbvh_merge_h_depth`,
-   `galaxy_lbvh_quad_merge_depth_f32`) are exhaustively enumerated via
+6. **Faial data-dependent indirect-index kernels (`galaxy_lbvh_build.cu`,
+   `grrt_kerr.cu`, `grrt_woodcock.cu`):** `7/10` `.cu` files (`32/32`
+   kernels) and `25/33` kernels across `galaxy_lbvh_build.cu` (`18/24`),
+   `grrt_kerr.cu` (`5/6`), and `grrt_woodcock.cu` (`2/3`) — **`57/65`** total
+   kernels — pass strict zero-alarm `faial-drf` (zero CIDI and zero CIDD).
+   The remaining `8/65` data-dependent indirect-index kernels
+   (`galaxy_radix_scatter`, `galaxy_lbvh_init_parents`,
+   `galaxy_lbvh_aabb_merge`, `galaxy_lbvh_merge_depth`,
+   `galaxy_lbvh_merge_h_depth`, `galaxy_lbvh_quad_merge_depth_f32`,
+   `grrt_kerr_step`, and `grrt_woodcock_step`) are exhaustively enumerated via
    `--list-kernels` and checked with `--find-true-dr` (zero CIDI true alarms,
-   zero shared-memory races, zero parse errors); their data-dependent
-   injectivity and level-disjointness invariants are backed by Layer 1 Rocq
+   zero shared-memory races, zero parse/unsupported errors); their
+   data-dependent injectivity, compacted-queue uniqueness, and
+   level-disjointness invariants are backed by Layer 1 Rocq
    `lbvh_subtree_disjoint` (`L1_Astro_Morton.v`), permuted multi-CTA C++20
    host emulation, and live-GPU `compute-sanitizer --tool racecheck`.
 
