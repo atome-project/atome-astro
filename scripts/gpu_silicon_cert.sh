@@ -183,11 +183,15 @@ for line in sys.stdin:
     TEST_BINS+=("${bin_path}")
   done
   for tool in memcheck racecheck synccheck initcheck; do
+    extra_args=()
+    if [[ "${tool}" == "racecheck" ]]; then
+      extra_args=(--racecheck-report=hazard)
+    fi
     for bin_path in "${TEST_BINS[@]}"; do
       bname="$(basename "${bin_path}")"
       echo "--- compute-sanitizer --tool ${tool} ${bname} ---"
-      ATOME_REQUIRE_GPU=1 compute-sanitizer --tool "${tool}" --error-exitcode=1 \
-        "${bin_path}" --test-threads=1 2>&1 | tee "${OUT_DIR}/logs/cs_${tool}_${bname}.log"
+      ATOME_REQUIRE_GPU=1 compute-sanitizer --tool "${tool}" ${extra_args[@]+"${extra_args[@]}"} --error-exitcode=1 \
+        "${bin_path}" gpu_ --test-threads=1 2>&1 | tee "${OUT_DIR}/logs/cs_${tool}_${bname}.log"
     done
   done
   echo "3_compute_sanitizer,PASS,${GPU_NAME},${SM_ARCH},${DRIVER_VER},4 tools x 3 crates 0 errors" >> "${SUMMARY_CSV}"

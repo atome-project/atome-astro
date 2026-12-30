@@ -116,6 +116,7 @@ CARGO_CMD=(cargo)
 if [[ -n "${CARGO_TOOLCHAIN:-}" ]]; then
   CARGO_CMD=(cargo "+${CARGO_TOOLCHAIN}")
 fi
+TARGET_RELEASE="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/release"
 
 GPU_NAME="unknown"
 SM_ARCH="sm_80"
@@ -144,16 +145,16 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[build] ${CARGO_CMD[*]} build --release --features cuda -p atome-astro-rt -p atome-astro-galaxy -p atome-astro-stars"
   fi
   if [[ "${SUITE}" == "all" || "${SUITE}" == "stars" ]]; then
-    echo "[stars] ./target/release/atome-stars --mode microbench --gpu --width ${WIDTH} --height ${HEIGHT} --warmup ${WARMUP} --iters ${ITERS} --out-dir ${OUT_DIR}"
+    echo "[stars] ${TARGET_RELEASE}/atome-stars --mode microbench --gpu --width ${WIDTH} --height ${HEIGHT} --warmup ${WARMUP} --iters ${ITERS} --out-dir ${OUT_DIR}"
     if [[ "${ALSO_4K}" -eq 1 ]]; then
-      echo "[stars_4k] ./target/release/atome-stars --mode microbench --gpu --width 3840 --height 2160 --warmup ${WARMUP} --iters ${ITERS} --out-dir ${OUT_DIR}/stars_4k"
+      echo "[stars_4k] ${TARGET_RELEASE}/atome-stars --mode microbench --gpu --width 3840 --height 2160 --warmup ${WARMUP} --iters ${ITERS} --out-dir ${OUT_DIR}/stars_4k"
     fi
   fi
   if [[ "${SUITE}" == "all" || "${SUITE}" == "bh" ]]; then
-    echo "[bh] ./target/release/atome-astro --mode bench --gpu --out-dir ${OUT_DIR}"
+    echo "[bh] ${TARGET_RELEASE}/atome-astro --mode bench --gpu --out-dir ${OUT_DIR}"
   fi
   if [[ "${SUITE}" == "all" || "${SUITE}" == "galaxy" ]]; then
-    echo "[galaxy] ./target/release/atome-galaxy --mode bench --gpu --out-dir ${OUT_DIR}"
+    echo "[galaxy] ${TARGET_RELEASE}/atome-galaxy --mode bench --gpu --out-dir ${OUT_DIR}"
   fi
   echo "[report] write ${OUT_DIR}/gpu_microbench_summary.csv & ${OUT_DIR}/GPU_MICROBENCH_REPORT.md"
   exit 0
@@ -242,14 +243,14 @@ fi
 
 if [[ "${SUITE}" == "all" || "${SUITE}" == "stars" ]]; then
   echo "=== [3/5] Track E Stars GPU kernel-only microbench (${WIDTH}x${HEIGHT}) ==="
-  ./target/release/atome-stars --mode microbench --gpu \
+  "${TARGET_RELEASE}/atome-stars" --mode microbench --gpu \
     --width "${WIDTH}" --height "${HEIGHT}" \
     --warmup "${WARMUP}" --iters "${ITERS}" \
     --out-dir "${OUT_DIR}" | tee "${OUT_DIR}/stars_microbench.log"
   if [[ "${ALSO_4K}" -eq 1 ]]; then
     echo "=== [3b/5] Track E Stars GPU kernel-only microbench (3840x2160) ==="
     mkdir -p "${OUT_DIR}/stars_4k"
-    ./target/release/atome-stars --mode microbench --gpu \
+    "${TARGET_RELEASE}/atome-stars" --mode microbench --gpu \
       --width 3840 --height 2160 \
       --warmup "${WARMUP}" --iters "${ITERS}" \
       --out-dir "${OUT_DIR}/stars_4k" | tee "${OUT_DIR}/stars_microbench_4k.log"
@@ -258,13 +259,13 @@ fi
 
 if [[ "${SUITE}" == "all" || "${SUITE}" == "bh" ]]; then
   echo "=== [4/5] Black Hole GPU benchmark suite ==="
-  ./target/release/atome-astro --mode bench --gpu \
+  "${TARGET_RELEASE}/atome-astro" --mode bench --gpu \
     --out-dir "${OUT_DIR}" | tee "${OUT_DIR}/bh_gpu_bench.log"
 fi
 
 if [[ "${SUITE}" == "all" || "${SUITE}" == "galaxy" ]]; then
   echo "=== [5/5] Galaxy GPU benchmark suite ==="
-  ./target/release/atome-galaxy --mode bench --gpu \
+  "${TARGET_RELEASE}/atome-galaxy" --mode bench --gpu \
     --out-dir "${OUT_DIR}" | tee "${OUT_DIR}/galaxy_gpu_bench.log"
 fi
 
