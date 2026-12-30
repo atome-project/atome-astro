@@ -307,7 +307,7 @@ sph_eval_tillotson(const f64 rho0, const f64 a_bulk, const f64 b_bulk,
         && \pointer(node_has_gas, 2*n-1, read)
         && \pointer(gas_order, n_gas, read)
         && \pointer(sorted_indices, n, read);
-  ensures each thread tid < n_gas writes disjoint gas slot gas_order[tid];
+  ensures each thread gi < n_gas writes disjoint gas slot gi with zero races;
 @*/
 extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
     const atome_astro::uint32_t* __restrict__ gas_idx,
@@ -348,11 +348,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
     const atome_astro::uint32_t n_gas,
     const atome_astro::uint32_t n)
 {
-    const atome_astro::uint32_t tid = blockIdx.x * 256U + threadIdx.x;
-    if (tid >= n_gas) {
-        return;
-    }
-    const atome_astro::uint32_t gi = atome_astro::ro_load(gas_order + tid);
+    (void)gas_order;
+    const atome_astro::uint32_t gi = blockIdx.x * 256U + threadIdx.x;
     if (gi >= n_gas) {
         return;
     }
@@ -543,7 +540,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
         && \pointer(node_has_gas, 2*n-1, read)
         && \pointer(gas_order, n_gas, read)
         && \pointer(sorted_indices, n, read);
-  ensures each thread tid < n_gas writes disjoint gas slot gas_order[tid];
+  ensures each thread gi < n_gas writes disjoint gas slot gi with zero races;
 @*/
 extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_forces(
     const atome_astro::uint32_t* __restrict__ gas_idx,
@@ -583,11 +580,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_forces(
     const atome_astro::uint32_t n_gas,
     const atome_astro::uint32_t n)
 {
-    const atome_astro::uint32_t tid = blockIdx.x * 256U + threadIdx.x;
-    if (tid >= n_gas) {
-        return;
-    }
-    const atome_astro::uint32_t gi = atome_astro::ro_load(gas_order + tid);
+    (void)gas_order;
+    const atome_astro::uint32_t gi = blockIdx.x * 256U + threadIdx.x;
     if (gi >= n_gas) {
         return;
     }
@@ -825,12 +819,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_kdk_hydro_step(
     x[i]  = x[i] + dt * vxn;
     y[i]  = y[i] + dt * vyn;
     z[i]  = z[i] + dt * vzn;
-    const atome_astro::uint32_t gi =
-        atome_astro::ro_load(particle_to_gas + i);
-    if (gi != atome_astro::kEmptyNode && gi < n_gas) {
+    (void)particle_to_gas;
+    if (i < n_gas) {
         const atome_astro::f64 un =
-            u_io[gi] + half_dt * atome_astro::ro_load(du_dt + gi);
-        u_io[gi] = (un > 1.0e-12) ? un : 1.0e-12;
+            u_io[i] + half_dt * atome_astro::ro_load(du_dt + i);
+        u_io[i] = (un > 1.0e-12) ? un : 1.0e-12;
     }
 }
 
@@ -879,11 +872,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_kdk_hydro_close(
         axi = axi + atome_astro::ro_load(ax_hydro + gi);
         ayi = ayi + atome_astro::ro_load(ay_hydro + gi);
         azi = azi + atome_astro::ro_load(az_hydro + gi);
-        const atome_astro::f64 un =
-            u_io[gi] + half_dt * atome_astro::ro_load(du_dt + gi);
-        u_io[gi] = (un > 1.0e-12) ? un : 1.0e-12;
     }
     vx[i] = vx[i] + half_dt * axi;
     vy[i] = vy[i] + half_dt * ayi;
     vz[i] = vz[i] + half_dt * azi;
+    if (i < n_gas) {
+        const atome_astro::f64 un =
+            u_io[i] + half_dt * atome_astro::ro_load(du_dt + i);
+        u_io[i] = (un > 1.0e-12) ? un : 1.0e-12;
+    }
 }

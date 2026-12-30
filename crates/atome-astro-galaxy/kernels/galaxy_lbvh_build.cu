@@ -70,7 +70,7 @@ namespace atome_astro {
 template <class T>
 [[nodiscard]] __device__ __forceinline__ T ro_load(const T* ptr)
 {
-#ifdef __CUDACC__
+#if defined(__CUDACC__) && !defined(ATOME_FAIAL_DRF)
     return __ldg(ptr);
 #else
     return *ptr;
@@ -518,49 +518,61 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_lbvh_bbox_finalize(
 {
     using atome_astro::f64;
     using atome_astro::uint32_t;
-    __shared__ f64 s_b[6][256];
+    __shared__ f64 s_minx[256];
+    __shared__ f64 s_miny[256];
+    __shared__ f64 s_minz[256];
+    __shared__ f64 s_maxx[256];
+    __shared__ f64 s_maxy[256];
+    __shared__ f64 s_maxz[256];
     const uint32_t tid = threadIdx.x;
+    if (tid >= 256U) {
+        return;
+    }
 #ifdef __CUDACC__
-    f64 b[6] = {1.0e300, 1.0e300, 1.0e300, -1.0e300, -1.0e300, -1.0e300};
+    f64 lx = 1.0e300, ly = 1.0e300, lz = 1.0e300;
+    f64 hx = -1.0e300, hy = -1.0e300, hz = -1.0e300;
     for (uint32_t i = tid; i < n_blocks; i += 256U) {
         const uint32_t o = i * 6U;
-        for (uint32_t k = 0U; k < 3U; ++k) {
-            const f64 lv = atome_astro::ro_load(blk_bounds + o + k);
-            const f64 hv = atome_astro::ro_load(blk_bounds + o + 3U + k);
-            if (lv < b[k]) { b[k] = lv; }
-            if (hv > b[3U + k]) { b[3U + k] = hv; }
-        }
+        const f64 x0 = atome_astro::ro_load(blk_bounds + o);
+        const f64 y0 = atome_astro::ro_load(blk_bounds + o + 1U);
+        const f64 z0 = atome_astro::ro_load(blk_bounds + o + 2U);
+        const f64 x1 = atome_astro::ro_load(blk_bounds + o + 3U);
+        const f64 y1 = atome_astro::ro_load(blk_bounds + o + 4U);
+        const f64 z1 = atome_astro::ro_load(blk_bounds + o + 5U);
+        if (x0 < lx) { lx = x0; } if (x1 > hx) { hx = x1; }
+        if (y0 < ly) { ly = y0; } if (y1 > hy) { hy = y1; }
+        if (z0 < lz) { lz = z0; } if (z1 > hz) { hz = z1; }
     }
-    for (uint32_t k = 0U; k < 6U; ++k) { s_b[k][tid] = b[k]; }
+    s_minx[tid] = lx; s_miny[tid] = ly; s_minz[tid] = lz;
+    s_maxx[tid] = hx; s_maxy[tid] = hy; s_maxz[tid] = hz;
     __syncthreads();
     for (uint32_t s = 128U; s > 0U; s >>= 1U) {
         if (tid < s) {
-            for (uint32_t k = 0U; k < 3U; ++k) {
-                if (s_b[k][tid + s] < s_b[k][tid]) {
-                    s_b[k][tid] = s_b[k][tid + s];
-                }
-                if (s_b[3U + k][tid + s] > s_b[3U + k][tid]) {
-                    s_b[3U + k][tid] = s_b[3U + k][tid + s];
-                }
-            }
+            if (s_minx[tid + s] < s_minx[tid]) { s_minx[tid] = s_minx[tid+s]; }
+            if (s_miny[tid + s] < s_miny[tid]) { s_miny[tid] = s_miny[tid+s]; }
+            if (s_minz[tid + s] < s_minz[tid]) { s_minz[tid] = s_minz[tid+s]; }
+            if (s_maxx[tid + s] > s_maxx[tid]) { s_maxx[tid] = s_maxx[tid+s]; }
+            if (s_maxy[tid + s] > s_maxy[tid]) { s_maxy[tid] = s_maxy[tid+s]; }
+            if (s_maxz[tid + s] > s_maxz[tid]) { s_maxz[tid] = s_maxz[tid+s]; }
         }
         __syncthreads();
     }
     if (tid == 0U) {
-        const f64 sx = s_b[3][0] - s_b[0][0];
-        const f64 sy = s_b[4][0] - s_b[1][0];
-        const f64 sz = s_b[5][0] - s_b[2][0];
+        const f64 sx = s_maxx[0] - s_minx[0];
+        const f64 sy = s_maxy[0] - s_miny[0];
+        const f64 sz = s_maxz[0] - s_minz[0];
         const f64 sxy = (sx > sy) ? sx : sy;
         const f64 s0 = (sxy > sz) ? sxy : sz;
         const f64 span = (s0 > 1.0e-12) ? s0 : 1.0e-12;
-        out_bbox[0] = s_b[0][0]; out_bbox[1] = s_b[1][0];
-        out_bbox[2] = s_b[2][0]; out_bbox[3] = s_b[3][0];
-        out_bbox[4] = s_b[4][0]; out_bbox[5] = s_b[5][0];
+        out_bbox[0] = s_minx[0]; out_bbox[1] = s_miny[0];
+        out_bbox[2] = s_minz[0]; out_bbox[3] = s_maxx[0];
+        out_bbox[4] = s_maxy[0]; out_bbox[5] = s_maxz[0];
         out_bbox[6] = span;
         out_bbox[7] = 2097151.0 / span;
     }
 #else
-    (void)s_b;
+    (void)s_minx; (void)s_miny; (void)s_minz;
+    (void)s_maxx; (void)s_maxy; (void)s_maxz;
     if (tid != 0U) { return; }
     f64 b[6] = {1.0e300, 1.0e300, 1.0e300, -1.0e300, -1.0e300, -1.0e300};
     for (uint32_t i = 0U; i < n_blocks; ++i) {
@@ -891,8 +903,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_init_parents(
     if (i < n_int) {
         const uint32_t l = left[i];
         const uint32_t r = right[i];
-        parent[l] = i;
-        parent[r] = i;
+        if (l > 0U && l < 2U * n - 1U) {
+            parent[l] = i;
+        }
+        if (r > 0U && r < 2U * n - 1U) {
+            parent[r] = i;
+        }
         leaf_start[i] = 0xFFFFFFFFU;
         leaf_count[i] = 0U;
     } else if (i < 2U * n - 1U) {
@@ -1203,6 +1219,31 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_gas_flags(
     gas_flag_out[i] = is_g ? 1U : 0U;
 }
 
+namespace atome_astro {
+
+[[nodiscard]] __device__ __forceinline__ f64 lbvh_rd_f32(
+    const uint32_t* ptr, const uint32_t idx)
+{
+#ifdef __CUDACC__
+    return static_cast<f64>(__uint_as_float(ptr[idx]));
+#else
+    return static_cast<f64>(__builtin_bit_cast(float, ptr[idx]));
+#endif
+}
+
+__device__ __forceinline__ void lbvh_wr_f32(
+    uint32_t* ptr, const uint32_t idx, const f64 val)
+{
+    const float fv = static_cast<float>(val);
+#ifdef __CUDACC__
+    ptr[idx] = __float_as_uint(fv);
+#else
+    ptr[idx] = __builtin_bit_cast(uint32_t, fv);
+#endif
+}
+
+}  // namespace atome_astro
+
 /*@
   context_everywhere n > 0 && blockDim.x == 256;
   requires \pointer(x_f32, n, read) && \pointer(y_f32, n, read)
@@ -1302,60 +1343,65 @@ __launch_bounds__(256, 2) void galaxy_lbvh_quad_merge_depth_f32(
     }
     const uint32_t l = atome_astro::ro_load(left + i);
     const uint32_t r = atome_astro::ro_load(right + i);
-    auto rd_f = [](const uint32_t* ptr, const uint32_t idx) -> f64 {
-#ifdef __CUDACC__
-        return static_cast<f64>(__uint_as_float(ptr[idx]));
-#else
-        return static_cast<f64>(__builtin_bit_cast(float, ptr[idx]));
-#endif
-    };
-    auto wr_f = [](uint32_t* ptr, const uint32_t idx, const f64 val) {
-        const float fv = static_cast<float>(val);
-#ifdef __CUDACC__
-        ptr[idx] = __float_as_uint(fv);
-#else
-        ptr[idx] = __builtin_bit_cast(uint32_t, fv);
-#endif
-    };
-    const f64 lminx = rd_f(n_min_x, l), rminx = rd_f(n_min_x, r);
-    const f64 lminy = rd_f(n_min_y, l), rminy = rd_f(n_min_y, r);
-    const f64 lminz = rd_f(n_min_z, l), rminz = rd_f(n_min_z, r);
-    const f64 lmaxx = rd_f(n_max_x, l), rmaxx = rd_f(n_max_x, r);
-    const f64 lmaxy = rd_f(n_max_y, l), rmaxy = rd_f(n_max_y, r);
-    const f64 lmaxz = rd_f(n_max_z, l), rmaxz = rd_f(n_max_z, r);
-    wr_f(n_min_x, i, (lminx < rminx) ? lminx : rminx);
-    wr_f(n_min_y, i, (lminy < rminy) ? lminy : rminy);
-    wr_f(n_min_z, i, (lminz < rminz) ? lminz : rminz);
-    wr_f(n_max_x, i, (lmaxx > rmaxx) ? lmaxx : rmaxx);
-    wr_f(n_max_y, i, (lmaxy > rmaxy) ? lmaxy : rmaxy);
-    wr_f(n_max_z, i, (lmaxz > rmaxz) ? lmaxz : rmaxz);
+    const f64 lminx = atome_astro::lbvh_rd_f32(n_min_x, l);
+    const f64 rminx = atome_astro::lbvh_rd_f32(n_min_x, r);
+    const f64 lminy = atome_astro::lbvh_rd_f32(n_min_y, l);
+    const f64 rminy = atome_astro::lbvh_rd_f32(n_min_y, r);
+    const f64 lminz = atome_astro::lbvh_rd_f32(n_min_z, l);
+    const f64 rminz = atome_astro::lbvh_rd_f32(n_min_z, r);
+    const f64 lmaxx = atome_astro::lbvh_rd_f32(n_max_x, l);
+    const f64 rmaxx = atome_astro::lbvh_rd_f32(n_max_x, r);
+    const f64 lmaxy = atome_astro::lbvh_rd_f32(n_max_y, l);
+    const f64 rmaxy = atome_astro::lbvh_rd_f32(n_max_y, r);
+    const f64 lmaxz = atome_astro::lbvh_rd_f32(n_max_z, l);
+    const f64 rmaxz = atome_astro::lbvh_rd_f32(n_max_z, r);
+    atome_astro::lbvh_wr_f32(n_min_x, i, (lminx < rminx) ? lminx : rminx);
+    atome_astro::lbvh_wr_f32(n_min_y, i, (lminy < rminy) ? lminy : rminy);
+    atome_astro::lbvh_wr_f32(n_min_z, i, (lminz < rminz) ? lminz : rminz);
+    atome_astro::lbvh_wr_f32(n_max_x, i, (lmaxx > rmaxx) ? lmaxx : rmaxx);
+    atome_astro::lbvh_wr_f32(n_max_y, i, (lmaxy > rmaxy) ? lmaxy : rmaxy);
+    atome_astro::lbvh_wr_f32(n_max_z, i, (lmaxz > rmaxz) ? lmaxz : rmaxz);
 
-    const f64 lm = rd_f(n_mass, l), rm = rd_f(n_mass, r);
-    const f64 lcx = rd_f(n_com_x, l), rcx = rd_f(n_com_x, r);
-    const f64 lcy = rd_f(n_com_y, l), rcy = rd_f(n_com_y, r);
-    const f64 lcz = rd_f(n_com_z, l), rcz = rd_f(n_com_z, r);
+    const f64 lm = atome_astro::lbvh_rd_f32(n_mass, l);
+    const f64 rm = atome_astro::lbvh_rd_f32(n_mass, r);
+    const f64 lcx = atome_astro::lbvh_rd_f32(n_com_x, l);
+    const f64 rcx = atome_astro::lbvh_rd_f32(n_com_x, r);
+    const f64 lcy = atome_astro::lbvh_rd_f32(n_com_y, l);
+    const f64 rcy = atome_astro::lbvh_rd_f32(n_com_y, r);
+    const f64 lcz = atome_astro::lbvh_rd_f32(n_com_z, l);
+    const f64 rcz = atome_astro::lbvh_rd_f32(n_com_z, r);
     const f64 m = lm + rm;
     const f64 im = (m > 0.0) ? (1.0 / m) : 0.0;
     const f64 cx = (lm * lcx + rm * rcx) * im;
     const f64 cy = (lm * lcy + rm * rcy) * im;
     const f64 cz = (lm * lcz + rm * rcz) * im;
-    wr_f(n_mass, i, m);
-    wr_f(n_com_x, i, cx);
-    wr_f(n_com_y, i, cy);
-    wr_f(n_com_z, i, cz);
+    atome_astro::lbvh_wr_f32(n_mass, i, m);
+    atome_astro::lbvh_wr_f32(n_com_x, i, cx);
+    atome_astro::lbvh_wr_f32(n_com_y, i, cy);
+    atome_astro::lbvh_wr_f32(n_com_z, i, cz);
 
     const f64 ldx = lcx - cx, ldy = lcy - cy, ldz = lcz - cz;
     const f64 ld2 = ldx * ldx + ldy * ldy + ldz * ldz;
     const f64 rdx = rcx - cx, rdy = rcy - cy, rdz = rcz - cz;
     const f64 rd2 = rdx * rdx + rdy * rdy + rdz * rdz;
-    wr_f(q_xx, i, rd_f(q_xx, l) + lm * (3.0 * ldx * ldx - ld2)
-                  + rd_f(q_xx, r) + rm * (3.0 * rdx * rdx - rd2));
-    wr_f(q_yy, i, rd_f(q_yy, l) + lm * (3.0 * ldy * ldy - ld2)
-                  + rd_f(q_yy, r) + rm * (3.0 * rdy * rdy - rd2));
-    wr_f(q_xy, i, rd_f(q_xy, l) + 3.0 * lm * ldx * ldy
-                  + rd_f(q_xy, r) + 3.0 * rm * rdx * rdy);
-    wr_f(q_xz, i, rd_f(q_xz, l) + 3.0 * lm * ldx * ldz
-                  + rd_f(q_xz, r) + 3.0 * rm * rdx * rdz);
-    wr_f(q_yz, i, rd_f(q_yz, l) + 3.0 * lm * ldy * ldz
-                  + rd_f(q_yz, r) + 3.0 * rm * rdy * rdz);
+    atome_astro::lbvh_wr_f32(
+        q_xx, i,
+        atome_astro::lbvh_rd_f32(q_xx, l) + lm * (3.0 * ldx * ldx - ld2)
+        + atome_astro::lbvh_rd_f32(q_xx, r) + rm * (3.0 * rdx * rdx - rd2));
+    atome_astro::lbvh_wr_f32(
+        q_yy, i,
+        atome_astro::lbvh_rd_f32(q_yy, l) + lm * (3.0 * ldy * ldy - ld2)
+        + atome_astro::lbvh_rd_f32(q_yy, r) + rm * (3.0 * rdy * rdy - rd2));
+    atome_astro::lbvh_wr_f32(
+        q_xy, i,
+        atome_astro::lbvh_rd_f32(q_xy, l) + 3.0 * lm * ldx * ldy
+        + atome_astro::lbvh_rd_f32(q_xy, r) + 3.0 * rm * rdx * rdy);
+    atome_astro::lbvh_wr_f32(
+        q_xz, i,
+        atome_astro::lbvh_rd_f32(q_xz, l) + 3.0 * lm * ldx * ldz
+        + atome_astro::lbvh_rd_f32(q_xz, r) + 3.0 * rm * rdx * rdz);
+    atome_astro::lbvh_wr_f32(
+        q_yz, i,
+        atome_astro::lbvh_rd_f32(q_yz, l) + 3.0 * lm * ldy * ldz
+        + atome_astro::lbvh_rd_f32(q_yz, r) + 3.0 * rm * rdy * rdz);
 }

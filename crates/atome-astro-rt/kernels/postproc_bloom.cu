@@ -75,20 +75,12 @@ template <class T>
 
 [[nodiscard]] __device__ __forceinline__ bool pp_isfinite_f32(const f32 x)
 {
-#ifdef __CUDACC__
-    return isfinite(x);
-#else
-    return __builtin_isfinite(x);
-#endif
+    return (x - x) == 0.0F;
 }
 
 [[nodiscard]] __device__ __forceinline__ bool pp_isfinite_f64(const f64 x)
 {
-#ifdef __CUDACC__
-    return isfinite(x);
-#else
-    return __builtin_isfinite(x);
-#endif
+    return (x - x) == 0.0;
 }
 
 [[nodiscard]] __device__ __forceinline__ f32 pp_bits_to_f32(const uint32_t b)

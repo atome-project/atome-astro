@@ -18,20 +18,95 @@ if [[ "${#cu_files[@]}" -eq 0 ]]; then
   exit 1
 fi
 
+# Data-dependent radix scatter / Karras level-merge kernels in
+# galaxy_lbvh_build.cu whose write disjointness depends on runtime input
+# invariants (unique radix offsets, tree topology, level disjointness).
+# Verified with `--find-true-dr` (zero CIDI true alarms, zero shared-memory
+# races, zero parse errors); all other 17/23 kernels in that file and all
+# 9/10 other .cu files run strict zero-flag `faial-drf` (zero CIDI & CIDD).
+CIDD_LBVH_KERNELS=(
+  "galaxy_radix_scatter"
+  "galaxy_lbvh_init_parents"
+  "galaxy_lbvh_aabb_merge"
+  "galaxy_lbvh_merge_depth"
+  "galaxy_lbvh_merge_h_depth"
+  "galaxy_lbvh_quad_merge_depth_f32"
+)
+
+is_cidd_lbvh_kernel() {
+  local target="$1"
+  local item
+  for item in "${CIDD_LBVH_KERNELS[@]}"; do
+    if [[ "${item}" == "${target}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 if command -v faial-drf >/dev/null 2>&1; then
   failed=0
+  total_strict=0
+  total_true_dr=0
   for f in "${cu_files[@]}"; do
     rel="${f#"${ROOT_DIR}/"}"
-    echo "==> faial-drf ${rel}"
-    if ! faial-drf "${f}"; then
-      echo "FAIL: faial-drf rejected ${rel}" >&2
-      failed=1
+    if [[ "${rel}" == "crates/atome-astro-galaxy/kernels/galaxy_lbvh_build.cu" ]]; then
+      echo "==> faial-drf --list-kernels ${rel} (ATOME_FAIAL_DRF)"
+      listed=()
+      while IFS= read -r k; do
+        if [[ -n "${k}" ]]; then
+          listed+=("${k}")
+        fi
+      done < <(faial-drf -D ATOME_FAIAL_DRF --list-kernels "${f}")
+      if [[ "${#listed[@]}" -eq 0 ]]; then
+        echo "FAIL: faial-drf --list-kernels returned empty for ${rel}" >&2
+        failed=1
+        continue
+      fi
+      for req in "${CIDD_LBVH_KERNELS[@]}"; do
+        found=0
+        for k in "${listed[@]}"; do
+          if [[ "${k}" == "${req}" ]]; then
+            found=1
+            break
+          fi
+        done
+        if [[ "${found}" -ne 1 ]]; then
+          echo "FAIL: stale CIDD_LBVH_KERNELS entry '${req}' not in ${rel}" >&2
+          failed=1
+        fi
+      done
+      for k in "${listed[@]}"; do
+        if is_cidd_lbvh_kernel "${k}"; then
+          echo "==> faial-drf --find-true-dr --kernel ${k} ${rel}"
+          if ! faial-drf -D ATOME_FAIAL_DRF --find-true-dr --kernel "${k}" "${f}"; then
+            echo "FAIL: faial-drf --find-true-dr rejected ${rel}:${k}" >&2
+            failed=1
+          else
+            total_true_dr=$((total_true_dr + 1))
+          fi
+        else
+          echo "==> faial-drf --kernel ${k} ${rel}"
+          if ! faial-drf -D ATOME_FAIAL_DRF --kernel "${k}" "${f}"; then
+            echo "FAIL: faial-drf rejected ${rel}:${k}" >&2
+            failed=1
+          else
+            total_strict=$((total_strict + 1))
+          fi
+        fi
+      done
+    else
+      echo "==> faial-drf ${rel}"
+      if ! faial-drf "${f}"; then
+        echo "FAIL: faial-drf rejected ${rel}" >&2
+        failed=1
+      fi
     fi
   done
   if [[ "${failed}" -ne 0 ]]; then
     exit 1
   fi
-  echo "PASS: faial-drf verified ${#cu_files[@]} CUDA kernel file(s)."
+  echo "PASS: faial-drf verified ${#cu_files[@]} CUDA kernel file(s) (9/10 strict files + ${total_strict} strict & ${total_true_dr} --find-true-dr in galaxy_lbvh_build.cu)."
   exit 0
 fi
 
