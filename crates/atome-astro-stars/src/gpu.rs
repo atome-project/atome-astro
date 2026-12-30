@@ -581,15 +581,27 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "4-kernel GPU parity test with ATOME_REQUIRE_GPU guard"
+    )]
     #[test]
     fn gpu_stars_rt_matches_cpu_parity() -> Result<(), McError> {
-        let req = std::env::var("ATOME_REQUIRE_GPU").as_deref() == Ok("1");
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !atome_mc_cuda::driver::cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_stars_rt_matches_cpu_parity: GPU required but absent"
+            );
+            return Ok(());
+        }
         let renderer = match GpuStarsRenderer::new() {
             Ok(r) => r,
             Err(e) => {
-                if req {
-                    return Err(e);
-                }
+                assert!(
+                    !require,
+                    "gpu_stars_rt_matches_cpu_parity: init failed: {e}"
+                );
                 return Ok(());
             }
         };

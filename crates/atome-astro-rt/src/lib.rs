@@ -33,6 +33,7 @@
 
 pub use atome_mc_cuda::reduce;
 
+pub mod cli;
 pub mod gpu;
 pub mod grmhd;
 pub mod kerr;

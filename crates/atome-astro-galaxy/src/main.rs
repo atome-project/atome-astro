@@ -34,6 +34,9 @@ use atome_astro_galaxy::types::{
     ConservationReport, GalaxyState, GasState, SimParams, SolverKind, SphParams,
 };
 use atome_astro_galaxy::volrt::{VolRtGridPreset, VolRtStyle};
+use atome_astro_rt::cli::{
+    AstroCliError, init_logging, parse_global_log_args, report_and_exit,
+};
 use atome_astro_rt::ppm::{
     HdrImage, ManifestEntry, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance,
     write_hdr_downsampled_preview_ppm_graded, write_hdr_downsampled_preview_ppm_mode,
@@ -344,49 +347,60 @@ impl Default for CliOptions {
     }
 }
 
+fn rt_err(e: impl std::fmt::Display) -> AstroCliError {
+    AstroCliError::Runtime(e.to_string())
+}
+
 /// Parses a decimal or `0x`-prefixed hexadecimal `u64` seed.
-fn parse_u64_seed(raw: &str) -> Result<u64, String> {
+fn parse_u64_seed(raw: &str) -> Result<u64, AstroCliError> {
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex seed '{raw}': {e}"))
+        u64::from_str_radix(hex, 16)
+            .map_err(|e| AstroCliError::Usage(format!("invalid hex seed '{raw}': {e}")))
     } else {
         raw.parse::<u64>()
-            .map_err(|e| format!("invalid seed '{raw}': {e}"))
+            .map_err(|e| AstroCliError::Usage(format!("invalid seed '{raw}': {e}")))
     }
 }
 
 /// Returns the argument value following a flag at iterator position.
-fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+fn next_arg(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<String, AstroCliError> {
     *idx += 1;
     args.get(*idx)
         .cloned()
-        .ok_or_else(|| format!("missing value for {flag}"))
+        .ok_or_else(|| AstroCliError::Usage(format!("missing value for {flag}")))
 }
 
 /// Parses a `usize` flag value.
-fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
+fn parse_usize(val: &str, flag: &str) -> Result<usize, AstroCliError> {
     val.parse::<usize>()
-        .map_err(|e| format!("invalid {flag} value '{val}': {e}"))
+        .map_err(|e| AstroCliError::Usage(format!("invalid {flag} value '{val}': {e}")))
 }
 
 /// Parses a `u32` flag value.
-fn parse_u32(val: &str, flag: &str) -> Result<u32, String> {
+fn parse_u32(val: &str, flag: &str) -> Result<u32, AstroCliError> {
     val.parse::<u32>()
-        .map_err(|e| format!("invalid {flag} value '{val}': {e}"))
+        .map_err(|e| AstroCliError::Usage(format!("invalid {flag} value '{val}': {e}")))
 }
 
 /// Parses a finite `f64` flag value.
-fn parse_f64(val: &str, flag: &str) -> Result<f64, String> {
-    let parsed = val
-        .parse::<f64>()
-        .map_err(|e| format!("invalid {flag} value '{val}': {e}"))?;
+fn parse_f64(val: &str, flag: &str) -> Result<f64, AstroCliError> {
+    let parsed = val.parse::<f64>().map_err(|e| {
+        AstroCliError::Usage(format!("invalid {flag} value '{val}': {e}"))
+    })?;
     if !parsed.is_finite() {
-        return Err(format!("{flag} must be finite, got '{val}'"));
+        return Err(AstroCliError::Usage(format!(
+            "{flag} must be finite, got '{val}'"
+        )));
     }
     Ok(parsed)
 }
 
 /// Parses `--mode` text into [`Mode`].
-fn parse_mode(val: &str) -> Result<Mode, String> {
+fn parse_mode(val: &str) -> Result<Mode, AstroCliError> {
     match val {
         "parity" => Ok(Mode::Parity),
         "lbvh-sph-parity" => Ok(Mode::LbvhSphParity),
@@ -418,33 +432,33 @@ fn parse_mode(val: &str) -> Result<Mode, String> {
         "regrade" => Ok(Mode::Regrade),
         "hydro-validate" => Ok(Mode::HydroValidate),
         "verify-oracles" => Ok(Mode::VerifyOracles),
-        _ => Err(format!(
+        _ => Err(AstroCliError::Usage(format!(
             "unknown --mode '{val}' (expected \
              parity|lbvh-sph-parity|volrt-parity|spiral|merger|grand-design|\
              antennae|sombrero|cartwheel|barred-spiral|elliptical|lenticular|\
              irregular|starburst|polar-ring|centaurus-a|seyfert1|seyfert2|\
              quasar|lensed-cluster|hero|imax|merger-imax|plummer|snapshot|\
              bench|regrade|hydro-validate|verify-oracles)"
-        )),
+        ))),
     }
 }
 
 /// Parses `--solver` text into [`SolverKind`].
-fn parse_solver(val: &str) -> Result<SolverKind, String> {
+fn parse_solver(val: &str) -> Result<SolverKind, AstroCliError> {
     match val {
         "direct" => Ok(SolverKind::Direct),
         "tree" => Ok(SolverKind::Tree),
         "lbvh" => Ok(SolverKind::Lbvh),
         "sph" => Ok(SolverKind::Sph),
-        _ => Err(format!(
+        _ => Err(AstroCliError::Usage(format!(
             "unknown --solver '{val}' (expected direct|tree|lbvh|sph)"
-        )),
+        ))),
     }
 }
 
 /// Parses CLI arguments into validated [`CliOptions`].
 #[allow(clippy::too_many_lines, reason = "flat CLI flag dispatch table")]
-fn parse_args(args: &[String]) -> Result<CliOptions, String> {
+fn parse_args(args: &[String]) -> Result<Option<CliOptions>, AstroCliError> {
     let mut opts = CliOptions::default();
     let mut i = 0_usize;
     while i < args.len() {
@@ -480,7 +494,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--tile-height" => {
                 let th = parse_usize(&next_arg(args, &mut i, flag)?, flag)?;
                 if th == 0 {
-                    return Err("--tile-height must be positive".into());
+                    return Err(AstroCliError::Usage(
+                        "--tile-height must be positive".into(),
+                    ));
                 }
                 opts.tile_height = Some(th);
             }
@@ -510,10 +526,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                     "orange" => opts.tonemap = ToneMapMode::GargantuaOrange,
                     "all" => opts.layers.regrade_all = true,
                     _ => {
-                        return Err(format!(
+                        return Err(AstroCliError::Usage(format!(
                             "unknown --tonemap '{raw}' \
                              (expected asinh|aces|jwst|bw|orange|all)"
-                        ));
+                        )));
                     }
                 }
             }
@@ -550,10 +566,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                     "standard" => VolRtGridPreset::Standard,
                     "high" => VolRtGridPreset::High,
                     _ => {
-                        return Err(format!(
+                        return Err(AstroCliError::Usage(format!(
                             "unknown --volrt-preset '{raw}' \
                              (expected tiny|medium|standard|high)"
-                        ));
+                        )));
                     }
                 });
             }
@@ -573,16 +589,19 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--out-dir" => {
                 opts.out_dir = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
-            "--help" | "-h" => return Err(usage_text().to_owned()),
+            "--help" | "-h" => return Ok(None),
             other => {
-                return Err(format!("unknown argument '{other}'\n\n{}", usage_text()));
+                return Err(AstroCliError::Usage(format!(
+                    "unknown argument '{other}'\n\n{}",
+                    usage_text()
+                )));
             }
         }
         i += 1;
     }
     apply_mode_defaults(&mut opts);
     validate_options(&opts)?;
-    Ok(opts)
+    Ok(Some(opts))
 }
 
 /// Applies Hubble/IMAX framing defaults unless explicitly overridden on CLI.
@@ -877,41 +896,49 @@ fn resolve_volrt_preset(opts: &CliOptions) -> VolRtGridPreset {
 }
 
 /// Validates numeric bounds on parsed [`CliOptions`].
-fn validate_options(opts: &CliOptions) -> Result<(), String> {
+fn validate_options(opts: &CliOptions) -> Result<(), AstroCliError> {
     if opts.width == 0 || opts.height == 0 {
-        return Err("--width and --height must be positive".into());
+        return Err(AstroCliError::Usage(
+            "--width and --height must be positive".into(),
+        ));
     }
     if opts.frames == 0 {
-        return Err("--frames must be positive".into());
+        return Err(AstroCliError::Usage("--frames must be positive".into()));
     }
     if let Some(n) = opts.particles
         && n == 0
     {
-        return Err("--particles must be positive".into());
+        return Err(AstroCliError::Usage("--particles must be positive".into()));
     }
     if opts.dt <= 0.0 {
-        return Err("--dt must be positive".into());
+        return Err(AstroCliError::Usage("--dt must be positive".into()));
     }
     if opts.softening <= 0.0 {
-        return Err("--softening must be positive".into());
+        return Err(AstroCliError::Usage("--softening must be positive".into()));
     }
     if opts.theta < 0.0 {
-        return Err("--theta must be non-negative".into());
+        return Err(AstroCliError::Usage("--theta must be non-negative".into()));
     }
     if opts.cam_dist <= 0.1 {
-        return Err("--cam-dist must be > 0.1".into());
+        return Err(AstroCliError::Usage("--cam-dist must be > 0.1".into()));
     }
     if opts.fov <= 0.05 || opts.fov >= 2.8 {
-        return Err("--fov must lie in (0.05, 2.8)".into());
+        return Err(AstroCliError::Usage("--fov must lie in (0.05, 2.8)".into()));
     }
     if opts.exposure < 0.0 {
-        return Err("--exposure must be non-negative".into());
+        return Err(AstroCliError::Usage(
+            "--exposure must be non-negative".into(),
+        ));
     }
     if opts.sharpen < 0.0 || opts.sharpen > 3.0 {
-        return Err("--sharpen must lie in [0.0, 3.0]".into());
+        return Err(AstroCliError::Usage(
+            "--sharpen must lie in [0.0, 3.0]".into(),
+        ));
     }
     if opts.ellipticity < 0.0 || opts.ellipticity > 0.7 {
-        return Err("--ellipticity must lie in [0.0, 0.7]".into());
+        return Err(AstroCliError::Usage(
+            "--ellipticity must lie in [0.0, 0.7]".into(),
+        ));
     }
     if let Some(ref raw) = opts.agn_type
         && !matches!(
@@ -919,10 +946,10 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
             "none" | "seyfert1" | "seyfert2" | "quasar" | "starburst" | "centaurus-a"
         )
     {
-        return Err(format!(
+        return Err(AstroCliError::Usage(format!(
             "unknown --agn-type '{raw}' \
              (expected none|seyfert1|seyfert2|quasar|starburst|centaurus-a)"
-        ));
+        )));
     }
     if opts.layers.regrade_all
         && matches!(
@@ -936,10 +963,14 @@ fn validate_options(opts: &CliOptions) -> Result<(), String> {
                 | Mode::VerifyOracles
         )
     {
-        return Err("--tonemap all requires a visual, IMAX, or regrade mode".into());
+        return Err(AstroCliError::Usage(
+            "--tonemap all requires a visual, IMAX, or regrade mode".into(),
+        ));
     }
     if opts.mode == Mode::Regrade && opts.in_hdr.is_none() {
-        return Err("--mode regrade requires --in-hdr <FILE|TILES_DIR>".into());
+        return Err(AstroCliError::Usage(
+            "--mode regrade requires --in-hdr <FILE|TILES_DIR>".into(),
+        ));
     }
     Ok(())
 }
@@ -966,12 +997,13 @@ fn usage_text() -> &'static str {
 // - execution section                                                                - //
 
 /// Computes a canonical red-channel sum across an HDR image.
-fn hdr_red_sum(img: &atome_astro_rt::ppm::HdrImage) -> Result<f64, String> {
+fn hdr_red_sum(img: &atome_astro_rt::ppm::HdrImage) -> Result<f64, AstroCliError> {
     let mut reds = Vec::with_capacity(img.rgb_f32.len());
     for px in &img.rgb_f32 {
         reds.push(f64::from(px[0]));
     }
-    canonical_reduce_f64(&reds).map_err(|e| format!("canonical red reduce failed: {e}"))
+    canonical_reduce_f64(&reds)
+        .map_err(|e| AstroCliError::Usage(format!("canonical red reduce failed: {e}")))
 }
 
 /// Prints a line to stdout.
@@ -981,15 +1013,6 @@ fn hdr_red_sum(img: &atome_astro_rt::ppm::HdrImage) -> Result<f64, String> {
 )]
 fn out_line(msg: &str) {
     println!("{msg}");
-}
-
-/// Prints an error line to stderr.
-#[expect(
-    clippy::print_stderr,
-    reason = "CLI binary reports usage and runtime errors on stderr"
-)]
-fn err_line(msg: &str) {
-    eprintln!("{msg}");
 }
 
 /// Persistent GPU visual-mode session keeping particle state on device.
@@ -1008,28 +1031,28 @@ impl GpuVisualSession {
         state: &GalaxyState,
         params: &SimParams,
         solver: SolverKind,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AstroCliError> {
         use atome_astro_galaxy::gpu::{GpuGalaxySolver, GpuTreeSphRunner};
         use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache};
 
-        let rt =
-            CudaRuntime::try_init(0).map_err(|e| format!("CUDA init failed: {e}"))?;
+        let rt = CudaRuntime::try_init(0)
+            .map_err(|e| rt_err(format!("CUDA init failed: {e}")))?;
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_cli");
         let (direct, tree_sph) = match solver {
             SolverKind::Lbvh | SolverKind::Sph => (
                 None,
                 Some(
                     GpuTreeSphRunner::new(&rt, &cache)
-                        .map_err(|e| format!("tree/sph init: {e}"))?,
+                        .map_err(|e| rt_err(format!("tree/sph init: {e}")))?,
                 ),
             ),
             SolverKind::Direct | SolverKind::Tree => {
                 let mut d = GpuGalaxySolver::new(&rt, &cache)
-                    .map_err(|e| format!("solver init: {e}"))?;
+                    .map_err(|e| rt_err(format!("solver init: {e}")))?;
                 d.upload_state(&rt, state)
-                    .map_err(|e| format!("GPU upload: {e}"))?;
+                    .map_err(|e| rt_err(format!("GPU upload: {e}")))?;
                 d.initialize_accel(&rt, params)
-                    .map_err(|e| format!("GPU init accel: {e}"))?;
+                    .map_err(|e| rt_err(format!("GPU init accel: {e}")))?;
                 (Some(d), None)
             }
         };
@@ -1050,36 +1073,37 @@ impl GpuVisualSession {
         sph_params: &SphParams,
         solver: SolverKind,
         steps: u32,
-    ) -> Result<ConservationReport, String> {
+    ) -> Result<ConservationReport, AstroCliError> {
         if let Some(runner) = session.tree_sph.as_mut() {
             match solver {
                 SolverKind::Sph => {
                     let _t = runner
                         .step_sph_n(&session.rt, state, gas, params, sph_params, steps)
-                        .map_err(|e| format!("GPU step_sph_n: {e}"))?;
+                        .map_err(|e| rt_err(format!("GPU step_sph_n: {e}")))?;
                 }
                 _ => {
                     let _t = runner
                         .step_lbvh_n(&session.rt, state, params, steps)
-                        .map_err(|e| format!("GPU step_lbvh_n: {e}"))?;
+                        .map_err(|e| rt_err(format!("GPU step_lbvh_n: {e}")))?;
                 }
             }
         } else if let Some(direct) = session.direct.as_mut() {
             let _energy = direct
                 .step_kdk_n(&session.rt, params, steps)
-                .map_err(|e| format!("GPU step_kdk_n: {e}"))?;
+                .map_err(|e| rt_err(format!("GPU step_kdk_n: {e}")))?;
             direct
                 .download_state(&session.rt, state)
-                .map_err(|e| format!("GPU download: {e}"))?;
+                .map_err(|e| rt_err(format!("GPU download: {e}")))?;
             state.time += f64::from(steps) * params.dt;
         }
-        compute_conservation(state).map_err(|e| format!("conservation failed: {e}"))
+        compute_conservation(state)
+            .map_err(|e| rt_err(format!("conservation failed: {e}")))
     }
 
-    fn ensure_volrt_renderer(&mut self) -> Result<(), String> {
+    fn ensure_volrt_renderer(&mut self) -> Result<(), AstroCliError> {
         if self.volrt_renderer.is_none() {
             let r = atome_astro_galaxy::gpu::GpuVolrtRenderer::new(&self.rt, &self.cache)
-                .map_err(|e| format!("VolRT init: {e}"))?;
+                .map_err(|e| rt_err(format!("VolRT init: {e}")))?;
             self.volrt_renderer = Some(r);
         }
         Ok(())
@@ -1096,8 +1120,10 @@ impl GpuVisualSession {
         _state: &GalaxyState,
         _params: &SimParams,
         _solver: SolverKind,
-    ) -> Result<Self, String> {
-        Err("--gpu requires compiling with `--features cuda`".into())
+    ) -> Result<Self, AstroCliError> {
+        Err(AstroCliError::GpuUnavailable(
+            "--gpu requires compiling with `--features cuda`".into(),
+        ))
     }
 
     fn advance_and_download(
@@ -1108,8 +1134,10 @@ impl GpuVisualSession {
         _sph_params: &SphParams,
         _solver: SolverKind,
         _steps: u32,
-    ) -> Result<ConservationReport, String> {
-        Err("--gpu requires compiling with `--features cuda`".into())
+    ) -> Result<ConservationReport, AstroCliError> {
+        Err(AstroCliError::GpuUnavailable(
+            "--gpu requires compiling with `--features cuda`".into(),
+        ))
     }
 }
 
@@ -1123,40 +1151,41 @@ fn run_gpu_parity_check(
     cpu_energy: f64,
     cpu_pos_sum: f64,
     cpu_ms: f64,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     use atome_astro_galaxy::gpu::GpuGalaxySolver;
     use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache};
 
-    let rt = CudaRuntime::try_init(0).map_err(|e| format!("CUDA init failed: {e}"))?;
+    let rt =
+        CudaRuntime::try_init(0).map_err(|e| rt_err(format!("CUDA init failed: {e}")))?;
     let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_cli");
-    let mut solver =
-        GpuGalaxySolver::new(&rt, &cache).map_err(|e| format!("solver init: {e}"))?;
-    let mut gpu_state =
-        generate_parity_cluster(n, seed).map_err(|e| format!("parity IC: {e}"))?;
+    let mut solver = GpuGalaxySolver::new(&rt, &cache)
+        .map_err(|e| rt_err(format!("solver init: {e}")))?;
+    let mut gpu_state = generate_parity_cluster(n, seed)
+        .map_err(|e| rt_err(format!("parity IC: {e}")))?;
 
     let t0 = Instant::now();
     solver
         .upload_state(&rt, &gpu_state)
-        .map_err(|e| format!("GPU upload: {e}"))?;
+        .map_err(|e| rt_err(format!("GPU upload: {e}")))?;
     solver
         .initialize_accel(&rt, params)
-        .map_err(|e| format!("GPU init accel: {e}"))?;
+        .map_err(|e| rt_err(format!("GPU init accel: {e}")))?;
     let gpu_energy = if steps > 0 {
         solver
             .step_kdk_n(&rt, params, steps)
-            .map_err(|e| format!("GPU step_kdk_n: {e}"))?
+            .map_err(|e| rt_err(format!("GPU step_kdk_n: {e}")))?
     } else {
-        let rep =
-            compute_conservation(&gpu_state).map_err(|e| format!("conservation: {e}"))?;
+        let rep = compute_conservation(&gpu_state)
+            .map_err(|e| rt_err(format!("conservation: {e}")))?;
         rep.total_energy
     };
     solver
         .download_state(&rt, &mut gpu_state)
-        .map_err(|e| format!("GPU download: {e}"))?;
+        .map_err(|e| rt_err(format!("GPU download: {e}")))?;
     let gpu_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
-    let gpu_pos_sum =
-        canonical_reduce_f64(&gpu_state.x).map_err(|e| format!("GPU pos reduce: {e}"))?;
+    let gpu_pos_sum = canonical_reduce_f64(&gpu_state.x)
+        .map_err(|e| rt_err(format!("GPU pos reduce: {e}")))?;
     let max_abs_diff = (gpu_energy - cpu_energy)
         .abs()
         .max((gpu_pos_sum - cpu_pos_sum).abs());
@@ -1175,9 +1204,9 @@ fn run_gpu_parity_check(
          gpu_ms={gpu_ms:.2} speedup={speedup:.2}x"
     ));
     if max_abs_diff > 1.0e-12 {
-        return Err(format!(
+        return Err(AstroCliError::GateFailed(format!(
             "GPU parity mismatch: max_abs_diff={max_abs_diff:.3e} > 1.0e-12"
-        ));
+        )));
     }
     Ok(())
 }
@@ -1192,12 +1221,14 @@ fn run_gpu_parity_check(
     _cpu_energy: f64,
     _cpu_pos_sum: f64,
     _cpu_ms: f64,
-) -> Result<(), String> {
-    Err("--gpu requires compiling with `--features cuda`".into())
+) -> Result<(), AstroCliError> {
+    Err(AstroCliError::GpuUnavailable(
+        "--gpu requires compiling with `--features cuda`".into(),
+    ))
 }
 
 /// Executes `--mode parity` and emits bit-exact energy and position digests.
-fn run_parity_mode(opts: &CliOptions) -> Result<(), String> {
+fn run_parity_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
     let n = opts.particles.unwrap_or(PARITY_DEFAULT_PARTICLES);
     let steps = opts.steps.unwrap_or(PARITY_DEFAULT_STEPS);
     let seed = opts.seed.unwrap_or(PARITY_DEFAULT_SEED);
@@ -1209,12 +1240,12 @@ fn run_parity_mode(opts: &CliOptions) -> Result<(), String> {
     };
 
     let t0 = Instant::now();
-    let mut state =
-        generate_parity_cluster(n, seed).map_err(|e| format!("parity IC failed: {e}"))?;
+    let mut state = generate_parity_cluster(n, seed)
+        .map_err(|e| rt_err(format!("parity IC failed: {e}")))?;
     let report = simulate_steps(&mut state, &params, SolverKind::Direct, steps)
-        .map_err(|e| format!("simulate_steps failed: {e}"))?;
-    let pos_sum =
-        canonical_reduce_f64(&state.x).map_err(|e| format!("pos reduce failed: {e}"))?;
+        .map_err(|e| rt_err(format!("simulate_steps failed: {e}")))?;
+    let pos_sum = canonical_reduce_f64(&state.x)
+        .map_err(|e| rt_err(format!("pos reduce failed: {e}")))?;
     let cpu_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
     out_line(&format!(
@@ -1242,9 +1273,9 @@ fn run_parity_mode(opts: &CliOptions) -> Result<(), String> {
 }
 
 /// Computes SHA-256 hex digest of an existing file (used by `--resume`).
-fn file_sha256_hex(path: &Path) -> Result<String, String> {
+fn file_sha256_hex(path: &Path) -> Result<String, AstroCliError> {
     let bytes = fs::read(path)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        .map_err(|e| rt_err(format!("failed to read '{}': {e}", path.display())))?;
     Ok(atome_astro_rt::ppm::sha256_hex(&bytes))
 }
 
@@ -1376,7 +1407,7 @@ fn step_visual_state(
     ctx: &VisualContext<'_>,
     gpu_session: &mut Option<GpuVisualSession>,
     delta_steps: u32,
-) -> Result<Option<ConservationReport>, String> {
+) -> Result<Option<ConservationReport>, AstroCliError> {
     if delta_steps == 0 {
         return Ok(None);
     }
@@ -1400,7 +1431,7 @@ fn step_visual_state(
             ctx.solver,
             delta_steps,
         )
-        .map_err(|e| format!("advance_steps failed: {e}"))?
+        .map_err(|e| rt_err(format!("advance_steps failed: {e}")))?
     };
     Ok(Some(rep))
 }
@@ -1409,19 +1440,19 @@ fn step_visual_state(
 fn prepare_volrt_inputs(
     state: &GalaxyState,
     gas: &mut GasState,
-) -> Result<atome_astro_galaxy::lbvh::FlatLbvH, String> {
+) -> Result<atome_astro_galaxy::lbvh::FlatLbvH, AstroCliError> {
     use atome_astro_galaxy::lbvh::FlatLbvH;
     use atome_astro_galaxy::sph::{build_h_by_particle, compute_sph_density_h};
 
     let mut tree =
-        FlatLbvH::build(state).map_err(|e| format!("LBVH build failed: {e}"))?;
+        FlatLbvH::build(state).map_err(|e| rt_err(format!("LBVH build failed: {e}")))?;
     if gas.is_empty() {
         *gas = init_gas_state(state);
     }
     let sph_p = SphParams::default();
     if gas.rho.iter().all(|&r| r <= 0.0) && !gas.is_empty() {
         compute_sph_density_h(state, gas, &tree, &sph_p)
-            .map_err(|e| format!("SPH density failed: {e}"))?;
+            .map_err(|e| rt_err(format!("SPH density failed: {e}")))?;
     }
     let mut h_by_p = Vec::new();
     build_h_by_particle(state.len(), gas, &mut h_by_p);
@@ -1465,7 +1496,7 @@ fn render_and_record_frame(
     frame_idx: u32,
     rep: &ConservationReport,
     entries: &mut Vec<ManifestEntry>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let opts = ctx.opts;
     let filename = if opts.frames == 1 {
         format!("{}.ppm", opts.mode.label())
@@ -1526,7 +1557,7 @@ fn render_and_record_frame(
             )?
         } else {
             render_galaxy_hubble_hdr(state, &cam, ctx.seed)
-                .map_err(|e| format!("render failed: {e}"))?
+                .map_err(|e| rt_err(format!("render failed: {e}")))?
         };
         if opts.layers.save_hdr {
             let hdr_stem = filename.strip_suffix(".ppm").unwrap_or(&filename);
@@ -1555,7 +1586,7 @@ fn render_and_record_frame(
             opts.tonemap,
             tele,
         )
-        .map_err(|e| format!("write PPM '{}' failed: {e}", path.display()))?;
+        .map_err(|e| rt_err(format!("write PPM '{}' failed: {e}", path.display())))?;
         let alt_s = if opts.layers.dual_tonemap {
             let a = write_hdr_ppm_p6_streaming_graded(
                 &alt_path,
@@ -1564,7 +1595,9 @@ fn render_and_record_frame(
                 alt_tm,
                 tele,
             )
-            .map_err(|e| format!("write PPM '{}' failed: {e}", alt_path.display()))?;
+            .map_err(|e| {
+                rt_err(format!("write PPM '{}' failed: {e}", alt_path.display()))
+            })?;
             out_line(&format!(
                 "ALT_TONEMAP file={alt_filename} mode={alt_tag} sha256={a}"
             ));
@@ -1625,24 +1658,24 @@ fn render_volrt_full_frame(
     agn: Option<&AgnParams>,
     lens: Option<&StrongLensParams>,
     gpu_session: &mut Option<GpuVisualSession>,
-) -> Result<HdrImage, String> {
+) -> Result<HdrImage, AstroCliError> {
     #[cfg(feature = "cuda")]
     if let Some(gpu) = gpu_session.as_mut() {
         gpu.ensure_volrt_renderer()?;
         let renderer = gpu
             .volrt_renderer
             .as_ref()
-            .ok_or_else(|| "missing VolRT renderer".to_string())?;
+            .ok_or_else(|| AstroCliError::Runtime("missing VolRT renderer".to_owned()))?;
         let (mut scene, dep_t) =
             atome_astro_galaxy::gpu::GpuVolrtScene::upload_and_deposit(
                 &gpu.rt, renderer, state, gas, tree, preset,
             )
-            .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
+            .map_err(|e| rt_err(format!("GPU VolRT deposit failed: {e}")))?;
         let (img, ren_ms) = scene
             .render_tile_styled(
                 &gpu.rt, renderer, state, gas, cam, 0, cam.height, seed, style, agn, lens,
             )
-            .map_err(|e| format!("GPU VolRT render failed: {e}"))?;
+            .map_err(|e| rt_err(format!("GPU VolRT render failed: {e}")))?;
         out_line(&format!(
             "VOLRT_GPU preset={preset:?} voxels={} deposit_ms={:.2} \
              majorant_ms={:.2} render_ms={ren_ms:.2}",
@@ -1653,9 +1686,9 @@ fn render_volrt_full_frame(
     let _ = gpu_session;
     let mut grid =
         atome_astro_galaxy::volrt::NestedVoxelGrid::with_preset(preset, [0.0; 3])
-            .map_err(|e| format!("VolRT grid alloc failed: {e}"))?;
+            .map_err(|e| rt_err(format!("VolRT grid alloc failed: {e}")))?;
     atome_astro_galaxy::volrt::deposit_particles_to_grid(state, gas, tree, &mut grid)
-        .map_err(|e| format!("VolRT deposit failed: {e}"))?;
+        .map_err(|e| rt_err(format!("VolRT deposit failed: {e}")))?;
     Ok(atome_astro_galaxy::volrt::render_volrt_tile_styled(
         &grid, state, gas, cam, 0, cam.height, seed, style, agn, lens,
     ))
@@ -1666,7 +1699,7 @@ fn render_volrt_full_frame(
     clippy::too_many_lines,
     reason = "visual simulation loop with optional GPU session and resume skip"
 )]
-fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
+fn run_visual_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
     let n = opts.particles.unwrap_or(VISUAL_DEFAULT_PARTICLES);
     let total_steps = opts.steps.unwrap_or_else(|| opts.mode.default_steps());
     let seed = opts.seed.unwrap_or(0xA70E_6A1A_0001_u64);
@@ -1685,8 +1718,12 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
         .out_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("export").join(opts.mode.label()));
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("create out_dir '{}' failed: {e}", out_dir.display()))?;
+    fs::create_dir_all(&out_dir).map_err(|e| {
+        rt_err(format!(
+            "create out_dir '{}' failed: {e}",
+            out_dir.display()
+        ))
+    })?;
 
     let t_start = Instant::now();
     let cfg = GalaxyIcConfig {
@@ -1700,22 +1737,23 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
         radio_loud: opts.radio_loud,
     };
     let mut state = generate_galaxy_opts(&cfg, &morph_opts)
-        .map_err(|e| format!("generate_galaxy failed: {e}"))?;
+        .map_err(|e| rt_err(format!("generate_galaxy failed: {e}")))?;
     let mut gas = init_gas_for_mode(&state, opts.mode);
     let mut gpu_session = if opts.exec.gpu {
         let sess = GpuVisualSession::new(&state, &params, solver)?;
         // Populate initial gravitational potential on host so dE/E telemetry is physical.
         if state.pot.iter().all(|&p| p == 0.0) {
-            let _ = initialize_accel(&mut state, &params, SolverKind::Lbvh);
+            initialize_accel(&mut state, &params, SolverKind::Lbvh)
+                .map_err(|e| rt_err(format!("init accel failed: {e}")))?;
         }
         Some(sess)
     } else {
         initialize_accel(&mut state, &params, solver)
-            .map_err(|e| format!("init accel failed: {e}"))?;
+            .map_err(|e| rt_err(format!("init accel failed: {e}")))?;
         None
     };
     let mut last_rep = compute_conservation(&state)
-        .map_err(|e| format!("initial conservation failed: {e}"))?;
+        .map_err(|e| rt_err(format!("initial conservation failed: {e}")))?;
     let ctx = VisualContext {
         opts,
         params,
@@ -1773,13 +1811,14 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), String> {
     }
 
     write_results_manifest(&ctx.out_dir.join("manifest.txt"), &entries)
-        .map_err(|e| format!("write manifest failed: {e}"))?;
+        .map_err(|e| rt_err(format!("write manifest failed: {e}")))?;
     let diag = compute_morphology_diagnostics(opts.mode.preset(), &state, &gas, None);
     out_line(&diag.summary_line());
-    let _ = fs::write(
+    fs::write(
         ctx.out_dir.join("morphology_diagnostics.json"),
         diag.to_json(),
-    );
+    )
+    .map_err(|e| AstroCliError::io("write morphology_diagnostics.json", e))?;
     let backend = if gpu_session.is_some() {
         "cuda"
     } else {
@@ -1871,30 +1910,24 @@ fn save_tile_checkpoint(
     path: &Path,
     hdr: &[u8; TILE_HEADER_BYTES],
     src_slice: &[[f32; 3]],
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(rt_err)?;
     }
     let tmp = path.with_extension("hdrf32.tmp");
-    let file = File::create(&tmp).map_err(|e| e.to_string())?;
+    let file = File::create(&tmp).map_err(rt_err)?;
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-    writer.write_all(hdr).map_err(|e| e.to_string())?;
+    writer.write_all(hdr).map_err(rt_err)?;
     for px in src_slice {
-        writer
-            .write_all(&px[0].to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(&px[1].to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(&px[2].to_le_bytes())
-            .map_err(|e| e.to_string())?;
+        writer.write_all(&px[0].to_le_bytes()).map_err(rt_err)?;
+        writer.write_all(&px[1].to_le_bytes()).map_err(rt_err)?;
+        writer.write_all(&px[2].to_le_bytes()).map_err(rt_err)?;
     }
-    writer.flush().map_err(|e| e.to_string())?;
+    writer.flush().map_err(rt_err)?;
     drop(writer);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    fs::rename(&tmp, path).map_err(rt_err)
 }
 
 /// Executes resumable tiled 18K IMAX Hubble rendering (`imax` or `merger-imax`).
@@ -1902,7 +1935,7 @@ fn save_tile_checkpoint(
     clippy::too_many_lines,
     reason = "sequential tile loop, resume checkpointing, bloom, preview, and manifest"
 )]
-fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
+fn run_imax_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
     let n = opts.particles.unwrap_or(65_536);
     let total_steps = opts.steps.unwrap_or_else(|| opts.mode.default_steps());
     let seed = opts.seed.unwrap_or(0xA70E_6A1A_0001_u64);
@@ -1921,8 +1954,12 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         .out_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("export").join(opts.mode.label()));
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("create out_dir '{}' failed: {e}", out_dir.display()))?;
+    fs::create_dir_all(&out_dir).map_err(|e| {
+        rt_err(format!(
+            "create out_dir '{}' failed: {e}",
+            out_dir.display()
+        ))
+    })?;
 
     let morph_opts = MorphologyOpts {
         ellipticity: opts.ellipticity,
@@ -1938,19 +1975,20 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         },
         &morph_opts,
     )
-    .map_err(|e| format!("generate_galaxy failed: {e}"))?;
+    .map_err(|e| rt_err(format!("generate_galaxy failed: {e}")))?;
     let mut gas = init_gas_for_mode(&state, opts.mode);
     let sph_params = sph_params_for_mode(opts.mode);
     let mut gpu_session = if opts.exec.gpu {
         let sess = GpuVisualSession::new(&state, &params, solver)?;
         // Populate initial gravitational potential on host so dE/E telemetry is physical.
         if state.pot.iter().all(|&p| p == 0.0) {
-            let _ = initialize_accel(&mut state, &params, SolverKind::Lbvh);
+            initialize_accel(&mut state, &params, SolverKind::Lbvh)
+                .map_err(|e| rt_err(format!("init accel failed: {e}")))?;
         }
         Some(sess)
     } else {
         initialize_accel(&mut state, &params, solver)
-            .map_err(|e| format!("init accel failed: {e}"))?;
+            .map_err(|e| rt_err(format!("init accel failed: {e}")))?;
         None
     };
     let rep = if let Some(gpu) = gpu_session.as_mut() {
@@ -1972,7 +2010,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
             solver,
             total_steps,
         )
-        .map_err(|e| format!("advance_steps failed: {e}"))?
+        .map_err(|e| rt_err(format!("advance_steps failed: {e}")))?
     };
 
     let cam = GalaxyCamera {
@@ -2003,9 +2041,9 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         let tree = prepare_volrt_inputs(&state, &mut gas)?;
         let mut g =
             atome_astro_galaxy::volrt::NestedVoxelGrid::with_preset(preset, [0.0; 3])
-                .map_err(|e| format!("VolRT grid alloc failed: {e}"))?;
+                .map_err(|e| rt_err(format!("VolRT grid alloc failed: {e}")))?;
         atome_astro_galaxy::volrt::deposit_particles_to_grid(&state, &gas, &tree, &mut g)
-            .map_err(|e| format!("VolRT deposit failed: {e}"))?;
+            .map_err(|e| rt_err(format!("VolRT deposit failed: {e}")))?;
         Some(g)
     } else {
         None
@@ -2016,14 +2054,13 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         let tree = prepare_volrt_inputs(&state, &mut gas)?;
         if let Some(gpu) = gpu_session.as_mut() {
             gpu.ensure_volrt_renderer()?;
-            let renderer = gpu
-                .volrt_renderer
-                .as_ref()
-                .ok_or_else(|| "missing VolRT renderer".to_string())?;
+            let renderer = gpu.volrt_renderer.as_ref().ok_or_else(|| {
+                AstroCliError::Runtime("missing VolRT renderer".to_owned())
+            })?;
             let (sc, dep_t) = atome_astro_galaxy::gpu::GpuVolrtScene::upload_and_deposit(
                 &gpu.rt, renderer, &state, &gas, &tree, preset,
             )
-            .map_err(|e| format!("GPU VolRT deposit failed: {e}"))?;
+            .map_err(|e| rt_err(format!("GPU VolRT deposit failed: {e}")))?;
             out_line(&format!(
                 "{label}_VOLRT_DEPOSIT preset={preset:?} voxels={} \
                  deposit_ms={:.2} majorant_ms={:.2}",
@@ -2093,16 +2130,16 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                         agn.as_ref(),
                         lens.as_ref(),
                     )
-                    .map_err(|e| format!("GPU VolRT tile failed: {e}"))?;
+                    .map_err(|e| rt_err(format!("GPU VolRT tile failed: {e}")))?;
                 im
             } else {
                 render_galaxy_hubble_tile(&state, &cam, seed, row_start, th)
-                    .map_err(|e| format!("render tile failed: {e}"))?
+                    .map_err(|e| rt_err(format!("render tile failed: {e}")))?
             }
             #[cfg(not(feature = "cuda"))]
             {
                 render_galaxy_hubble_tile(&state, &cam, seed, row_start, th)
-                    .map_err(|e| format!("render tile failed: {e}"))?
+                    .map_err(|e| rt_err(format!("render tile failed: {e}")))?
             }
         };
         if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
@@ -2157,7 +2194,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                 tm,
                 tele,
             )
-            .map_err(|e| format!("write {tag} PPM failed: {e}"))?;
+            .map_err(|e| rt_err(format!("write {tag} PPM failed: {e}")))?;
             out_line(&format!(
                 "{label}_TONEMAP mode={tag} file={tm_name} sha256={tm_sha}"
             ));
@@ -2180,7 +2217,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                     tm,
                     tele,
                 )
-                .map_err(|e| format!("write {tag} preview PPM failed: {e}"))?;
+                .map_err(|e| rt_err(format!("write {tag} preview PPM failed: {e}")))?;
                 out_line(&format!(
                     "{label}_PREVIEW mode={tag} dims={pw}x{ph} sha256={psha}"
                 ));
@@ -2204,7 +2241,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
             opts.tonemap,
             tele,
         )
-        .map_err(|e| format!("write PPM failed: {e}"))?;
+        .map_err(|e| rt_err(format!("write PPM failed: {e}")))?;
         out_line(&format!(
             "{label} dims={}x{} n={n} steps={total_steps} virial={:.3} \
              elapsed_s={:.2} red_bits=0x{red_bits:016x} sha256={sha}",
@@ -2232,7 +2269,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                 opts.tonemap,
                 tele,
             )
-            .map_err(|e| format!("write preview PPM failed: {e}"))?;
+            .map_err(|e| rt_err(format!("write preview PPM failed: {e}")))?;
             out_line(&format!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}"));
             entries.push(ManifestEntry {
                 filename: prev_name,
@@ -2254,7 +2291,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                 alt_tm,
                 tele,
             )
-            .map_err(|e| format!("write alt PPM failed: {e}"))?;
+            .map_err(|e| rt_err(format!("write alt PPM failed: {e}")))?;
             out_line(&format!(
                 "{label}_ALT_TONEMAP mode={alt_tag} file={alt_out_name} sha256={alt_sha}"
             ));
@@ -2277,7 +2314,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
                     alt_tm,
                     tele,
                 )
-                .map_err(|e| format!("write alt preview PPM failed: {e}"))?;
+                .map_err(|e| rt_err(format!("write alt preview PPM failed: {e}")))?;
                 out_line(&format!(
                     "{label}_ALT_PREVIEW mode={alt_tag} dims={pw}x{ph} sha256={psha}"
                 ));
@@ -2294,7 +2331,7 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         }
     }
     write_results_manifest(&out_dir.join("manifest.txt"), &entries)
-        .map_err(|e| format!("write manifest failed: {e}"))?;
+        .map_err(|e| rt_err(format!("write manifest failed: {e}")))?;
     let diag = compute_morphology_diagnostics(
         opts.mode.preset(),
         &state,
@@ -2302,12 +2339,13 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), String> {
         cpu_volrt_grid.as_ref(),
     );
     out_line(&diag.summary_line());
-    let _ = fs::write(out_dir.join("morphology_diagnostics.json"), diag.to_json());
+    fs::write(out_dir.join("morphology_diagnostics.json"), diag.to_json())
+        .map_err(|e| AstroCliError::io("write morphology_diagnostics.json", e))?;
     Ok(())
 }
 
 /// Runs deterministic LBVH + SPH CPU parity digests for `opgraph` comparison.
-fn run_lbvh_sph_parity() -> Result<(), String> {
+fn run_lbvh_sph_parity() -> Result<(), AstroCliError> {
     use atome_astro_galaxy::lbvh::{FlatLbvH, LbvhWorkspace};
     use atome_astro_galaxy::sph::{
         apply_sph_cool_sfr, build_h_by_particle, compute_sph_density_h,
@@ -2316,28 +2354,28 @@ fn run_lbvh_sph_parity() -> Result<(), String> {
     use atome_astro_galaxy::types::{GasState, ParticleKind, SphParams};
     let n = 64_usize;
     let mut state = generate_parity_cluster(n, 0x5048_2026)
-        .map_err(|e| format!("parity cluster failed: {e}"))?;
+        .map_err(|e| rt_err(format!("parity cluster failed: {e}")))?;
     state.kind.fill(ParticleKind::GasNebula);
     let mut ws = LbvhWorkspace::new();
     let mut tree = FlatLbvH::default();
     tree.rebuild_into(&state, &mut ws)
-        .map_err(|e| format!("LBVH build failed: {e}"))?;
+        .map_err(|e| rt_err(format!("LBVH build failed: {e}")))?;
     tree.compute_accel(&mut state, 1.0, 0.01, 0.5);
     let tree_ax_sum = canonical_reduce_f64(&state.ax)
-        .map_err(|e| format!("reduce tree ax failed: {e}"))?;
+        .map_err(|e| rt_err(format!("reduce tree ax failed: {e}")))?;
     let compact_q = atome_astro_galaxy::lbvh::CompactQuadLbvh::from_flat_lbvh(&tree);
     let compact_p = atome_astro_galaxy::lbvh::CompactParticlesF32::from_state(&state);
     let (qax, _qay, _qaz, _qpot, _qopen) =
         compact_q.eval_gravity_quad_f32(&compact_p, 1.0, 0.01, 0.65);
     let tree_quad_ax_sum = canonical_reduce_f64(&qax)
-        .map_err(|e| format!("reduce tree quad ax failed: {e}"))?;
+        .map_err(|e| rt_err(format!("reduce tree quad ax failed: {e}")))?;
 
     let mut gas = GasState::zeros(n);
     gas.u_int.fill(0.1);
     gas.rebuild_index_maps(&state);
     let sph_p = SphParams::default();
     compute_sph_density_h(&state, &mut gas, &tree, &sph_p)
-        .map_err(|e| format!("SPH density failed: {e}"))?;
+        .map_err(|e| rt_err(format!("SPH density failed: {e}")))?;
     let mut h_by_p = Vec::new();
     build_h_by_particle(n, &gas, &mut h_by_p);
     tree.propagate_max_h_smooth(&h_by_p);
@@ -2348,20 +2386,20 @@ fn run_lbvh_sph_parity() -> Result<(), String> {
     compute_sph_hydro_forces(
         &state, &gas, &tree, &sph_p, &mut ax_h, &mut ay_h, &mut az_h, &mut du,
     )
-    .map_err(|e| format!("SPH forces failed: {e}"))?;
-    let rho_sum =
-        canonical_reduce_f64(&gas.rho).map_err(|e| format!("reduce rho failed: {e}"))?;
+    .map_err(|e| rt_err(format!("SPH forces failed: {e}")))?;
+    let rho_sum = canonical_reduce_f64(&gas.rho)
+        .map_err(|e| rt_err(format!("reduce rho failed: {e}")))?;
     let h_sum = canonical_reduce_f64(&gas.h_smooth)
-        .map_err(|e| format!("reduce h failed: {e}"))?;
-    let fx_sum =
-        canonical_reduce_f64(&ax_h).map_err(|e| format!("reduce ax_h failed: {e}"))?;
-    let du_sum =
-        canonical_reduce_f64(&du).map_err(|e| format!("reduce du failed: {e}"))?;
+        .map_err(|e| rt_err(format!("reduce h failed: {e}")))?;
+    let fx_sum = canonical_reduce_f64(&ax_h)
+        .map_err(|e| rt_err(format!("reduce ax_h failed: {e}")))?;
+    let du_sum = canonical_reduce_f64(&du)
+        .map_err(|e| rt_err(format!("reduce du failed: {e}")))?;
     gas.du_dt = du;
     apply_sph_cool_sfr(&mut gas, &sph_p, 0.01)
-        .map_err(|e| format!("SPH cool failed: {e}"))?;
-    let u_sum =
-        canonical_reduce_f64(&gas.u_int).map_err(|e| format!("reduce u failed: {e}"))?;
+        .map_err(|e| rt_err(format!("SPH cool failed: {e}")))?;
+    let u_sum = canonical_reduce_f64(&gas.u_int)
+        .map_err(|e| rt_err(format!("reduce u failed: {e}")))?;
     out_line(&format!(
         "GALAXY_TREE_CPU_AX_BITS=0x{:016x}",
         tree_ax_sum.to_bits()
@@ -2388,13 +2426,13 @@ fn run_lbvh_sph_parity() -> Result<(), String> {
 }
 
 /// Runs deterministic Karras (2012) LBVH build CPU parity digests.
-fn run_lbvh_build_parity() -> Result<(), String> {
+fn run_lbvh_build_parity() -> Result<(), AstroCliError> {
     use atome_astro_galaxy::lbvh::{
         FlatLbvH, build_karras_aabbs_cpu, build_karras_topology_cpu, morton_codes_cpu,
     };
     let n = 64_usize;
     let state = generate_parity_cluster(n, PARITY_DEFAULT_SEED)
-        .map_err(|e| format!("parity cluster failed: {e}"))?;
+        .map_err(|e| rt_err(format!("parity cluster failed: {e}")))?;
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut min_z = f64::INFINITY;
@@ -2423,9 +2461,9 @@ fn run_lbvh_build_parity() -> Result<(), String> {
     }
 
     let ref_tree =
-        FlatLbvH::build(&state).map_err(|e| format!("LBVH build failed: {e}"))?;
+        FlatLbvH::build(&state).map_err(|e| rt_err(format!("LBVH build failed: {e}")))?;
     let (left, right) = build_karras_topology_cpu(&ref_tree.sorted_codes)
-        .map_err(|e| format!("Karras topology failed: {e}"))?;
+        .map_err(|e| rt_err(format!("Karras topology failed: {e}")))?;
     let mut topo_hash = 0_u64;
     for (i, (&l, &r)) in left.iter().zip(&right).enumerate() {
         let iw = u64::try_from(i).unwrap_or(0).wrapping_add(1);
@@ -2435,15 +2473,15 @@ fn run_lbvh_build_parity() -> Result<(), String> {
     }
 
     let data = build_karras_aabbs_cpu(&state, &ref_tree.sorted_indices, &left, &right)
-        .map_err(|e| format!("Karras AABBs failed: {e}"))?;
+        .map_err(|e| rt_err(format!("Karras AABBs failed: {e}")))?;
     let aabb_sum = canonical_reduce_f64(&data.aabb_min_x)
-        .map_err(|e| format!("reduce min_x failed: {e}"))?
+        .map_err(|e| rt_err(format!("reduce min_x failed: {e}")))?
         + canonical_reduce_f64(&data.aabb_max_z)
-            .map_err(|e| format!("reduce max_z failed: {e}"))?;
+            .map_err(|e| rt_err(format!("reduce max_z failed: {e}")))?;
     let com_sum = canonical_reduce_f64(&data.com_x)
-        .map_err(|e| format!("reduce com_x failed: {e}"))?
+        .map_err(|e| rt_err(format!("reduce com_x failed: {e}")))?
         + canonical_reduce_f64(&data.node_mass)
-            .map_err(|e| format!("reduce mass failed: {e}"))?;
+            .map_err(|e| rt_err(format!("reduce mass failed: {e}")))?;
 
     out_line(&format!(
         "GALAXY_LBVH_BUILD_CPU_MORTON_BITS=0x{morton_hash:016x}"
@@ -2467,7 +2505,7 @@ fn run_lbvh_build_parity() -> Result<(), String> {
     clippy::too_many_lines,
     reason = "computes deposit, majorant, Woodcock, and nested VolRT parity digests"
 )]
-fn run_volrt_parity() -> Result<(), String> {
+fn run_volrt_parity() -> Result<(), AstroCliError> {
     use atome_astro_galaxy::lbvh::FlatLbvH;
     use atome_astro_galaxy::sph::{build_h_by_particle, compute_sph_density_h};
     use atome_astro_galaxy::types::{GasState, ParticleKind, SphParams};
@@ -2477,7 +2515,7 @@ fn run_volrt_parity() -> Result<(), String> {
     use atome_mc_kernel::rng::SplitMix64;
     let n = 64_usize;
     let mut state = generate_parity_cluster(n, 0x564F_4C52)
-        .map_err(|e| format!("parity cluster failed: {e}"))?;
+        .map_err(|e| rt_err(format!("parity cluster failed: {e}")))?;
     for (i, k) in state.kind.iter_mut().enumerate() {
         *k = if i % 4 == 0 {
             ParticleKind::GasNebula
@@ -2488,7 +2526,7 @@ fn run_volrt_parity() -> Result<(), String> {
         };
     }
     let mut tree =
-        FlatLbvH::build(&state).map_err(|e| format!("LBVH build failed: {e}"))?;
+        FlatLbvH::build(&state).map_err(|e| rt_err(format!("LBVH build failed: {e}")))?;
     let mut gas_tmp = GasState::default();
     gas_tmp.rebuild_index_maps(&state);
     let ng = gas_tmp.gas_indices.len();
@@ -2498,23 +2536,23 @@ fn run_volrt_parity() -> Result<(), String> {
     gas.gas_indices = gas_tmp.gas_indices;
     gas.particle_to_gas = gas_tmp.particle_to_gas;
     compute_sph_density_h(&state, &mut gas, &tree, &SphParams::default())
-        .map_err(|e| format!("SPH density failed: {e}"))?;
+        .map_err(|e| rt_err(format!("SPH density failed: {e}")))?;
     let mut h_by_p = Vec::new();
     build_h_by_particle(n, &gas, &mut h_by_p);
     tree.propagate_max_h_smooth(&h_by_p);
     let mut grid = VoxelGrid::zeros([8, 8, 8], [0.0; 3], [6.0; 3])
-        .map_err(|e| format!("grid alloc failed: {e}"))?;
+        .map_err(|e| rt_err(format!("grid alloc failed: {e}")))?;
     deposit_to_single_grid(&state, &gas, &gas.particle_to_gas, &tree, &mut grid);
     compute_voxel_majorants(&mut grid);
 
     let kappa_f64: Vec<f64> = grid.kappa_dust.iter().map(|&v| f64::from(v)).collect();
     let jr_f64: Vec<f64> = grid.j_emit_r.iter().map(|&v| f64::from(v)).collect();
     let k_sum = canonical_reduce_f64(&kappa_f64)
-        .map_err(|e| format!("reduce kappa failed: {e}"))?;
-    let jr_sum =
-        canonical_reduce_f64(&jr_f64).map_err(|e| format!("reduce jr failed: {e}"))?;
+        .map_err(|e| rt_err(format!("reduce kappa failed: {e}")))?;
+    let jr_sum = canonical_reduce_f64(&jr_f64)
+        .map_err(|e| rt_err(format!("reduce jr failed: {e}")))?;
     let sm_sum = canonical_reduce_f64(&grid.block_sigma_max)
-        .map_err(|e| format!("reduce sigma failed: {e}"))?;
+        .map_err(|e| rt_err(format!("reduce sigma failed: {e}")))?;
     let mut rng = SplitMix64::from_state(0x1234_5678_9ABC_DEF0);
     let tr = woodcock_track_grid(
         &grid,
@@ -2524,7 +2562,7 @@ fn run_volrt_parity() -> Result<(), String> {
         &mut rng,
         false,
     )
-    .map_err(|e| format!("track failed: {e}"))?;
+    .map_err(|e| rt_err(format!("track failed: {e}")))?;
 
     let nested = atome_astro_galaxy::volrt::NestedVoxelGrid {
         inner: grid.clone(),
@@ -2632,7 +2670,7 @@ struct GalBenchRow {
     clippy::too_many_lines,
     reason = "runs deterministic galaxy CPU/GPU benchmark suite and emits CSV/JSON"
 )]
-fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
+fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
     use atome_astro_galaxy::lbvh::{
         FlatLbvH, LbvhWorkspace, build_karras_aabbs_cpu, build_karras_topology_cpu,
         morton_codes_cpu,
@@ -2671,13 +2709,13 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         rows.push(r);
     };
 
-    let make_spiral = |n: usize| -> Result<GalaxyState, String> {
+    let make_spiral = |n: usize| -> Result<GalaxyState, AstroCliError> {
         generate_galaxy(&GalaxyIcConfig {
             preset: GalaxyPreset::GrandDesignSpiral,
             n_particles: n,
             seed,
         })
-        .map_err(|e| format!("bench IC failed: {e}"))
+        .map_err(|e| rt_err(format!("bench IC failed: {e}")))
     };
 
     // 1. Direct O(N^2) CPU (N=2048).
@@ -2685,11 +2723,10 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         let n = 2_048_usize;
         let steps = 3_u32;
         let mut s = make_spiral(n)?;
-        initialize_accel(&mut s, &params, SolverKind::Direct)
-            .map_err(|e| e.to_string())?;
+        initialize_accel(&mut s, &params, SolverKind::Direct).map_err(rt_err)?;
         let t0 = Instant::now();
-        let _ = simulate_steps(&mut s, &params, SolverKind::Direct, steps)
-            .map_err(|e| e.to_string())?;
+        let _ =
+            simulate_steps(&mut s, &params, SolverKind::Direct, steps).map_err(rt_err)?;
         let w = t0.elapsed().as_secs_f64() * 1_000.0;
         let mps = w / f64::from(steps);
         record(
@@ -2724,7 +2761,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         let t_all = Instant::now();
         for _ in 0..steps {
             let tb = Instant::now();
-            tree.rebuild_into(&s, &mut ws).map_err(|e| e.to_string())?;
+            tree.rebuild_into(&s, &mut ws).map_err(rt_err)?;
             lb_ms += tb.elapsed().as_secs_f64() * 1_000.0;
             let tg = Instant::now();
             tree.compute_accel(&mut s, params.g_const, eps2, params.theta);
@@ -2806,7 +2843,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
                 true,
                 true,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         }
         let w = t0.elapsed().as_secs_f64() * 1_000.0;
         let mps = w / f64::from(steps);
@@ -2834,7 +2871,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
     {
         let n = 4_096_usize;
         let s = make_spiral(n)?;
-        let ref_tree = FlatLbvH::build(&s).map_err(|e| e.to_string())?;
+        let ref_tree = FlatLbvH::build(&s).map_err(rt_err)?;
         let t0 = Instant::now();
         let _codes = morton_codes_cpu(
             &s.x,
@@ -2847,10 +2884,9 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             ],
             f64::from(MORTON_MAX_COORD) / 100.0,
         );
-        let (l, r) = build_karras_topology_cpu(&ref_tree.sorted_codes)
-            .map_err(|e| e.to_string())?;
+        let (l, r) = build_karras_topology_cpu(&ref_tree.sorted_codes).map_err(rt_err)?;
         let _ = build_karras_aabbs_cpu(&s, &ref_tree.sorted_indices, &l, &r)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let w = t0.elapsed().as_secs_f64() * 1_000.0;
         record(
             &mut rows,
@@ -2878,15 +2914,15 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         let n = 2_048_usize;
         let s = make_spiral(n)?;
         let mut g = init_gas_state(&s);
-        let mut tree = FlatLbvH::build(&s).map_err(|e| e.to_string())?;
-        compute_sph_density_h(&s, &mut g, &tree, &sph_p).map_err(|e| e.to_string())?;
+        let mut tree = FlatLbvH::build(&s).map_err(rt_err)?;
+        compute_sph_density_h(&s, &mut g, &tree, &sph_p).map_err(rt_err)?;
         let mut h_by_p = Vec::new();
         build_h_by_particle(n, &g, &mut h_by_p);
         tree.propagate_max_h_smooth(&h_by_p);
         let mut grid = NestedVoxelGrid::with_preset(VolRtGridPreset::Tiny, [0.0; 3])
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let td = Instant::now();
-        deposit_particles_to_grid(&s, &g, &tree, &mut grid).map_err(|e| e.to_string())?;
+        deposit_particles_to_grid(&s, &g, &tree, &mut grid).map_err(rt_err)?;
         let dep_ms = td.elapsed().as_secs_f64() * 1_000.0;
         let cam = GalaxyCamera {
             width: 320,
@@ -2941,7 +2977,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             hii_scale: 1.0,
         };
         let t0 = Instant::now();
-        let _ = render_galaxy_hubble_hdr(&s, &cam, seed).map_err(|e| e.to_string())?;
+        let _ = render_galaxy_hubble_hdr(&s, &cam, seed).map_err(rt_err)?;
         let w = t0.elapsed().as_secs_f64() * 1_000.0;
         record(
             &mut rows,
@@ -2963,28 +2999,31 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         );
     }
 
+    #[cfg(not(feature = "cuda"))]
+    if opts.exec.gpu {
+        return Err(AstroCliError::GpuUnavailable(
+            "--gpu requires rebuilding atome-galaxy with --features cuda".into(),
+        ));
+    }
+
     #[cfg(feature = "cuda")]
     if opts.exec.gpu {
         use atome_astro_galaxy::gpu::{
             GpuGalaxySolver, GpuTreeSphRunner, GpuVolrtRenderer, GpuVolrtScene,
         };
         use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache};
-        let rt = CudaRuntime::try_init(0).map_err(|e| e.to_string())?;
+        let rt = CudaRuntime::try_init(0).map_err(rt_err)?;
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_bench");
 
         // GPU Direct O(N^2) (N=2048 & N=16384).
-        let mut dsolver = GpuGalaxySolver::new(&rt, &cache).map_err(|e| e.to_string())?;
+        let mut dsolver = GpuGalaxySolver::new(&rt, &cache).map_err(rt_err)?;
         for &n in &[2_048_usize, 16_384_usize] {
             let steps = 5_u32;
             let s = make_spiral(n)?;
-            dsolver.upload_state(&rt, &s).map_err(|e| e.to_string())?;
-            dsolver
-                .initialize_accel(&rt, &params)
-                .map_err(|e| e.to_string())?;
+            dsolver.upload_state(&rt, &s).map_err(rt_err)?;
+            dsolver.initialize_accel(&rt, &params).map_err(rt_err)?;
             let t0 = Instant::now();
-            let _ = dsolver
-                .step_kdk_n(&rt, &params, steps)
-                .map_err(|e| e.to_string())?;
+            let _ = dsolver.step_kdk_n(&rt, &params, steps).map_err(rt_err)?;
             let w = t0.elapsed().as_secs_f64() * 1_000.0;
             let mps = w / f64::from(steps);
             record(
@@ -3008,13 +3047,13 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         }
 
         // GPU LBVH & Coupled SPH (per-phase!).
-        let mut runner = GpuTreeSphRunner::new(&rt, &cache).map_err(|e| e.to_string())?;
+        let mut runner = GpuTreeSphRunner::new(&rt, &cache).map_err(rt_err)?;
         for &n in &[4_096_usize, 16_384_usize, 65_536_usize] {
             let steps = 5_u32;
             let mut s = make_spiral(n)?;
             let tim = runner
                 .step_lbvh_n_timed(&rt, &mut s, &params, steps, true)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             let st = f64::from(steps);
             record(
                 &mut rows,
@@ -3051,7 +3090,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             let mut s = make_spiral(n)?;
             let tim = runner
                 .step_lbvh_quad_f32_n_timed(&rt, &mut s, &quad_params, steps, true)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             let st = f64::from(steps);
             record(
                 &mut rows,
@@ -3078,7 +3117,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             let mut g = init_gas_state(&s);
             let tim = runner
                 .step_sph_n_timed(&rt, &mut s, &mut g, &params, &sph_p, steps, true)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             let st = f64::from(steps);
             record(
                 &mut rows,
@@ -3101,7 +3140,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         }
 
         // GPU 3D VolRT (Standard & High @ 1920x1080, N=16384).
-        let vren = GpuVolrtRenderer::new(&rt, &cache).map_err(|e| e.to_string())?;
+        let vren = GpuVolrtRenderer::new(&rt, &cache).map_err(rt_err)?;
         let n_v = 16_384_usize;
         let s = make_spiral(n_v)?;
         let mut g = init_gas_state(&s);
@@ -3124,11 +3163,11 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
         ] {
             let (mut sc, dep) =
                 GpuVolrtScene::upload_and_deposit(&rt, &vren, &s, &g, &tree, preset)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(rt_err)?;
             if preset == VolRtGridPreset::Standard {
                 let (_ri, _rt, raw_ms) = sc
                     .render_tile_raw(&rt, &vren, &cam_v, 0, cam_v.height, seed)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(rt_err)?;
                 record(
                     &mut rows,
                     GalBenchRow {
@@ -3151,7 +3190,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             }
             let (_im, ren_ms) = sc
                 .render_tile(&rt, &vren, &s, &g, &cam_v, 0, cam_v.height, seed)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             record(
                 &mut rows,
                 GalBenchRow {
@@ -3176,7 +3215,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
 
     if let Some(dir) = &opts.out_dir {
         use std::fmt::Write as _;
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(rt_err)?;
         let mut csv = String::from(
             "name,backend,particles,steps,wall_ms,ms_per_step,lbvh_ms,grav_ms,\
              dens_ms,force_ms,cool_ms,throughput,unit\n",
@@ -3224,8 +3263,8 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), String> {
             );
         }
         json.push_str("]\n");
-        fs::write(dir.join("bench_galaxy.csv"), csv).map_err(|e| e.to_string())?;
-        fs::write(dir.join("bench_galaxy.json"), json).map_err(|e| e.to_string())?;
+        fs::write(dir.join("bench_galaxy.csv"), csv).map_err(rt_err)?;
+        fs::write(dir.join("bench_galaxy.json"), json).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -3261,13 +3300,13 @@ fn parse_hdrf32_header(
     clippy::too_many_lines,
     reason = "loads single .hdrf32 or assembles tile directory strips"
 )]
-fn load_hdr_any(path: &Path) -> Result<(HdrImage, String, u64), String> {
+fn load_hdr_any(path: &Path) -> Result<(HdrImage, String, u64), AstroCliError> {
     if path.is_dir() {
         let mut tiles = Vec::new();
         let rd = fs::read_dir(path)
-            .map_err(|e| format!("read_dir '{}' failed: {e}", path.display()))?;
+            .map_err(|e| rt_err(format!("read_dir '{}' failed: {e}", path.display())))?;
         for entry in rd {
-            let entry = entry.map_err(|e| e.to_string())?;
+            let entry = entry.map_err(rt_err)?;
             let p = entry.path();
             if p.extension().and_then(|s| s.to_str()) == Some("hdrf32") {
                 tiles.push(p);
@@ -3275,45 +3314,51 @@ fn load_hdr_any(path: &Path) -> Result<(HdrImage, String, u64), String> {
         }
         tiles.sort();
         if tiles.is_empty() {
-            return Err(format!("no .hdrf32 tiles found in '{}'", path.display()));
+            return Err(AstroCliError::Runtime(format!(
+                "no .hdrf32 tiles found in '{}'",
+                path.display()
+            )));
         }
         let mut img_opt: Option<HdrImage> = None;
         let mut seed_out = 0_u64;
         for tp in &tiles {
             let file = File::open(tp)
-                .map_err(|e| format!("open '{}' failed: {e}", tp.display()))?;
-            let meta_len = file.metadata().map_err(|e| e.to_string())?.len();
+                .map_err(|e| rt_err(format!("open '{}' failed: {e}", tp.display())))?;
+            let meta_len = file.metadata().map_err(rt_err)?.len();
             let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
             let mut hdr = [0_u8; TILE_HEADER_BYTES];
-            reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
-            let (w, h, y0, th, seed) = parse_hdrf32_header(&hdr)
-                .ok_or_else(|| format!("invalid hdrf32 header in '{}'", tp.display()))?;
+            reader.read_exact(&mut hdr).map_err(rt_err)?;
+            let (w, h, y0, th, seed) = parse_hdrf32_header(&hdr).ok_or_else(|| {
+                rt_err(format!("invalid hdrf32 header in '{}'", tp.display()))
+            })?;
             let expected = u64::try_from(
                 TILE_HEADER_BYTES + w.saturating_mul(th).saturating_mul(12),
             )
             .unwrap_or(0);
             if meta_len != expected {
-                return Err(format!(
+                return Err(AstroCliError::GateFailed(format!(
                     "size mismatch in '{}': got {meta_len}, expected {expected}",
                     tp.display()
-                ));
+                )));
             }
             let img = img_opt.get_or_insert_with(|| {
                 seed_out = seed;
                 HdrImage::zeros(w, h)
             });
             if img.width != w || img.height != h {
-                return Err(format!("dimension mismatch in '{}'", tp.display()));
+                return Err(AstroCliError::GateFailed(format!(
+                    "dimension mismatch in '{}'",
+                    tp.display()
+                )));
             }
             let px0 = y0.saturating_mul(w);
             let px1 = y0.saturating_add(th).saturating_mul(w);
-            let dst = img
-                .rgb_f32
-                .get_mut(px0..px1)
-                .ok_or_else(|| "tile row range out of bounds".to_owned())?;
+            let dst = img.rgb_f32.get_mut(px0..px1).ok_or_else(|| {
+                AstroCliError::Runtime("tile row range out of bounds".to_owned())
+            })?;
             let mut buf = [0_u8; 12];
             for px in dst.iter_mut() {
-                reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                reader.read_exact(&mut buf).map_err(rt_err)?;
                 *px = [
                     f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
                     f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
@@ -3332,31 +3377,33 @@ fn load_hdr_any(path: &Path) -> Result<(HdrImage, String, u64), String> {
             })
             .unwrap_or("regrade")
             .to_owned();
-        let img = img_opt.ok_or_else(|| "no valid tiles loaded".to_owned())?;
+        let img = img_opt
+            .ok_or_else(|| AstroCliError::Runtime("no valid tiles loaded".to_owned()))?;
         return Ok((img, stem, seed_out));
     }
 
-    let file =
-        File::open(path).map_err(|e| format!("open '{}' failed: {e}", path.display()))?;
-    let meta_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let file = File::open(path)
+        .map_err(|e| rt_err(format!("open '{}' failed: {e}", path.display())))?;
+    let meta_len = file.metadata().map_err(rt_err)?.len();
     let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
     let mut hdr = [0_u8; TILE_HEADER_BYTES];
-    reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
-    let (w, _h, _y0, th, seed) = parse_hdrf32_header(&hdr)
-        .ok_or_else(|| format!("invalid hdrf32 header in '{}'", path.display()))?;
+    reader.read_exact(&mut hdr).map_err(rt_err)?;
+    let (w, _h, _y0, th, seed) = parse_hdrf32_header(&hdr).ok_or_else(|| {
+        rt_err(format!("invalid hdrf32 header in '{}'", path.display()))
+    })?;
     let expected =
         u64::try_from(TILE_HEADER_BYTES + w.saturating_mul(th).saturating_mul(12))
             .unwrap_or(0);
     if meta_len != expected {
-        return Err(format!(
+        return Err(AstroCliError::GateFailed(format!(
             "size mismatch in '{}': got {meta_len}, expected {expected}",
             path.display()
-        ));
+        )));
     }
     let mut img = HdrImage::zeros(w, th);
     let mut buf = [0_u8; 12];
     for px in &mut img.rgb_f32 {
-        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut buf).map_err(rt_err)?;
         *px = [
             f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
@@ -3373,11 +3420,10 @@ fn load_hdr_any(path: &Path) -> Result<(HdrImage, String, u64), String> {
 
 /// Regrades a saved `.hdrf32` file or 18K `tiles/` folder into one or all
 /// tone-mapping looks (`asinh`, `aces`, `jwst`, `bw`, `orange`) in seconds.
-fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
-    let in_path = opts
-        .in_hdr
-        .as_deref()
-        .ok_or_else(|| "--mode regrade requires --in-hdr".to_owned())?;
+fn run_regrade_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
+    let in_path = opts.in_hdr.as_deref().ok_or_else(|| {
+        AstroCliError::Usage("--mode regrade requires --in-hdr".to_owned())
+    })?;
     let t0 = Instant::now();
     let (mut img, stem, seed) = load_hdr_any(in_path)?;
     if (opts.exposure - 1.0).abs() > 1.0e-12 {
@@ -3398,8 +3444,12 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
     });
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("create out_dir '{}' failed: {e}", out_dir.display()))?;
+    fs::create_dir_all(&out_dir).map_err(|e| {
+        rt_err(format!(
+            "create out_dir '{}' failed: {e}",
+            out_dir.display()
+        ))
+    })?;
     let bloom = if opts.layers.bloom {
         DEFAULT_BLOOM_STRENGTH
     } else {
@@ -3421,7 +3471,7 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
         let tag = tonemap_tag(tm);
         let name = format!("{stem}_{tag}.ppm");
         let sha = write_hdr_ppm_p6_streaming_mode(&out_dir.join(&name), &img, bloom, tm)
-            .map_err(|e| format!("write '{name}' failed: {e}"))?;
+            .map_err(|e| rt_err(format!("write '{name}' failed: {e}")))?;
         out_line(&format!(
             "REGRADE mode={tag} file={name} dims={}x{} sha256={sha}",
             img.width, img.height
@@ -3444,7 +3494,7 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
                 4_096,
                 tm,
             )
-            .map_err(|e| format!("write preview '{prev}' failed: {e}"))?;
+            .map_err(|e| rt_err(format!("write preview '{prev}' failed: {e}")))?;
             out_line(&format!(
                 "REGRADE_PREVIEW mode={tag} file={prev} dims={pw}x{ph} sha256={psha}"
             ));
@@ -3460,7 +3510,7 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
         }
     }
     write_results_manifest(&out_dir.join("manifest_regrade.txt"), &entries)
-        .map_err(|e| format!("write manifest failed: {e}"))?;
+        .map_err(|e| rt_err(format!("write manifest failed: {e}")))?;
     out_line(&format!(
         "done mode=regrade dims={}x{} sharpen={:.2} elapsed_s={:.2} out={}",
         img.width,
@@ -3473,7 +3523,7 @@ fn run_regrade_mode(opts: &CliOptions) -> Result<(), String> {
 }
 
 /// Runs periodic-box 3D Sod (< 2.5%) and Sedov-Taylor (< 3%) hydro gates.
-fn run_hydro_validate_mode(opts: &CliOptions) -> Result<(), String> {
+fn run_hydro_validate_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
     use atome_astro_galaxy::periodic_hydro::{
         run_periodic_sedov_3d_gate, run_periodic_sod_3d_gate,
     };
@@ -3501,7 +3551,7 @@ fn run_hydro_validate_mode(opts: &CliOptions) -> Result<(), String> {
         if sedov.passed { "PASS" } else { "FAIL" }
     ));
     if let Some(dir) = &opts.out_dir {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(rt_err)?;
         let json = format!(
             "{{\n  \"sod\": {{\"n\":{},\"steps\":{},\"t\":{:.5},\"l1_rho\":{:.6},\
              \"l1_p\":{:.6},\"passed\":{}}},\n  \
@@ -3523,10 +3573,12 @@ fn run_hydro_validate_mode(opts: &CliOptions) -> Result<(), String> {
             sedov.rel_energy_err,
             sedov.passed,
         );
-        fs::write(dir.join("hydro_validation.json"), json).map_err(|e| e.to_string())?;
+        fs::write(dir.join("hydro_validation.json"), json).map_err(rt_err)?;
     }
     if !sod.passed || !sedov.passed {
-        return Err("periodic hydro validation gate failed".into());
+        return Err(AstroCliError::GateFailed(
+            "periodic hydro validation gate failed".into(),
+        ));
     }
     Ok(())
 }
@@ -3536,10 +3588,9 @@ fn run_hydro_validate_mode(opts: &CliOptions) -> Result<(), String> {
     clippy::too_many_lines,
     reason = "prints and writes CSV tables for all 4 galaxy quantitative oracles"
 )]
-fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
+fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
     use std::fmt::Write as _;
-    let rep =
-        atome_astro_galaxy::oracles::run_galaxy_oracles().map_err(|e| e.to_string())?;
+    let rep = atome_astro_galaxy::oracles::run_galaxy_oracles().map_err(rt_err)?;
     for s in &rep.sod {
         out_line(&format!(
             "ORACLE_SOD m={} txr={} n={} l1_rho={:.5} l2_rho={:.5} \
@@ -3611,7 +3662,7 @@ fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
         if rep.passed { "PASS" } else { "FAIL" }
     ));
     if let Some(dir) = &opts.out_dir {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(rt_err)?;
         let mut sod_csv = String::from(
             "m_side,tiles_x_r,n_particles,steps,t_end,l1_rho,l2_rho,\
              l1_pressure,l2_pressure,l1_vel,passed\n",
@@ -3633,8 +3684,7 @@ fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
                 s.passed
             );
         }
-        fs::write(dir.join("oracle_sod_convergence.csv"), sod_csv)
-            .map_err(|e| e.to_string())?;
+        fs::write(dir.join("oracle_sod_convergence.csv"), sod_csv).map_err(rt_err)?;
 
         let mut sed_csv = String::from(
             "n_side,n_particles,r1_meas,r1_exact,r2_meas,r2_exact,exponent,\
@@ -3658,8 +3708,7 @@ fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
                 s.passed
             );
         }
-        fs::write(dir.join("oracle_sedov_convergence.csv"), sed_csv)
-            .map_err(|e| e.to_string())?;
+        fs::write(dir.join("oracle_sedov_convergence.csv"), sed_csv).map_err(rt_err)?;
 
         let mut g_csv =
             String::from("solver,theta,n_particles,p50,p90,p95,p99,max_err,rms_err\n");
@@ -3678,8 +3727,7 @@ fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
                 g.rms_err
             );
         }
-        fs::write(dir.join("oracle_gravity_cdf.csv"), g_csv)
-            .map_err(|e| e.to_string())?;
+        fs::write(dir.join("oracle_gravity_cdf.csv"), g_csv).map_err(rt_err)?;
 
         let mut d_csv = String::from(
             "tau_mid_v,inclination_deg,tau_analytic_v,tau_grid_v,\
@@ -3700,11 +3748,12 @@ fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
                 p.hg_scat_flux
             );
         }
-        fs::write(dir.join("oracle_dust_pascucci.csv"), d_csv)
-            .map_err(|e| e.to_string())?;
+        fs::write(dir.join("oracle_dust_pascucci.csv"), d_csv).map_err(rt_err)?;
     }
     if !rep.passed {
-        return Err("galaxy quantitative oracle suite failed".into());
+        return Err(AstroCliError::GateFailed(
+            "galaxy quantitative oracle suite failed".into(),
+        ));
     }
     Ok(())
 }
@@ -3712,12 +3761,20 @@ fn run_verify_oracles_mode(opts: &CliOptions) -> Result<(), String> {
 /// Binary entry point returning structured exit codes.
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    let opts = match parse_args(&raw_args) {
-        Ok(o) => o,
-        Err(msg) => {
-            err_line(&msg);
-            return ExitCode::FAILURE;
+    let (log_cfg, rest_args) = match parse_global_log_args(&raw_args) {
+        Ok(pair) => pair,
+        Err(err) => return report_and_exit(&err),
+    };
+    if let Err(err) = init_logging(&log_cfg) {
+        return report_and_exit(&err);
+    }
+    let opts = match parse_args(&rest_args) {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            out_line(usage_text());
+            return ExitCode::SUCCESS;
         }
+        Err(err) => return report_and_exit(&err),
     };
     let result = match opts.mode {
         Mode::Parity => run_parity_mode(&opts),
@@ -3758,10 +3815,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            err_line(&format!("error: {msg}"));
-            ExitCode::FAILURE
-        }
+        Err(err) => report_and_exit(&err),
     }
 }
 
@@ -3771,13 +3825,19 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn parse_ok(items: &[String]) -> Result<CliOptions, String> {
+        parse_args(items)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "unexpected --help".to_owned())
+    }
+
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
     #[test]
     fn parses_defaults_to_parity() -> Result<(), String> {
-        let opts = parse_args(&[])?;
+        let opts = parse_ok(&[])?;
         assert_eq!(opts.mode, Mode::Parity);
         assert_eq!(opts.frames, 1);
         assert!(!opts.layers.bloom);
@@ -3790,7 +3850,7 @@ mod tests {
 
     #[test]
     fn parses_visual_flags_and_hex_seed() -> Result<(), String> {
-        let parsed = parse_args(&args(&[
+        let parsed = parse_ok(&args(&[
             "--mode",
             "merger",
             "--particles",
@@ -3841,17 +3901,17 @@ mod tests {
         assert!(parsed.exec.resume);
         assert_eq!(parsed.seed, Some(0xDEAD_BEEF));
 
-        let hero = parse_args(&args(&["--mode", "hero"]))?;
+        let hero = parse_ok(&args(&["--mode", "hero"]))?;
         assert_eq!(hero.mode, Mode::Hero);
         assert_eq!((hero.width, hero.height), (3_840, 2_160));
         assert!(hero.layers.bloom);
 
-        let imax = parse_args(&args(&["--mode", "imax"]))?;
+        let imax = parse_ok(&args(&["--mode", "imax"]))?;
         assert_eq!(imax.mode, Mode::Imax);
         assert_eq!((imax.width, imax.height), (18_000, 12_588));
         assert!(imax.layers.bloom);
 
-        let mimax = parse_args(&args(&[
+        let mimax = parse_ok(&args(&[
             "--mode",
             "merger-imax",
             "--tile-height",
@@ -3869,7 +3929,7 @@ mod tests {
 
     #[test]
     fn parses_jwst_bw_and_regrade_flags() -> Result<(), String> {
-        let jwst = parse_args(&args(&[
+        let jwst = parse_ok(&args(&[
             "--mode",
             "grand-design",
             "--tonemap",
@@ -3879,10 +3939,10 @@ mod tests {
         assert_eq!(jwst.tonemap, ToneMapMode::JwstInfrared);
         assert!(jwst.layers.save_hdr);
 
-        let bw = parse_args(&args(&["--mode", "sombrero", "--tonemap", "bw"]))?;
+        let bw = parse_ok(&args(&["--mode", "sombrero", "--tonemap", "bw"]))?;
         assert_eq!(bw.tonemap, ToneMapMode::MonochromeBw);
 
-        let reg = parse_args(&args(&[
+        let reg = parse_ok(&args(&[
             "--mode",
             "regrade",
             "--in-hdr",
@@ -3896,10 +3956,9 @@ mod tests {
         assert!(reg.layers.bloom);
         assert_eq!(reg.in_hdr, Some(PathBuf::from("/tmp/fake.hdrf32")));
 
-        let gal_all =
-            parse_args(&args(&["--mode", "barred-spiral", "--tonemap", "all"]))?;
+        let gal_all = parse_ok(&args(&["--mode", "barred-spiral", "--tonemap", "all"]))?;
         assert!(gal_all.layers.regrade_all);
-        let gal_imax_all = parse_args(&args(&[
+        let gal_imax_all = parse_ok(&args(&[
             "--mode",
             "barred-spiral",
             "--imax",
@@ -3913,7 +3972,7 @@ mod tests {
 
     #[test]
     fn parses_telescope_and_sharpen_flags() -> Result<(), String> {
-        let tele = parse_args(&args(&[
+        let tele = parse_ok(&args(&[
             "--mode",
             "regrade",
             "--in-hdr",
@@ -3924,7 +3983,7 @@ mod tests {
         assert!((tele.sharpen - 1.0).abs() < 1.0e-12);
         assert!(tele.layers.bloom);
 
-        let tele_nobloom = parse_args(&args(&[
+        let tele_nobloom = parse_ok(&args(&[
             "--mode",
             "regrade",
             "--in-hdr",
@@ -3934,7 +3993,7 @@ mod tests {
         assert!((tele_nobloom.sharpen - 1.0).abs() < 1.0e-12);
         assert!(!tele_nobloom.layers.bloom);
 
-        let custom = parse_args(&args(&[
+        let custom = parse_ok(&args(&[
             "--mode",
             "regrade",
             "--in-hdr",
@@ -3972,13 +4031,13 @@ mod tests {
 
     #[test]
     fn sombrero_and_antennae_use_cold_ism_and_epoch_scaled_dt() -> Result<(), String> {
-        let som_360 = parse_args(&args(&["--mode", "sombrero", "--steps", "360"]))?;
+        let som_360 = parse_ok(&args(&["--mode", "sombrero", "--steps", "360"]))?;
         assert!((som_360.dt - 1.8 / 360.0).abs() < 1.0e-12);
         assert!((som_360.cam_el - 0.115).abs() < 1.0e-12);
         let som_sph = sph_params_for_mode(Mode::Sombrero);
         assert!(som_sph.t_warm < 1.0e-3 && som_sph.h_min >= 0.10);
 
-        let ant_360 = parse_args(&args(&["--mode", "antennae", "--steps", "360"]))?;
+        let ant_360 = parse_ok(&args(&["--mode", "antennae", "--steps", "360"]))?;
         assert!((ant_360.dt - 28.0 / 360.0).abs() < 1.0e-12);
         assert!(ant_360.dt <= 0.080);
         assert!((ant_360.cam_dist - 48.0).abs() < 1.0e-12);
@@ -4006,10 +4065,10 @@ mod tests {
             ("lensed-cluster", Mode::LensedCluster),
         ];
         for (name, expected) in modes {
-            let opts = parse_args(&args(&["--mode", name]))?;
+            let opts = parse_ok(&args(&["--mode", name]))?;
             assert_eq!(opts.mode, expected);
         }
-        let custom = parse_args(&args(&[
+        let custom = parse_ok(&args(&[
             "--mode",
             "quasar",
             "--ellipticity",

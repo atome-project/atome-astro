@@ -58,6 +58,9 @@ atome-astro-galaxy = { version = "0.2.0", path = "crates/atome-astro-galaxy" }
 atome-astro-stars = { version = "0.2.0", path = "crates/atome-astro-stars" }
 creusot-std = "0.16"
 sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 
 # - facade dependencies section                                                      - #

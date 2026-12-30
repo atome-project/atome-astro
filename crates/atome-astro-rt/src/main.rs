@@ -18,6 +18,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
+use atome_astro_rt::cli::{
+    AstroCliError, init_logging, parse_global_log_args, report_and_exit,
+};
 use atome_astro_rt::gpu::DEFAULT_STEPS_PER_LAUNCH;
 use atome_astro_rt::grmhd::{
     GrmhdGrid, SyntheticMadConfig, generate_synthetic_mad, render_kerr_grmhd_frame_cpu,
@@ -191,30 +194,37 @@ impl Default for CliOptions {
 }
 
 /// Parses hexadecimal (`0x...`) or decimal `u64` seeds.
-fn parse_u64(raw: &str) -> Result<u64, String> {
+fn parse_u64(raw: &str) -> Result<u64, AstroCliError> {
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid hex u64 argument: {raw}"))
+            .map_err(|_| AstroCliError::Usage(format!("invalid hex u64 argument: {raw}")))
     } else {
-        raw.parse::<u64>()
-            .map_err(|_| format!("invalid decimal u64 argument: {raw}"))
+        raw.parse::<u64>().map_err(|_| {
+            AstroCliError::Usage(format!("invalid decimal u64 argument: {raw}"))
+        })
     }
 }
 
 /// Parses finite `f64` camera arguments.
-fn parse_f64(flag: &str, raw: &str) -> Result<f64, String> {
+fn parse_f64(flag: &str, raw: &str) -> Result<f64, AstroCliError> {
     let v = raw
         .parse::<f64>()
-        .map_err(|_| format!("invalid {flag} '{raw}'"))?;
+        .map_err(|_| AstroCliError::Usage(format!("invalid {flag} '{raw}'")))?;
     if !v.is_finite() {
-        return Err(format!("{flag} must be finite, got '{raw}'"));
+        return Err(AstroCliError::Usage(format!(
+            "{flag} must be finite, got '{raw}'"
+        )));
     }
     Ok(v)
 }
 
 /// Applies one `--flag value` pair to `opts`.
 #[expect(clippy::too_many_lines, reason = "flat CLI flag dispatch table")]
-fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), String> {
+fn apply_cli_value(
+    opts: &mut CliOptions,
+    flag: &str,
+    val: &str,
+) -> Result<(), AstroCliError> {
     match flag {
         "--mode" => {
             opts.mode = match val {
@@ -235,25 +245,27 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
                 "kerr-pol-eht-bench" => Mode::KerrPolEhtBench,
                 "verify-oracles" => Mode::VerifyOracles,
                 "bench" => Mode::Bench,
-                _ => return Err(format!("unknown mode '{val}'")),
+                _ => {
+                    return Err(AstroCliError::Usage(format!("unknown mode '{val}'")));
+                }
             };
         }
         "--width" => {
             opts.width = val
                 .parse::<usize>()
-                .map_err(|_| format!("invalid --width '{val}'"))?;
+                .map_err(|_| AstroCliError::Usage(format!("invalid --width '{val}'")))?;
             opts.width_set = true;
         }
         "--height" => {
             opts.height = val
                 .parse::<usize>()
-                .map_err(|_| format!("invalid --height '{val}'"))?;
+                .map_err(|_| AstroCliError::Usage(format!("invalid --height '{val}'")))?;
             opts.height_set = true;
         }
         "--tile-height" => {
-            let th = val
-                .parse::<usize>()
-                .map_err(|_| format!("invalid --tile-height '{val}'"))?;
+            let th = val.parse::<usize>().map_err(|_| {
+                AstroCliError::Usage(format!("invalid --tile-height '{val}'"))
+            })?;
             if th == 0 {
                 opts.tile_height = None;
             } else {
@@ -263,34 +275,36 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--spp" => {
             opts.spp = val
                 .parse::<u32>()
-                .map_err(|_| format!("invalid --spp '{val}'"))?;
+                .map_err(|_| AstroCliError::Usage(format!("invalid --spp '{val}'")))?;
         }
         "--frames" => {
             opts.frames = val
                 .parse::<u32>()
-                .map_err(|_| format!("invalid --frames '{val}'"))?;
+                .map_err(|_| AstroCliError::Usage(format!("invalid --frames '{val}'")))?;
             opts.frames_set = true;
         }
         "--max-steps" => {
-            opts.max_steps = val
-                .parse::<u32>()
-                .map_err(|_| format!("invalid --max-steps '{val}'"))?;
+            opts.max_steps = val.parse::<u32>().map_err(|_| {
+                AstroCliError::Usage(format!("invalid --max-steps '{val}'"))
+            })?;
         }
         "--chunk-spp" => {
-            let c = val
-                .parse::<u32>()
-                .map_err(|_| format!("invalid --chunk-spp '{val}'"))?;
+            let c = val.parse::<u32>().map_err(|_| {
+                AstroCliError::Usage(format!("invalid --chunk-spp '{val}'"))
+            })?;
             if c == 0 {
-                return Err("--chunk-spp must be >= 1".into());
+                return Err(AstroCliError::Usage("--chunk-spp must be >= 1".into()));
             }
             opts.chunk_spp = Some(c);
         }
         "--steps-per-launch" => {
-            let s = val
-                .parse::<u32>()
-                .map_err(|_| format!("invalid --steps-per-launch '{val}'"))?;
+            let s = val.parse::<u32>().map_err(|_| {
+                AstroCliError::Usage(format!("invalid --steps-per-launch '{val}'"))
+            })?;
             if s == 0 {
-                return Err("--steps-per-launch must be >= 1".into());
+                return Err(AstroCliError::Usage(
+                    "--steps-per-launch must be >= 1".into(),
+                ));
             }
             opts.steps_per_launch = s;
         }
@@ -301,7 +315,7 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--cam-radius" => {
             let r = parse_f64("--cam-radius", val)?;
             if r <= 2.5 {
-                return Err("--cam-radius must be > 2.5".into());
+                return Err(AstroCliError::Usage("--cam-radius must be > 2.5".into()));
             }
             opts.cam_radius = r;
             opts.cam_radius_set = true;
@@ -309,7 +323,9 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--fov" => {
             let f = parse_f64("--fov", val)?;
             if f <= 0.05 || f >= 2.8 {
-                return Err("--fov must lie in (0.05, 2.8) radians".into());
+                return Err(AstroCliError::Usage(
+                    "--fov must lie in (0.05, 2.8) radians".into(),
+                ));
             }
             opts.fov_y_rad = f;
             opts.fov_set = true;
@@ -317,14 +333,14 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--spin" => {
             let s = parse_f64("--spin", val)?;
             if !(0.0..1.0).contains(&s) {
-                return Err("--spin must lie in [0.0, 1.0)".into());
+                return Err(AstroCliError::Usage("--spin must lie in [0.0, 1.0)".into()));
             }
             opts.spin = s;
         }
         "--duration" => {
             let d = parse_f64("--duration", val)?;
             if d < 0.0 {
-                return Err("--duration must be >= 0".into());
+                return Err(AstroCliError::Usage("--duration must be >= 0".into()));
             }
             opts.duration = d;
         }
@@ -334,7 +350,7 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--t-peak" => {
             let t = parse_f64("--t-peak", val)?;
             if t <= 100.0 {
-                return Err("--t-peak must be > 100 K".into());
+                return Err(AstroCliError::Usage("--t-peak must be > 100 K".into()));
             }
             opts.t_peak_k = Some(t);
         }
@@ -348,7 +364,7 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--flare-radius" => {
             let r = parse_f64("--flare-radius", val)?;
             if r <= 0.0 {
-                return Err("--flare-radius must be > 0".into());
+                return Err(AstroCliError::Usage("--flare-radius must be > 0".into()));
             }
             opts.flare_radius = r;
         }
@@ -358,14 +374,14 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--flare-width" => {
             let w = parse_f64("--flare-width", val)?;
             if w <= 0.0 {
-                return Err("--flare-width must be > 0".into());
+                return Err(AstroCliError::Usage("--flare-width must be > 0".into()));
             }
             opts.flare_width = w;
         }
         "--flare-temp" => {
             let t = parse_f64("--flare-temp", val)?;
             if t <= 100.0 {
-                return Err("--flare-temp must be > 100 K".into());
+                return Err(AstroCliError::Usage("--flare-temp must be > 100 K".into()));
             }
             opts.flare_temp_k = t;
         }
@@ -375,17 +391,17 @@ fn apply_cli_value(opts: &mut CliOptions, flag: &str, val: &str) -> Result<(), S
         "--freq" => {
             let fq = parse_f64("--freq", val)?;
             if fq <= 0.0 {
-                return Err("--freq must be > 0 GHz".into());
+                return Err(AstroCliError::Usage("--freq must be > 0 GHz".into()));
             }
             opts.freq_ghz = fq;
         }
-        _ => return Err(format!("unknown flag '{flag}'")),
+        _ => return Err(AstroCliError::Usage(format!("unknown flag '{flag}'"))),
     }
     Ok(())
 }
 
 /// Parses CLI arguments; returns `Ok(None)` when `--help` is requested.
-fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
+fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, AstroCliError> {
     let mut opts = CliOptions::default();
     let mut i = 0_usize;
     while i < args.len() {
@@ -402,9 +418,9 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
             "--synthetic-mad" => opts.synthetic_mad = true,
             "--dual-tonemap" => opts.dual_tonemap = true,
             _ => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    AstroCliError::Usage(format!("missing value for {flag}"))
+                })?;
                 apply_cli_value(&mut opts, flag, val)?;
                 i += 2;
                 continue;
@@ -461,24 +477,28 @@ fn parse_cli(args: &[String]) -> Result<Option<CliOptions>, String> {
     Ok(Some(opts))
 }
 
+fn rt_err(e: impl std::fmt::Display) -> AstroCliError {
+    AstroCliError::Runtime(e.to_string())
+}
+
 // - cli execution section                                                            - //
 
 /// Parses a single `--tonemap` token into [`ToneMapMode`].
-fn parse_single_tonemap(val: &str) -> Result<ToneMapMode, String> {
+fn parse_single_tonemap(val: &str) -> Result<ToneMapMode, AstroCliError> {
     match val {
         "asinh" => Ok(ToneMapMode::LuptonAsinh),
         "aces" => Ok(ToneMapMode::AcesFilmic),
         "orange" => Ok(ToneMapMode::GargantuaOrange),
         "jwst" => Ok(ToneMapMode::JwstInfrared),
         "bw" => Ok(ToneMapMode::MonochromeBw),
-        _ => Err(format!(
+        _ => Err(AstroCliError::Usage(format!(
             "unknown --tonemap '{val}' (expected asinh|aces|orange|jwst|bw)"
-        )),
+        ))),
     }
 }
 
 /// Parses a single or comma-separated `--tonemap` list, deduplicating in order.
-fn parse_tonemap_list(raw: &str) -> Result<Vec<ToneMapMode>, String> {
+fn parse_tonemap_list(raw: &str) -> Result<Vec<ToneMapMode>, AstroCliError> {
     let mut out = Vec::new();
     for tok in raw.split(',') {
         let t = tok.trim();
@@ -491,9 +511,9 @@ fn parse_tonemap_list(raw: &str) -> Result<Vec<ToneMapMode>, String> {
         }
     }
     if out.is_empty() {
-        return Err(
+        return Err(AstroCliError::Usage(
             "--tonemap must specify at least one mode (asinh|aces|orange|jwst|bw)".into(),
-        );
+        ));
     }
     Ok(out)
 }
@@ -552,17 +572,20 @@ struct GpuCtx {
     clippy::print_stdout,
     reason = "CLI binary reports active GPU device provenance"
 )]
-fn init_gpu_ctx(enabled: bool) -> Result<Option<GpuCtx>, String> {
+fn init_gpu_ctx(enabled: bool) -> Result<Option<GpuCtx>, AstroCliError> {
     if !enabled {
         return Ok(None);
     }
-    let rt = atome_mc_cuda::driver::CudaRuntime::try_init(0)
-        .map_err(|e| format!("failed to initialize CUDA device 0: {e}"))?;
+    let rt = atome_mc_cuda::driver::CudaRuntime::try_init(0).map_err(|e| {
+        AstroCliError::GpuUnavailable(format!("failed to initialize CUDA device 0: {e}"))
+    })?;
     let cache = atome_mc_cuda::driver::PtxDiskCache::from_env_or_temp("atome_astro_cli");
-    let renderer = atome_astro_rt::gpu::GpuRenderer::new(&rt, &cache)
-        .map_err(|e| format!("failed to build GPU renderer: {e}"))?;
-    let postproc = atome_astro_rt::gpu::GpuPostProc::new(&rt, &cache)
-        .map_err(|e| format!("failed to build GPU postproc: {e}"))?;
+    let renderer = atome_astro_rt::gpu::GpuRenderer::new(&rt, &cache).map_err(|e| {
+        AstroCliError::GpuUnavailable(format!("failed to build GPU renderer: {e}"))
+    })?;
+    let postproc = atome_astro_rt::gpu::GpuPostProc::new(&rt, &cache).map_err(|e| {
+        AstroCliError::GpuUnavailable(format!("failed to build GPU postproc: {e}"))
+    })?;
     println!(
         "ASTRO_GPU_DEVICE={} ({})",
         rt.info.name,
@@ -579,9 +602,11 @@ fn init_gpu_ctx(enabled: bool) -> Result<Option<GpuCtx>, String> {
 struct GpuCtx;
 
 #[cfg(not(feature = "cuda"))]
-fn init_gpu_ctx(enabled: bool) -> Result<Option<GpuCtx>, String> {
+fn init_gpu_ctx(enabled: bool) -> Result<Option<GpuCtx>, AstroCliError> {
     if enabled {
-        return Err("--gpu requires building atome-astro with --features cuda".into());
+        return Err(AstroCliError::GpuUnavailable(
+            "--gpu requires building atome-astro with --features cuda".into(),
+        ));
     }
     Ok(None)
 }
@@ -591,7 +616,7 @@ fn render_with_backend(
     medium: &SchwarzschildDiskCorona,
     opts: &CliOptions,
     gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<FrameBuffer, String> {
+) -> Result<FrameBuffer, AstroCliError> {
     #[cfg(feature = "cuda")]
     if let Some(ctx) = gpu_ctx {
         let exec = atome_astro_rt::gpu::GpuExecOptions {
@@ -601,10 +626,10 @@ fn render_with_backend(
         return ctx
             .renderer
             .render_frame(cfg, medium, &ctx.rt, &exec)
-            .map_err(|e| e.to_string());
+            .map_err(rt_err);
     }
     let _ = (gpu_ctx, opts);
-    render_frame_cpu(cfg, medium).map_err(|e| e.to_string())
+    render_frame_cpu(cfg, medium).map_err(rt_err)
 }
 
 fn render_tile_with_backend(
@@ -614,7 +639,7 @@ fn render_tile_with_backend(
     gpu_ctx: Option<&mut GpuCtx>,
     row_start: usize,
     tile_height: usize,
-) -> Result<FrameBuffer, String> {
+) -> Result<FrameBuffer, AstroCliError> {
     #[cfg(feature = "cuda")]
     if let Some(ctx) = gpu_ctx {
         let exec = atome_astro_rt::gpu::GpuExecOptions {
@@ -624,10 +649,10 @@ fn render_tile_with_backend(
         return ctx
             .renderer
             .render_tile(cfg, medium, &ctx.rt, &exec, row_start, tile_height)
-            .map_err(|e| e.to_string());
+            .map_err(rt_err);
     }
     let _ = (gpu_ctx, opts);
-    render_tile_cpu(cfg, medium, row_start, tile_height).map_err(|e| e.to_string())
+    render_tile_cpu(cfg, medium, row_start, tile_height).map_err(rt_err)
 }
 
 fn encode_tile_header(
@@ -707,30 +732,24 @@ fn save_tile_checkpoint(
     path: &Path,
     hdr: &[u8; TILE_HEADER_BYTES],
     src_slice: &[[f32; 3]],
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(rt_err)?;
     }
     let tmp = path.with_extension("hdrf32.tmp");
-    let file = File::create(&tmp).map_err(|e| e.to_string())?;
+    let file = File::create(&tmp).map_err(rt_err)?;
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-    writer.write_all(hdr).map_err(|e| e.to_string())?;
+    writer.write_all(hdr).map_err(rt_err)?;
     for px in src_slice {
-        writer
-            .write_all(&px[0].to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(&px[1].to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(&px[2].to_le_bytes())
-            .map_err(|e| e.to_string())?;
+        writer.write_all(&px[0].to_le_bytes()).map_err(rt_err)?;
+        writer.write_all(&px[1].to_le_bytes()).map_err(rt_err)?;
+        writer.write_all(&px[2].to_le_bytes()).map_err(rt_err)?;
     }
-    writer.flush().map_err(|e| e.to_string())?;
+    writer.flush().map_err(rt_err)?;
     drop(writer);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(rt_err)?;
     Ok(())
 }
 
@@ -748,7 +767,7 @@ fn run_tiled_still(
     mut gpu_ctx: Option<&mut GpuCtx>,
     label: &str,
     out_filename: &str,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let cfg = make_render_cfg(opts, opts.spp, 0);
     let tile_h = opts
         .tile_height
@@ -832,6 +851,7 @@ fn run_tiled_still(
              dt={dt:.2}s mrays_s={mrays_s:.2} eta={eta_s:.0}s",
             t_idx + 1
         );
+        // Best-effort stdout flush so interactive progress lines appear promptly.
         let _ = io::stdout().flush();
     }
 
@@ -859,7 +879,7 @@ fn run_tiled_still(
         let tm = active_tonemap(opts);
         let full_path = dir.join(out_filename);
         let sha = write_hdr_ppm_p6_streaming_mode(&full_path, &img, bloom_strength, tm)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         println!(
             "{label} dims={}x{} spp={} tile_h={tile_h} bloom={} \
              elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
@@ -888,7 +908,7 @@ fn run_tiled_still(
                 4096,
                 tm,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
             println!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}");
             entries.push(ManifestEntry {
                 filename: prev_name.into(),
@@ -900,8 +920,7 @@ fn run_tiled_still(
                 red_bits,
             });
         }
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     } else {
         println!(
             "{label} dims={}x{} spp={} tile_h={tile_h} bloom={} \
@@ -940,12 +959,19 @@ fn encode_display_ppm(frame: &FrameBuffer, bloom: bool, mode: ToneMapMode) -> Ve
     encode_ppm_p6_with_mode(frame, strength, mode)
 }
 
+#[cfg_attr(
+    not(feature = "cuda"),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "propagates GPU postproc errors when built with --features cuda"
+    )
+)]
 fn encode_display_ppm_with_backend(
     frame: &FrameBuffer,
     bloom: bool,
     mode: ToneMapMode,
     gpu_ctx: Option<&GpuCtx>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, AstroCliError> {
     #[cfg(feature = "cuda")]
     if let Some(ctx) = gpu_ctx
         && frame.width.saturating_mul(frame.height) <= 25_000_000
@@ -955,18 +981,15 @@ fn encode_display_ppm_with_backend(
         for (dst, src) in hdr.rgb_f32.iter_mut().zip(&frame.rgb) {
             *dst = [f64_to_f32(src[0]), f64_to_f32(src[1]), f64_to_f32(src[2])];
         }
-        if let Ok(rgb_u8) = ctx
+        let rgb_u8 = ctx
             .postproc
-            .encode_hdr_rgb_u8(&ctx.rt, &hdr, strength, mode)
-        {
-            let mut out =
-                format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-            out.extend_from_slice(&rgb_u8);
-            return out;
-        }
+            .encode_hdr_rgb_u8(&ctx.rt, &hdr, strength, mode)?;
+        let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+        out.extend_from_slice(&rgb_u8);
+        return Ok(out);
     }
     let _ = gpu_ctx;
-    encode_display_ppm(frame, bloom, mode)
+    Ok(encode_display_ppm(frame, bloom, mode))
 }
 
 fn make_render_cfg(opts: &CliOptions, spp: u32, frame_index: u64) -> RenderConfig {
@@ -992,33 +1015,33 @@ fn run_parity(
     opts: &CliOptions,
     medium: &SchwarzschildDiskCorona,
     gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let cfg = make_render_cfg(opts, opts.spp, 0);
     let t_cpu = Instant::now();
-    let cpu = render_frame_cpu(&cfg, medium).map_err(|e| e.to_string())?;
+    let cpu = render_frame_cpu(&cfg, medium).map_err(rt_err)?;
     let cpu_s = t_cpu.elapsed().as_secs_f64();
 
     let has_gpu = gpu_ctx.is_some();
     let t_gpu = Instant::now();
     let gpu = match gpu_ctx {
         Some(ctx) => render_with_backend(&cfg, medium, opts, Some(ctx))?,
-        None => render_frame_cuda_emulated(&cfg, medium).map_err(|e| e.to_string())?,
+        None => render_frame_cuda_emulated(&cfg, medium).map_err(rt_err)?,
     };
     let gpu_s = t_gpu.elapsed().as_secs_f64();
 
-    let report = compare_frames_ulp(&cpu, &gpu).map_err(|e| e.to_string())?;
+    let report = compare_frames_ulp(&cpu, &gpu).map_err(rt_err)?;
     if has_gpu {
         if !report.max_abs_diff.is_finite() || report.max_abs_diff > 1.0e-9 {
-            return Err(format!(
+            return Err(AstroCliError::GateFailed(format!(
                 "live GPU parity exceeded 1e-9: max_ulp={} max_abs_diff={:.3e}",
                 report.max_ulp_diff, report.max_abs_diff
-            ));
+            )));
         }
     } else if report.max_ulp_diff != 0 || report.mismatched_channels != 0 {
-        return Err(format!(
+        return Err(AstroCliError::GateFailed(format!(
             "parity failed: max_ulp={} mismatched={}",
             report.max_ulp_diff, report.mismatched_channels
-        ));
+        )));
     }
 
     let cpu_ppm = encode_ppm_p6(&cpu);
@@ -1049,8 +1072,7 @@ fn run_parity(
     if let Some(dir) = &opts.out_dir {
         let triptych = encode_parity_triptych_ppm(&cpu, &gpu);
         let tri_sha = sha256_hex(&triptych);
-        write_ppm_file(&dir.join("parity_cpu.ppm"), &cpu_ppm)
-            .map_err(|e| e.to_string())?;
+        write_ppm_file(&dir.join("parity_cpu.ppm"), &cpu_ppm).map_err(rt_err)?;
         let mut entries = vec![
             ManifestEntry {
                 filename: "parity_cpu.ppm".into(),
@@ -1072,8 +1094,7 @@ fn run_parity(
             },
         ];
         if has_gpu {
-            write_ppm_file(&dir.join("parity_gpu.ppm"), &gpu_ppm)
-                .map_err(|e| e.to_string())?;
+            write_ppm_file(&dir.join("parity_gpu.ppm"), &gpu_ppm).map_err(rt_err)?;
             entries.insert(
                 1,
                 ManifestEntry {
@@ -1087,10 +1108,8 @@ fn run_parity(
                 },
             );
         }
-        write_ppm_file(&dir.join("parity_triptych.ppm"), &triptych)
-            .map_err(|e| e.to_string())?;
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_ppm_file(&dir.join("parity_triptych.ppm"), &triptych).map_err(rt_err)?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -1103,7 +1122,7 @@ fn run_hero(
     opts: &CliOptions,
     medium: &SchwarzschildDiskCorona,
     gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let n_pixels = opts.width.saturating_mul(opts.height);
     if opts.tile_height.is_some() || n_pixels > AUTO_TILE_PIXEL_THRESHOLD {
         return run_tiled_still(opts, medium, gpu_ctx, "HERO", "hero.ppm");
@@ -1131,7 +1150,7 @@ fn run_hero(
         opts.bloom,
         active_tonemap(opts),
         gpu_ctx.as_deref(),
-    );
+    )?;
     let sha = sha256_hex(&ppm);
     let red_bits = frame.red_channel_sum.to_bits();
     println!(
@@ -1140,7 +1159,7 @@ fn run_hero(
         cfg.width, cfg.height, cfg.spp, opts.bloom
     );
     if let Some(dir) = &opts.out_dir {
-        write_ppm_file(&dir.join("hero.ppm"), &ppm).map_err(|e| e.to_string())?;
+        write_ppm_file(&dir.join("hero.ppm"), &ppm).map_err(rt_err)?;
         let entries = vec![ManifestEntry {
             filename: "hero.ppm".into(),
             mode: if has_gpu {
@@ -1154,8 +1173,7 @@ fn run_hero(
             ppm_sha256: sha,
             red_bits,
         }];
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -1179,9 +1197,9 @@ fn run_orbit(
     opts: &CliOptions,
     medium: &SchwarzschildDiskCorona,
     mut gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     if opts.frames == 0 {
-        return Err("--frames must be at least 1".into());
+        return Err(AstroCliError::Usage("--frames must be at least 1".into()));
     }
     let has_gpu = gpu_ctx.is_some();
     let total_f = f64::from(opts.frames);
@@ -1250,7 +1268,7 @@ fn run_orbit(
             opts.frames
         );
         if let Some(dir) = &opts.out_dir {
-            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
+            write_ppm_file(&dir.join(&filename), &ppm).map_err(rt_err)?;
         }
         entries.push(ManifestEntry {
             filename,
@@ -1269,12 +1287,11 @@ fn run_orbit(
             && (f + 1) % 10 == 0
         {
             write_results_manifest(&dir.join("manifest.txt"), &entries)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
         }
     }
     if let Some(dir) = &opts.out_dir {
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -1287,7 +1304,7 @@ fn run_convergence(
     opts: &CliOptions,
     medium: &SchwarzschildDiskCorona,
     mut gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let has_gpu = gpu_ctx.is_some();
     let mut spp_levels = Vec::new();
     let mut cur = 1_u32;
@@ -1311,7 +1328,7 @@ fn run_convergence(
             frame.red_channel_sum
         );
         if let Some(dir) = &opts.out_dir {
-            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
+            write_ppm_file(&dir.join(&filename), &ppm).map_err(rt_err)?;
         }
         entries.push(ManifestEntry {
             filename,
@@ -1328,14 +1345,13 @@ fn run_convergence(
         });
     }
     if let Some(dir) = &opts.out_dir {
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
 
-fn make_kerr_medium(opts: &CliOptions) -> Result<KerrDiskCorona, String> {
-    let metric = KerrMetric::new(1.0, opts.spin).map_err(|e| e.to_string())?;
+fn make_kerr_medium(opts: &CliOptions) -> Result<KerrDiskCorona, AstroCliError> {
+    let metric = KerrMetric::new(1.0, opts.spin).map_err(rt_err)?;
     let mut medium = KerrDiskCorona::from_metric(&metric);
     if let Some(t) = opts.t_peak_k {
         medium.t_peak_k = t;
@@ -1385,7 +1401,7 @@ fn render_kerr_tile_with_backend(
     gpu_ctx: Option<&mut GpuCtx>,
     row_start: usize,
     tile_height: usize,
-) -> Result<FrameBuffer, String> {
+) -> Result<FrameBuffer, AstroCliError> {
     #[cfg(feature = "cuda")]
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut gpu_ctx = gpu_ctx;
@@ -1406,15 +1422,15 @@ fn render_kerr_tile_with_backend(
                     row_start,
                     tile_height,
                 )
-                .map_err(|e| e.to_string());
+                .map_err(rt_err);
         }
         return ctx
             .renderer
             .render_kerr_tile(cfg, medium, &ctx.rt, &exec, row_start, tile_height)
-            .map_err(|e| e.to_string());
+            .map_err(rt_err);
     }
     let _ = (gpu_ctx, opts);
-    render_kerr_tile_cpu(cfg, medium, row_start, tile_height).map_err(|e| e.to_string())
+    render_kerr_tile_cpu(cfg, medium, row_start, tile_height).map_err(rt_err)
 }
 
 #[allow(
@@ -1428,7 +1444,7 @@ fn render_kerr_tile_with_backend(
 fn run_kerr_parity(
     opts: &CliOptions,
     gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let medium = make_kerr_medium(opts)?;
     let max_steps = if opts.max_steps == 1024 {
         512
@@ -1437,7 +1453,7 @@ fn run_kerr_parity(
     };
     let cfg = make_kerr_cfg(opts, max_steps);
     let t_cpu = Instant::now();
-    let cpu = render_kerr_frame_cpu(&cfg, &medium).map_err(|e| e.to_string())?;
+    let cpu = render_kerr_frame_cpu(&cfg, &medium).map_err(rt_err)?;
     let cpu_s = t_cpu.elapsed().as_secs_f64();
 
     let has_gpu = gpu_ctx.is_some();
@@ -1446,25 +1462,23 @@ fn run_kerr_parity(
         Some(ctx) => {
             render_kerr_tile_with_backend(&cfg, &medium, opts, Some(ctx), 0, cfg.height)?
         }
-        None => {
-            render_kerr_frame_cuda_emulated(&cfg, &medium).map_err(|e| e.to_string())?
-        }
+        None => render_kerr_frame_cuda_emulated(&cfg, &medium).map_err(rt_err)?,
     };
     let gpu_s = t_gpu.elapsed().as_secs_f64();
 
-    let report = compare_frames_ulp(&cpu, &gpu).map_err(|e| e.to_string())?;
+    let report = compare_frames_ulp(&cpu, &gpu).map_err(rt_err)?;
     if has_gpu {
         if !report.max_abs_diff.is_finite() || report.max_abs_diff > 1.0e-9 {
-            return Err(format!(
+            return Err(AstroCliError::GateFailed(format!(
                 "Kerr live GPU parity failed: max_ulp={} max_abs_diff={:.3e}",
                 report.max_ulp_diff, report.max_abs_diff
-            ));
+            )));
         }
     } else if report.max_ulp_diff != 0 || report.mismatched_channels != 0 {
-        return Err(format!(
+        return Err(AstroCliError::GateFailed(format!(
             "Kerr parity failed: max_ulp={} mismatched={}",
             report.max_ulp_diff, report.mismatched_channels
-        ));
+        )));
     }
 
     let cpu_ppm = encode_ppm_p6(&cpu);
@@ -1496,8 +1510,7 @@ fn run_kerr_parity(
     if let Some(dir) = &opts.out_dir {
         let triptych = encode_parity_triptych_ppm(&cpu, &gpu);
         let tri_sha = sha256_hex(&triptych);
-        write_ppm_file(&dir.join("kerr_parity_cpu.ppm"), &cpu_ppm)
-            .map_err(|e| e.to_string())?;
+        write_ppm_file(&dir.join("kerr_parity_cpu.ppm"), &cpu_ppm).map_err(rt_err)?;
         let mut entries = vec![
             ManifestEntry {
                 filename: "kerr_parity_cpu.ppm".into(),
@@ -1519,8 +1532,7 @@ fn run_kerr_parity(
             },
         ];
         if has_gpu {
-            write_ppm_file(&dir.join("kerr_parity_gpu.ppm"), &gpu_ppm)
-                .map_err(|e| e.to_string())?;
+            write_ppm_file(&dir.join("kerr_parity_gpu.ppm"), &gpu_ppm).map_err(rt_err)?;
             entries.insert(
                 1,
                 ManifestEntry {
@@ -1535,9 +1547,8 @@ fn run_kerr_parity(
             );
         }
         write_ppm_file(&dir.join("kerr_parity_triptych.ppm"), &triptych)
-            .map_err(|e| e.to_string())?;
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -1553,9 +1564,9 @@ fn run_kerr_parity(
 fn run_kerr_orbit(
     opts: &CliOptions,
     mut gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     if opts.frames == 0 {
-        return Err("--frames must be at least 1".into());
+        return Err(AstroCliError::Usage("--frames must be at least 1".into()));
     }
     let medium = make_kerr_medium(opts)?;
     let max_steps = opts.max_steps.max(1536);
@@ -1635,7 +1646,7 @@ fn run_kerr_orbit(
             opts.frames
         );
         if let Some(dir) = &opts.out_dir {
-            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
+            write_ppm_file(&dir.join(&filename), &ppm).map_err(rt_err)?;
         }
         entries.push(ManifestEntry {
             filename,
@@ -1654,12 +1665,11 @@ fn run_kerr_orbit(
             && (f + 1) % 10 == 0
         {
             write_results_manifest(&dir.join("manifest.txt"), &entries)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
         }
     }
     if let Some(dir) = &opts.out_dir {
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -1673,9 +1683,9 @@ fn run_kerr_orbit(
 fn run_kerr_live(
     opts: &CliOptions,
     mut gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     if opts.frames == 0 {
-        return Err("--frames must be at least 1".into());
+        return Err(AstroCliError::Usage("--frames must be at least 1".into()));
     }
     let tonemaps: Vec<ToneMapMode> = if opts.tonemap_list.len() > 1 {
         opts.tonemap_list.clone()
@@ -1694,7 +1704,7 @@ fn run_kerr_live(
         && multi
     {
         for &tm in &tonemaps {
-            fs::create_dir_all(dir.join(tonemap_tag(tm))).map_err(|e| e.to_string())?;
+            fs::create_dir_all(dir.join(tonemap_tag(tm))).map_err(rt_err)?;
         }
     }
 
@@ -1740,6 +1750,7 @@ fn run_kerr_live(
                      sha256={first_sha}",
                     opts.frames
                 );
+                // Best-effort stdout flush so interactive progress lines appear promptly.
                 let _ = io::stdout().flush();
                 for (ti, (&tm, sha)) in tonemaps.iter().zip(resumed_shas).enumerate() {
                     let entry = ManifestEntry {
@@ -1804,14 +1815,13 @@ fn run_kerr_live(
                 opts.bloom,
                 tm,
                 gpu_ctx.as_deref(),
-            );
+            )?;
             let sha = sha256_hex(&ppm);
             if ti == 0 {
                 primary_sha.clone_from(&sha);
             }
             if let Some(dir) = &opts.out_dir {
-                write_ppm_file(&frame_path(dir, tm, &filename), &ppm)
-                    .map_err(|e| e.to_string())?;
+                write_ppm_file(&frame_path(dir, tm, &filename), &ppm).map_err(rt_err)?;
             }
             let entry = ManifestEntry {
                 filename: if multi {
@@ -1845,34 +1855,34 @@ fn run_kerr_live(
             opts.frames,
             tonemaps.len()
         );
+        // Best-effort stdout flush so interactive progress lines appear promptly.
         let _ = io::stdout().flush();
 
         if let Some(dir) = &opts.out_dir
             && (f + 1) % 10 == 0
         {
             write_results_manifest(&dir.join("manifest.txt"), &entries)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             if multi {
                 for (&tm, bucket) in tonemaps.iter().zip(&per_tm_entries) {
                     write_results_manifest(
                         &dir.join(tonemap_tag(tm)).join("manifest.txt"),
                         bucket,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(rt_err)?;
                 }
             }
         }
     }
     if let Some(dir) = &opts.out_dir {
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
         if multi {
             for (&tm, bucket) in tonemaps.iter().zip(&per_tm_entries) {
                 write_results_manifest(
                     &dir.join(tonemap_tag(tm)).join("manifest.txt"),
                     bucket,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             }
         }
     }
@@ -1886,7 +1896,7 @@ fn run_kerr_live(
 fn run_kerr_convergence(
     opts: &CliOptions,
     mut gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let medium = make_kerr_medium(opts)?;
     let max_steps = opts.max_steps.max(1536);
     let has_gpu = gpu_ctx.is_some();
@@ -1921,7 +1931,7 @@ fn run_kerr_convergence(
             frame.red_channel_sum
         );
         if let Some(dir) = &opts.out_dir {
-            write_ppm_file(&dir.join(&filename), &ppm).map_err(|e| e.to_string())?;
+            write_ppm_file(&dir.join(&filename), &ppm).map_err(rt_err)?;
         }
         entries.push(ManifestEntry {
             filename,
@@ -1938,8 +1948,7 @@ fn run_kerr_convergence(
         });
     }
     if let Some(dir) = &opts.out_dir {
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -1957,7 +1966,7 @@ fn run_kerr_still(
     mut gpu_ctx: Option<&mut GpuCtx>,
     label: &str,
     out_name: &str,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let medium = make_kerr_medium(opts)?;
     let max_steps = opts.max_steps.max(1536);
     let cfg = make_kerr_cfg(opts, max_steps);
@@ -2043,6 +2052,7 @@ fn run_kerr_still(
              dt={dt:.2}s mrays_s={mrays_s:.2} eta={eta_s:.0}s",
             t_idx + 1
         );
+        // Best-effort stdout flush so interactive progress lines appear promptly.
         let _ = io::stdout().flush();
     }
 
@@ -2073,7 +2083,7 @@ fn run_kerr_still(
             bloom_strength,
             tm,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(rt_err)?;
         println!(
             "{label} dims={}x{} spp={} spin={:.3} t_peak={:.0}K bloom={} \
              elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
@@ -2102,7 +2112,7 @@ fn run_kerr_still(
                 4096,
                 tm,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
             println!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}");
             entries.push(ManifestEntry {
                 filename: prev_name.into(),
@@ -2114,8 +2124,7 @@ fn run_kerr_still(
                 red_bits,
             });
         }
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
         if opts.dual_tonemap {
             let alt_tm = if tm == ToneMapMode::GargantuaOrange {
                 ToneMapMode::LuptonAsinh
@@ -2137,7 +2146,7 @@ fn run_kerr_still(
                 bloom_strength,
                 alt_tm,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
             println!("{label}_DUAL tm={alt_tag} file={alt_name} sha256={alt_sha}");
             if cfg.width > 4096 {
                 let alt_prev = format!("kerr_imax_preview_4k_{alt_tag}.ppm");
@@ -2148,7 +2157,7 @@ fn run_kerr_still(
                     4096,
                     alt_tm,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
                 println!(
                     "{label}_DUAL_PREVIEW tm={alt_tag} dims={pw}x{ph} \
                      file={alt_prev} sha256={psha}"
@@ -2171,10 +2180,13 @@ fn run_kerr_still(
     clippy::needless_pass_by_value,
     reason = "CLI binary reports GRMHD render metrics to stdout"
 )]
-fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), String> {
+fn run_kerr_grmhd(
+    opts: &CliOptions,
+    gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), AstroCliError> {
     let grid = if let Some(path) = &opts.grmhd_grid {
-        let bytes = fs::read(path).map_err(|e| e.to_string())?;
-        GrmhdGrid::from_bytes(&bytes).map_err(|e| e.to_string())?
+        let bytes = fs::read(path).map_err(rt_err)?;
+        GrmhdGrid::from_bytes(&bytes).map_err(rt_err)?
     } else {
         let cfg_m = SyntheticMadConfig {
             dims: (96, 48, 48),
@@ -2183,9 +2195,9 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
             spin: opts.spin,
             ..SyntheticMadConfig::default()
         };
-        generate_synthetic_mad(&cfg_m).map_err(|e| e.to_string())?
+        generate_synthetic_mad(&cfg_m).map_err(rt_err)?
     };
-    grid.validate_majorants().map_err(|e| e.to_string())?;
+    grid.validate_majorants().map_err(rt_err)?;
     let max_steps = opts.max_steps.max(512);
     let cfg = make_kerr_cfg(opts, max_steps);
     let t0 = Instant::now();
@@ -2198,15 +2210,16 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
     let frame = if let Some(ctx) = gpu_ctx.as_deref_mut() {
         ctx.renderer
             .render_kerr_grmhd_frame(&cfg, &grid, &ctx.rt)
-            .map_err(|e| e.to_string())?
+            .map_err(rt_err)?
     } else {
-        render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())?
+        render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(rt_err)?
     };
     #[cfg(not(feature = "cuda"))]
-    let frame = { render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(|e| e.to_string())? };
+    let frame = { render_kerr_grmhd_frame_cpu(&cfg, &grid).map_err(rt_err)? };
     let dt = t0.elapsed().as_secs_f64();
     let tm = active_tonemap(opts);
-    let ppm = encode_display_ppm_with_backend(&frame, opts.bloom, tm, gpu_ctx.as_deref());
+    let ppm =
+        encode_display_ppm_with_backend(&frame, opts.bloom, tm, gpu_ctx.as_deref())?;
     let sha = sha256_hex(&ppm);
     let red_bits = frame.red_channel_sum.to_bits();
     let src_tag = if opts.grmhd_grid.is_some() {
@@ -2220,7 +2233,7 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
         cfg.width, cfg.height, grid.spin
     );
     if let Some(dir) = &opts.out_dir {
-        write_ppm_file(&dir.join("kerr_grmhd.ppm"), &ppm).map_err(|e| e.to_string())?;
+        write_ppm_file(&dir.join("kerr_grmhd.ppm"), &ppm).map_err(rt_err)?;
         let mut entries = vec![ManifestEntry {
             filename: "kerr_grmhd.ppm".into(),
             mode: "kerr-grmhd".into(),
@@ -2239,7 +2252,7 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
             let alt_name = format!("kerr_grmhd_{alt_tag}.ppm");
             let alt_ppm = encode_display_ppm(&frame, opts.bloom, alt_tm);
             let alt_sha = sha256_hex(&alt_ppm);
-            write_ppm_file(&dir.join(&alt_name), &alt_ppm).map_err(|e| e.to_string())?;
+            write_ppm_file(&dir.join(&alt_name), &alt_ppm).map_err(rt_err)?;
             println!("KERR_GRMHD_DUAL tm={alt_tag} file={alt_name} sha256={alt_sha}");
             entries.push(ManifestEntry {
                 filename: alt_name,
@@ -2251,8 +2264,7 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
                 red_bits,
             });
         }
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -2262,7 +2274,10 @@ fn run_kerr_grmhd(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(),
     clippy::needless_pass_by_value,
     reason = "CLI binary reports polarized GRRT metrics to stdout"
 )]
-fn run_kerr_pol(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), String> {
+fn run_kerr_pol(
+    opts: &CliOptions,
+    gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), AstroCliError> {
     let max_steps = opts.max_steps.max(512);
     let cfg = make_kerr_cfg(opts, max_steps);
     let t0 = Instant::now();
@@ -2271,18 +2286,16 @@ fn run_kerr_pol(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), S
         let cache =
             atome_mc_cuda::driver::PtxDiskCache::from_env_or_temp("atome_astro_cli");
         let pol = atome_astro_rt::gpu::GpuKerrPolSolver::new(&ctx.rt, &cache)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         pol.render_kerr_pol_frame(&ctx.rt, &cfg, opts.spin, opts.freq_ghz)
-            .map_err(|e| e.to_string())?
+            .map_err(rt_err)?
     } else {
-        render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz)
-            .map_err(|e| e.to_string())?
+        render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz).map_err(rt_err)?
     };
     #[cfg(not(feature = "cuda"))]
     let map = {
         let _ = gpu_ctx;
-        render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz)
-            .map_err(|e| e.to_string())?
+        render_kerr_pol_frame_cpu(&cfg, opts.spin, opts.freq_ghz).map_err(rt_err)?
     };
     let dt = t0.elapsed().as_secs_f64();
     let flux = map.total_flux();
@@ -2297,27 +2310,25 @@ fn run_kerr_pol(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), S
         cfg.width, cfg.height, opts.freq_ghz, opts.spin
     );
     if let Some(dir) = &opts.out_dir {
-        write_ppm_file(&dir.join("kerr_pol_evpa.ppm"), &ppm)
-            .map_err(|e| e.to_string())?;
+        write_ppm_file(&dir.join("kerr_pol_evpa.ppm"), &ppm).map_err(rt_err)?;
         // Write raw linear Stokes (I, Q, U, V) f32 map with ATOMEIQU header.
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(rt_err)?;
         let stokes_path = dir.join("kerr_pol_stokes.hdrf32");
-        let file = File::create(&stokes_path).map_err(|e| e.to_string())?;
+        let file = File::create(&stokes_path).map_err(rt_err)?;
         let mut w = BufWriter::new(file);
-        w.write_all(b"ATOMEIQU").map_err(|e| e.to_string())?;
+        w.write_all(b"ATOMEIQU").map_err(rt_err)?;
         w.write_all(&u32::try_from(map.width).unwrap_or(0).to_le_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         w.write_all(&u32::try_from(map.height).unwrap_or(0).to_le_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         w.write_all(&f64_to_f32(map.freq_ghz).to_le_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         for s in &map.pixels {
             for c in [s.i, s.q, s.u, s.v] {
-                w.write_all(&f64_to_f32(c).to_le_bytes())
-                    .map_err(|e| e.to_string())?;
+                w.write_all(&f64_to_f32(c).to_le_bytes()).map_err(rt_err)?;
             }
         }
-        w.flush().map_err(|e| e.to_string())?;
+        w.flush().map_err(rt_err)?;
         let entries = [ManifestEntry {
             filename: "kerr_pol_evpa.ppm".into(),
             mode: "kerr-pol".into(),
@@ -2327,8 +2338,7 @@ fn run_kerr_pol(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), S
             ppm_sha256: sha,
             red_bits: flux.to_bits(),
         }];
-        write_results_manifest(&dir.join("manifest.txt"), &entries)
-            .map_err(|e| e.to_string())?;
+        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
 }
@@ -2342,7 +2352,7 @@ fn run_kerr_pol(opts: &CliOptions, gpu_ctx: Option<&mut GpuCtx>) -> Result<(), S
 fn run_kerr_pol_eht_bench(
     opts: &CliOptions,
     gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let size = if opts.width_set {
         opts.width.max(16)
     } else {
@@ -2359,7 +2369,7 @@ fn run_kerr_pol_eht_bench(
             "atome_astro_eht_bench",
         );
         let pol = atome_astro_rt::gpu::GpuKerrPolSolver::new(&ctx.rt, &cache)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let cfg = KerrRenderConfig {
             width: size,
             height: size,
@@ -2372,7 +2382,7 @@ fn run_kerr_pol_eht_bench(
         };
         Some(
             pol.render_kerr_pol_frame(&ctx.rt, &cfg, spin, FREQ_230_GHZ)
-                .map_err(|e| e.to_string())?,
+                .map_err(rt_err)?,
         )
     } else {
         None
@@ -2385,7 +2395,7 @@ fn run_kerr_pol_eht_bench(
 
     let rep =
         atome_astro_rt::pol::run_eht_gold_2020_benchmark(spin, size, gpu_map.as_ref())
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
     for f in &rep.freqs {
         let w_d = if f.ring_diameter_m > 0.0 {
             f.ring_width_m / f.ring_diameter_m
@@ -2423,7 +2433,7 @@ fn run_kerr_pol_eht_bench(
         if rep.passed { "PASS" } else { "FAIL" }
     );
     if let Some(dir) = &opts.out_dir {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(rt_err)?;
         let gpu_json = rep
             .gpu_max_abs_diff
             .map_or_else(|| "null".to_owned(), |d| format!("{d:.6e}"));
@@ -2466,11 +2476,12 @@ fn run_kerr_pol_eht_bench(
             fmt_f(&rep.freqs[1]),
             fmt_f(&rep.freqs[2]),
         );
-        fs::write(dir.join("eht_gold_2020_bench.json"), json)
-            .map_err(|e| e.to_string())?;
+        fs::write(dir.join("eht_gold_2020_bench.json"), json).map_err(rt_err)?;
     }
     if !rep.passed {
-        return Err("EHT Gold (2020) polarized cross-benchmark failed".into());
+        return Err(AstroCliError::GateFailed(
+            "EHT Gold (2020) polarized cross-benchmark failed".into(),
+        ));
     }
     Ok(())
 }
@@ -2480,15 +2491,14 @@ fn run_kerr_pol_eht_bench(
     clippy::too_many_lines,
     reason = "CLI binary prints and writes black-hole external oracle summary"
 )]
-fn run_verify_oracles(opts: &CliOptions) -> Result<(), String> {
+fn run_verify_oracles(opts: &CliOptions) -> Result<(), AstroCliError> {
     use std::fmt::Write as _;
     let size = if opts.width_set {
         opts.width.max(32)
     } else {
         48
     };
-    let rep = atome_astro_rt::oracles::run_black_hole_oracles(size)
-        .map_err(|e| e.to_string())?;
+    let rep = atome_astro_rt::oracles::run_black_hole_oracles(size).map_err(rt_err)?;
     for s in &rep.bardeen {
         println!(
             "ORACLE_BARDEEN spin={:.3} angles={} max_rel_err={:.3e} \
@@ -2534,7 +2544,7 @@ fn run_verify_oracles(opts: &CliOptions) -> Result<(), String> {
         if rep.passed { "PASS" } else { "FAIL" }
     );
     if let Some(dir) = &opts.out_dir {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(rt_err)?;
         let mut csv = String::from(
             "spin,n_angles,max_rel_err,rms_rel_err,alpha_left_m,alpha_right_m,passed\n",
         );
@@ -2551,8 +2561,7 @@ fn run_verify_oracles(opts: &CliOptions) -> Result<(), String> {
                 s.passed
             );
         }
-        fs::write(dir.join("oracle_bardeen_shadow.csv"), csv)
-            .map_err(|e| e.to_string())?;
+        fs::write(dir.join("oracle_bardeen_shadow.csv"), csv).map_err(rt_err)?;
         let mut eht_csv = String::from(
             "freq_ghz,flux,m_lin,v_circ,d_ring_m,ring_width_m,width_to_diameter,\
              beta2_re,beta2_im,beta2_mag,beta2_arg_rad,max_phys_violation\n",
@@ -2581,10 +2590,12 @@ fn run_verify_oracles(opts: &CliOptions) -> Result<(), String> {
                 f.max_phys_violation
             );
         }
-        fs::write(dir.join("oracle_eht_gold.csv"), eht_csv).map_err(|e| e.to_string())?;
+        fs::write(dir.join("oracle_eht_gold.csv"), eht_csv).map_err(rt_err)?;
     }
     if !rep.passed {
-        return Err("black-hole quantitative oracle suite failed".into());
+        return Err(AstroCliError::GateFailed(
+            "black-hole quantitative oracle suite failed".into(),
+        ));
     }
     Ok(())
 }
@@ -2670,7 +2681,7 @@ fn run_bh_bench(
     opts: &CliOptions,
     medium: &SchwarzschildDiskCorona,
     mut gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     let mut rows: Vec<BhBenchRow> = Vec::new();
     let emit = |rows: &mut Vec<BhBenchRow>, r: BhBenchRow| {
         println!(
@@ -2710,7 +2721,7 @@ fn run_bh_bench(
     };
     {
         let t0 = Instant::now();
-        let _ = render_frame_cpu(&schw_small, medium).map_err(|e| e.to_string())?;
+        let _ = render_frame_cpu(&schw_small, medium).map_err(rt_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
         emit(
@@ -2745,8 +2756,7 @@ fn run_bh_bench(
     };
     {
         let t0 = Instant::now();
-        let _ =
-            render_kerr_frame_cpu(&kerr_small, &kerr_med).map_err(|e| e.to_string())?;
+        let _ = render_kerr_frame_cpu(&kerr_small, &kerr_med).map_err(rt_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
         emit(
@@ -2771,7 +2781,7 @@ fn run_bh_bench(
         fl_cfg.slow_light = true;
         fl_cfg.flare = true;
         let t0 = Instant::now();
-        let _ = render_kerr_frame_cpu(&fl_cfg, &kerr_med).map_err(|e| e.to_string())?;
+        let _ = render_kerr_frame_cpu(&fl_cfg, &kerr_med).map_err(rt_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
         emit(
@@ -2799,11 +2809,11 @@ fn run_bh_bench(
             spin: opts.spin,
             ..SyntheticMadConfig::default()
         };
-        let grid = generate_synthetic_mad(&cfg_m).map_err(|e| e.to_string())?;
+        let grid = generate_synthetic_mad(&cfg_m).map_err(rt_err)?;
         let mut g_cfg = kerr_small.clone();
         g_cfg.spp = 2;
         let t0 = Instant::now();
-        let _ = render_kerr_grmhd_frame_cpu(&g_cfg, &grid).map_err(|e| e.to_string())?;
+        let _ = render_kerr_grmhd_frame_cpu(&g_cfg, &grid).map_err(rt_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let mr = rays_m(256, 144, 2) / (ms / 1_000.0).max(1.0e-6);
         emit(
@@ -2829,8 +2839,8 @@ fn run_bh_bench(
         p_cfg.height = 128;
         p_cfg.spp = 1;
         let t0 = Instant::now();
-        let _ = render_kerr_pol_frame_cpu(&p_cfg, opts.spin, FREQ_230_GHZ)
-            .map_err(|e| e.to_string())?;
+        let _ =
+            render_kerr_pol_frame_cpu(&p_cfg, opts.spin, FREQ_230_GHZ).map_err(rt_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let mr = rays_m(128, 128, 1) / (ms / 1_000.0).max(1.0e-6);
         emit(
@@ -2860,8 +2870,9 @@ fn run_bh_bench(
             DEFAULT_BLOOM_STRENGTH,
             ToneMapMode::GargantuaOrange,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(rt_err)?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        // Best-effort temp file cleanup after streaming benchmark.
         let _ = fs::remove_file(&tmp);
         let mpx = (1_280.0 * 720.0 / 1.0e6) / (ms / 1_000.0).max(1.0e-6);
         emit(
@@ -2901,7 +2912,7 @@ fn run_bh_bench(
             let _ = ctx
                 .renderer
                 .render_tile(cfg, medium, &ctx.rt, &exec, 0, cfg.height)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             let ms = t0.elapsed().as_secs_f64() * 1_000.0;
             let mr = rays_m(cfg.width, cfg.height, cfg.spp) / (ms / 1_000.0).max(1.0e-6);
             emit(
@@ -2932,7 +2943,7 @@ fn run_bh_bench(
             let _ = ctx
                 .renderer
                 .render_kerr_tile(cfg, &kerr_med, &ctx.rt, &exec, 0, cfg.height)
-                .map_err(|e| e.to_string())?;
+                .map_err(rt_err)?;
             let ms = t0.elapsed().as_secs_f64() * 1_000.0;
             let mr = rays_m(cfg.width, cfg.height, cfg.spp) / (ms / 1_000.0).max(1.0e-6);
             emit(
@@ -2956,37 +2967,16 @@ fn run_bh_bench(
             "atome_astro_pol_bench",
         );
         let pol = atome_astro_rt::gpu::GpuKerrPolSolver::new(&ctx.rt, &cache)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let s = ctx.rt.default_stream();
         let n_r = 65_536_usize;
-        let mut d_i = ctx
-            .rt
-            .htod(&s, &vec![1.0_f64; n_r])
-            .map_err(|e| e.to_string())?;
-        let mut d_q = ctx
-            .rt
-            .htod(&s, &vec![0.2_f64; n_r])
-            .map_err(|e| e.to_string())?;
-        let mut d_u = ctx
-            .rt
-            .htod(&s, &vec![0.1_f64; n_r])
-            .map_err(|e| e.to_string())?;
-        let mut d_v = ctx
-            .rt
-            .alloc_zeros::<f64>(&s, n_r)
-            .map_err(|e| e.to_string())?;
-        let d_em = ctx
-            .rt
-            .htod(&s, &vec![0.3_f64; n_r])
-            .map_err(|e| e.to_string())?;
-        let d_ab = ctx
-            .rt
-            .htod(&s, &vec![0.05_f64; n_r])
-            .map_err(|e| e.to_string())?;
-        let d_fa = ctx
-            .rt
-            .htod(&s, &vec![0.15_f64; n_r])
-            .map_err(|e| e.to_string())?;
+        let mut d_i = ctx.rt.htod(&s, &vec![1.0_f64; n_r]).map_err(rt_err)?;
+        let mut d_q = ctx.rt.htod(&s, &vec![0.2_f64; n_r]).map_err(rt_err)?;
+        let mut d_u = ctx.rt.htod(&s, &vec![0.1_f64; n_r]).map_err(rt_err)?;
+        let mut d_v = ctx.rt.alloc_zeros::<f64>(&s, n_r).map_err(rt_err)?;
+        let d_em = ctx.rt.htod(&s, &vec![0.3_f64; n_r]).map_err(rt_err)?;
+        let d_ab = ctx.rt.htod(&s, &vec![0.05_f64; n_r]).map_err(rt_err)?;
+        let d_fa = ctx.rt.htod(&s, &vec![0.15_f64; n_r]).map_err(rt_err)?;
         let t0 = Instant::now();
         for _ in 0..64_u32 {
             pol.launch_pol_step(
@@ -3000,9 +2990,9 @@ fn run_bh_bench(
                 0.05,
                 u32::try_from(n_r).unwrap_or(0),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         }
-        let _ = ctx.rt.dtoh_into(&s, &d_i, &mut vec![0.0_f64; n_r]);
+        ctx.rt.dtoh_into(&s, &d_i, &mut vec![0.0_f64; n_r])?;
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let msteps = (65_536.0 * 64.0 / 1.0e6) / (ms / 1_000.0).max(1.0e-6);
         emit(
@@ -3034,7 +3024,7 @@ fn run_bh_bench(
         let _ = ctx
             .renderer
             .render_kerr_slowlight_tile(&fl_gpu, &kerr_med, &ctx.rt, &exec, 0, 144)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let ms_sl = t_sl.elapsed().as_secs_f64() * 1_000.0;
         emit(
             &mut rows,
@@ -3055,7 +3045,7 @@ fn run_bh_bench(
             spin: opts.spin,
             ..SyntheticMadConfig::default()
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(rt_err)?;
         let g_gpu = KerrRenderConfig {
             width: 256,
             height: 144,
@@ -3067,7 +3057,7 @@ fn run_bh_bench(
         let _ = ctx
             .renderer
             .render_kerr_grmhd_frame(&g_gpu, &grid_b, &ctx.rt)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let ms_gr = t_gr.elapsed().as_secs_f64() * 1_000.0;
         emit(
             &mut rows,
@@ -3093,7 +3083,7 @@ fn run_bh_bench(
         let t_pl = Instant::now();
         let _ = pol
             .render_kerr_pol_frame(&ctx.rt, &p_gpu, opts.spin, FREQ_230_GHZ)
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let ms_pl = t_pl.elapsed().as_secs_f64() * 1_000.0;
         emit(
             &mut rows,
@@ -3109,8 +3099,8 @@ fn run_bh_bench(
                 unit: "mrays/s",
             },
         );
-        let pp = atome_astro_rt::gpu::GpuPostProc::new(&ctx.rt, &cache)
-            .map_err(|e| e.to_string())?;
+        let pp =
+            atome_astro_rt::gpu::GpuPostProc::new(&ctx.rt, &cache).map_err(rt_err)?;
         let img_pp = HdrImage::zeros(1_280, 720);
         let t_pp = Instant::now();
         let _ = pp
@@ -3120,7 +3110,7 @@ fn run_bh_bench(
                 DEFAULT_BLOOM_STRENGTH,
                 ToneMapMode::GargantuaOrange,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(rt_err)?;
         let ms_pp = t_pp.elapsed().as_secs_f64() * 1_000.0;
         emit(
             &mut rows,
@@ -3141,7 +3131,7 @@ fn run_bh_bench(
 
     if let Some(dir) = &opts.out_dir {
         use std::fmt::Write as _;
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(rt_err)?;
         let mut csv = String::from(
             "name,backend,width,height,spp,max_steps,wall_ms,throughput,unit\n",
         );
@@ -3178,35 +3168,32 @@ fn run_bh_bench(
             );
         }
         json.push_str("]\n");
-        fs::write(dir.join("bench_blackhole.csv"), csv).map_err(|e| e.to_string())?;
-        fs::write(dir.join("bench_blackhole.json"), json).map_err(|e| e.to_string())?;
+        fs::write(dir.join("bench_blackhole.csv"), csv).map_err(rt_err)?;
+        fs::write(dir.join("bench_blackhole.json"), json).map_err(rt_err)?;
     }
     Ok(())
 }
 
-#[allow(
-    clippy::print_stderr,
-    reason = "CLI binary reports errors to stderr before returning FAILURE"
-)]
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let opts = match parse_cli(&args) {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (log_cfg, rest_args) = match parse_global_log_args(&raw_args) {
+        Ok(pair) => pair,
+        Err(err) => return report_and_exit(&err),
+    };
+    if let Err(err) = init_logging(&log_cfg) {
+        return report_and_exit(&err);
+    }
+    let opts = match parse_cli(&rest_args) {
         Ok(Some(o)) => o,
         Ok(None) => {
             print_usage();
             return ExitCode::SUCCESS;
         }
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_and_exit(&err),
     };
     let mut gpu_ctx = match init_gpu_ctx(opts.gpu) {
         Ok(ctx) => ctx,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::FAILURE;
-        }
+        Err(err) => return report_and_exit(&err),
     };
     let medium = SchwarzschildDiskCorona::default();
     let res = match opts.mode {
@@ -3237,10 +3224,7 @@ fn main() -> ExitCode {
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::FAILURE
-        }
+        Err(err) => report_and_exit(&err),
     }
 }
 
@@ -3251,7 +3235,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_hero_parity_orbit_and_help_flags() -> Result<(), String> {
+    fn parses_hero_parity_orbit_and_help_flags() -> Result<(), AstroCliError> {
         let help = parse_cli(&["--help".into()])?;
         assert!(help.is_none());
 
@@ -3282,7 +3266,8 @@ mod tests {
             "--bloom".into(),
             "--resume".into(),
         ])?;
-        let opts = parsed.ok_or_else(|| "expected options".to_string())?;
+        let opts = parsed
+            .ok_or_else(|| AstroCliError::Runtime("expected options".to_owned()))?;
         assert_eq!(opts.mode, Mode::Orbit);
         assert_eq!(opts.width, 64);
         assert_eq!(opts.height, 48);
@@ -3296,11 +3281,11 @@ mod tests {
         assert_eq!(opts.seed, 0xDEAD_BEEF);
 
         let hero = parse_cli(&["--mode".into(), "hero".into()])?
-            .ok_or_else(|| "expected hero".to_string())?;
+            .ok_or_else(|| AstroCliError::Runtime("expected hero".to_owned()))?;
         assert_eq!(hero.mode, Mode::Hero);
 
         let imax = parse_cli(&["--mode".into(), "imax".into()])?
-            .ok_or_else(|| "expected imax".to_string())?;
+            .ok_or_else(|| AstroCliError::Runtime("expected imax".to_owned()))?;
         assert_eq!(imax.mode, Mode::Imax);
         assert_eq!(imax.width, IMAX_DEFAULT_WIDTH);
         assert_eq!(imax.height, IMAX_DEFAULT_HEIGHT);
@@ -3316,24 +3301,26 @@ mod tests {
             "--tile-height".into(),
             "128".into(),
         ])?
-        .ok_or_else(|| "expected imax_sm".to_string())?;
+        .ok_or_else(|| AstroCliError::Runtime("expected imax_sm".to_owned()))?;
         assert_eq!(imax_sm.width, 640);
         assert_eq!(imax_sm.height, 448);
         assert_eq!(imax_sm.tile_height, Some(128));
 
         let k_orb = parse_cli(&["--mode".into(), "kerr-orbit".into()])?
-            .ok_or_else(|| "expected kerr-orbit".to_string())?;
+            .ok_or_else(|| AstroCliError::Runtime("expected kerr-orbit".to_owned()))?;
         assert_eq!(k_orb.mode, Mode::KerrOrbit);
         assert_eq!(active_tonemap(&k_orb), ToneMapMode::LuptonAsinh);
 
         let k_conv = parse_cli(&["--mode".into(), "kerr-convergence".into()])?
-            .ok_or_else(|| "expected kerr-convergence".to_string())?;
+            .ok_or_else(|| {
+                AstroCliError::Runtime("expected kerr-convergence".to_owned())
+            })?;
         assert_eq!(k_conv.mode, Mode::KerrConvergence);
         Ok(())
     }
 
     #[test]
-    fn parses_kerr_live_and_orange_tonemap_flags() -> Result<(), String> {
+    fn parses_kerr_live_and_orange_tonemap_flags() -> Result<(), AstroCliError> {
         let k_live = parse_cli(&[
             "--mode".into(),
             "kerr-live".into(),
@@ -3344,7 +3331,7 @@ mod tests {
             "--tonemap".into(),
             "orange".into(),
         ])?
-        .ok_or_else(|| "expected kerr-live".to_string())?;
+        .ok_or_else(|| AstroCliError::Runtime("expected kerr-live".to_owned()))?;
         assert_eq!(k_live.mode, Mode::KerrLive);
         assert_eq!(k_live.frames, 240);
         assert!((k_live.duration - 60.0).abs() < 1.0e-12);
@@ -3357,7 +3344,9 @@ mod tests {
             "--tonemap".into(),
             "orange,asinh,aces".into(),
         ])?
-        .ok_or_else(|| "expected multi-tonemap kerr-live".to_string())?;
+        .ok_or_else(|| {
+            AstroCliError::Runtime("expected multi-tonemap kerr-live".to_owned())
+        })?;
         assert_eq!(multi.tonemap, Some(ToneMapMode::GargantuaOrange));
         assert_eq!(
             multi.tonemap_list,
@@ -3371,14 +3360,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_v030_kerr_grmhd_pol_and_flare_flags() -> Result<(), String> {
+    fn parses_v030_kerr_grmhd_pol_and_flare_flags() -> Result<(), AstroCliError> {
         let g = parse_cli(&[
             "--mode".into(),
             "kerr-grmhd".into(),
             "--synthetic-mad".into(),
             "--dual-tonemap".into(),
         ])?
-        .ok_or_else(|| "expected kerr-grmhd".to_string())?;
+        .ok_or_else(|| AstroCliError::Runtime("expected kerr-grmhd".to_owned()))?;
         assert_eq!(g.mode, Mode::KerrGrmhd);
         assert!(g.synthetic_mad);
         assert!(g.dual_tonemap);
@@ -3389,12 +3378,13 @@ mod tests {
             "--freq".into(),
             "345.0".into(),
         ])?
-        .ok_or_else(|| "expected kerr-pol".to_string())?;
+        .ok_or_else(|| AstroCliError::Runtime("expected kerr-pol".to_owned()))?;
         assert_eq!(p.mode, Mode::KerrPol);
         assert!((p.freq_ghz - 345.0).abs() < 1.0e-12);
 
-        let pp = parse_cli(&["--mode".into(), "kerr-pol-parity".into()])?
-            .ok_or_else(|| "expected kerr-pol-parity".to_string())?;
+        let pp = parse_cli(&["--mode".into(), "kerr-pol-parity".into()])?.ok_or_else(
+            || AstroCliError::Runtime("expected kerr-pol-parity".to_owned()),
+        )?;
         assert_eq!(pp.mode, Mode::KerrPolParity);
 
         let fl = parse_cli(&[
@@ -3409,7 +3399,7 @@ mod tests {
             "--flare-temp".into(),
             "14000".into(),
         ])?
-        .ok_or_else(|| "expected flare opts".to_string())?;
+        .ok_or_else(|| AstroCliError::Runtime("expected flare opts".to_owned()))?;
         assert!(fl.slow_light && fl.flare);
         assert!((fl.flare_radius - 2.6).abs() < 1.0e-12);
         assert!((fl.flare_width - 0.36).abs() < 1.0e-12);

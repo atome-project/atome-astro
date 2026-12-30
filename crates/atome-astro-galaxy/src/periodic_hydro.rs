@@ -1326,7 +1326,23 @@ pub fn run_periodic_sod_3d_at_res(m_side: u32, tiles_x_r: u32) -> SodResolutionP
     let mut tree = FlatLbvH::default();
     let mut h_by_p = vec![0.0_f64; n];
 
-    let _ = tree.rebuild_into(&state, &mut ws);
+    let failed_sod = |steps: u32, t_end: f64| SodResolutionPoint {
+        m_side: m_s,
+        tiles_x_r: txr,
+        n_particles: n,
+        steps,
+        t_end,
+        l1_rho: f64::NAN,
+        l2_rho: f64::NAN,
+        l1_pressure: f64::NAN,
+        l2_pressure: f64::NAN,
+        l1_vel: f64::NAN,
+        passed: false,
+    };
+    if let Err(e) = tree.rebuild_into(&state, &mut ws) {
+        tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+        return failed_sod(0, 0.0);
+    }
     compute_periodic_sph_density_h_grad_h(
         &state, &mut gas, &tree, &params, pbox, &mut omega,
     );
@@ -1388,7 +1404,10 @@ pub fn run_periodic_sod_3d_at_res(m_side: u32, tiles_x_r: u32) -> SodResolutionP
                 *u = (*u + hdt * du.get(i).copied().unwrap_or(0.0)).max(1.0e-5);
             }
         }
-        let _ = tree.rebuild_into(&state, &mut ws);
+        if let Err(e) = tree.rebuild_into(&state, &mut ws) {
+            tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+            break;
+        }
         compute_periodic_sph_density_h_grad_h(
             &state, &mut gas, &tree, &params, pbox, &mut omega,
         );
@@ -1416,7 +1435,10 @@ pub fn run_periodic_sod_3d_at_res(m_side: u32, tiles_x_r: u32) -> SodResolutionP
         steps = steps.saturating_add(1);
     }
 
-    let _ = tree.rebuild_into(&state, &mut ws);
+    if let Err(e) = tree.rebuild_into(&state, &mut ws) {
+        tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+        return failed_sod(steps, t);
+    }
     compute_periodic_sph_density_h_grad_h(
         &state, &mut gas, &tree, &params, pbox, &mut omega,
     );
@@ -1635,7 +1657,23 @@ pub fn run_periodic_sedov_3d_detailed(n_side: u32) -> SedovResolutionPoint {
 
     let e_init = total_energy(&state, &gas);
     let mut omega = vec![1.0_f64; n];
-    let _ = tree.rebuild_into(&state, &mut ws);
+    if let Err(e) = tree.rebuild_into(&state, &mut ws) {
+        tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+        return SedovResolutionPoint {
+            n_side,
+            n_particles: n,
+            r1_meas: 0.0,
+            r1_exact: 0.0,
+            r2_meas: 0.0,
+            r2_exact: 0.0,
+            exponent: 0.0,
+            rel_energy_err: f64::NAN,
+            l1_rho_profile: f64::NAN,
+            l2_rho_profile: f64::NAN,
+            l1_p_profile: f64::NAN,
+            passed: false,
+        };
+    }
     compute_periodic_sph_density_h_grad_h(
         &state, &mut gas, &tree, &params, pbox, &mut omega,
     );
@@ -1701,7 +1739,10 @@ pub fn run_periodic_sedov_3d_detailed(n_side: u32) -> SedovResolutionPoint {
                 *u = (*u + hdt * du.get(i).copied().unwrap_or(0.0)).max(1.0e-6);
             }
         }
-        let _ = tree.rebuild_into(&state, &mut ws);
+        if let Err(e) = tree.rebuild_into(&state, &mut ws) {
+            tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+            break;
+        }
         compute_periodic_sph_density_h_grad_h(
             &state, &mut gas, &tree, &params, pbox, &mut omega,
         );

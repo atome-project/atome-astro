@@ -11,9 +11,14 @@
 
 set -euo pipefail
 
+log_info() { printf '%s [INFO] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+log_warn() { printf '%s [WARN] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+log_err()  { printf '%s [ERROR] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+trap 'rc=$?; log_err "exit=${rc} line=${LINENO} cmd=${BASH_COMMAND}"' ERR
+
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 <frame_dir> [prefix=orbit] [fps=24]" >&2
-  exit 1
+  log_err "usage: $0 <frame_dir> [prefix=orbit] [fps=24]"
+  exit 2
 fi
 
 FRAME_DIR="$1"
@@ -21,7 +26,7 @@ PREFIX="${2:-orbit}"
 FPS="${3:-24}"
 
 if ! command -v ffmpeg >/dev/null 2>&1; then
-  echo "error: ffmpeg not found in PATH" >&2
+  log_err "ffmpeg not found in PATH"
   exit 1
 fi
 

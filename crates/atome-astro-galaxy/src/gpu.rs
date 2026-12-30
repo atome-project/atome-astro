@@ -4459,6 +4459,9 @@ mod live {
                 .mut_u32(&mut sc.cq_status, n_sz)
                 .u32(&n)
                 .launch_1d(n_blk_u32, DEFAULT_BLOCK_DIM)?;
+            let mut host_status = vec![0_u32; n_sz];
+            rt.dtoh_into(s, &sc.cq_status, &mut host_status)?;
+            Self::check_cq_status(&host_status, "compact_queue_block_scan")?;
             GpuLaunch::new(s, &self.cq_scan_blocks, desc_sblk)
                 .const_u32(&sc.cq_blk_tot, n_blk)
                 .mut_u32(&mut sc.cq_blk_off, n_blk)
@@ -4466,6 +4469,9 @@ mod live {
                 .mut_u32(&mut sc.cq_scan_status, 1)
                 .u32(&n_blk_u32)
                 .launch_1d(1, DEFAULT_BLOCK_DIM)?;
+            let mut host_scan_status = [0_u32; 1];
+            rt.dtoh_into(s, &sc.cq_scan_status, &mut host_scan_status)?;
+            Self::check_cq_status(&host_scan_status, "compact_queue_scan_blocks")?;
             GpuLaunch::new(s, &self.cq_compact, desc_cmp)
                 .const_u32(&sc.gas_gi_in, n_sz)
                 .const_u8(&sc.gas_flag, n_sz)
@@ -4476,7 +4482,20 @@ mod live {
                 .mut_u32(&mut sc.cq_offsets, n_sz + 1)
                 .mut_u32(&mut sc.cq_status, n_sz)
                 .u32(&n)
-                .launch_1d(n_blk_u32, DEFAULT_BLOCK_DIM)
+                .launch_1d(n_blk_u32, DEFAULT_BLOCK_DIM)?;
+            rt.dtoh_into(s, &sc.cq_status, &mut host_status)?;
+            Self::check_cq_status(&host_status, "compact_queue")
+        }
+
+        fn check_cq_status(status: &[u32], kernel: &str) -> Result<(), McError> {
+            if let Some((idx, &code)) = status.iter().enumerate().find(|&(_, &c)| c != 0)
+            {
+                let name = atome_mc_cuda::driver::decode_kernel_status(code);
+                return Err(McError::Launch(format!(
+                    "{kernel} failed at index {idx}: code={code} ({name})"
+                )));
+            }
+            Ok(())
         }
 
         /// Launches `galaxy_lbvh_morton_codes` for `n` particles.
@@ -5927,8 +5946,16 @@ mod tests {
     fn gpu_galaxy_quad_f32_matches_cpu_parity() -> Result<(), McError> {
         use crate::ic::{GalaxyIcConfig, GalaxyPreset, generate_galaxy};
         use crate::lbvh::{CompactParticlesF32, CompactQuadLbvh, FlatLbvH};
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache};
-        let require = std::env::var("ATOME_REQUIRE_GPU").as_deref() == Ok("1");
+        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(
+                !require,
+                "gpu_galaxy_quad_f32_matches_cpu_parity: GPU required but absent"
+            );
+            eprintln!("[gpu-test] gpu_galaxy_quad_f32_matches_cpu_parity: skipped");
+            return Ok(());
+        }
         let rt = match CudaRuntime::try_init(0) {
             Ok(r) => r,
             Err(e) if !require => {

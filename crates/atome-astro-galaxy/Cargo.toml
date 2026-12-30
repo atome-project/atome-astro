@@ -35,6 +35,13 @@ atome-astro-kernel.workspace = true
 atome-mc-kernel.workspace = true
 atome-mc-cuda.workspace = true
 atome-astro-rt.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[package.metadata.cargo-machete]
+# Shared error/logging runtime is re-exported via `atome_astro_rt::cli`.
+ignored = ["thiserror", "tracing-subscriber"]
 
 
 # - lints section                                                                    - #

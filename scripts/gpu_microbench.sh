@@ -3,6 +3,11 @@
 # GPU microbenchmark & ptxas spill/register harness for atome-astro (Stars, BH, Galaxy).
 set -euo pipefail
 
+log_info() { printf '%s [INFO] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+log_warn() { printf '%s [WARN] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+log_err()  { printf '%s [ERROR] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+trap 'rc=$?; log_err "exit=${rc} line=${LINENO} cmd=${BASH_COMMAND}"' ERR
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -179,6 +184,7 @@ if [[ "${SUITE}" == "all" || "${SUITE}" == "ptx" ]]; then
   echo "=== [1/5] Hardened nvcc -cubin -Xptxas=-v (${SM_ARCH}, strict 0-spill) ==="
   PTX_TMP="$(mktemp -d)"
   trap 'rm -rf "${PTX_TMP}"' EXIT
+  log_info "Starting hardened nvcc -cubin -Xptxas=-v (${SM_ARCH}, strict 0-spill)"
   PTX_LOG="${OUT_DIR}/ptxas_raw.log"
   : > "${PTX_LOG}"
   for cu in crates/atome-astro-*/kernels/*.cu; do

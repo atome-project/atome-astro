@@ -13,6 +13,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use atome_astro_rt::cli::{
+    AstroCliError, init_logging, parse_global_log_args, report_and_exit,
+};
 use atome_astro_rt::ppm::{
     HdrImage, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance_in_place,
     write_hdr_downsampled_preview_ppm_mode, write_hdr_ppm_p6_streaming_mode,
@@ -122,16 +125,17 @@ impl Default for CliOpts {
     }
 }
 
-fn parse_u64_hex_or_dec(s: &str) -> Result<u64, String> {
+fn parse_u64_hex_or_dec(s: &str) -> Result<u64, AstroCliError> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex seed '{s}': {e}"))
+        u64::from_str_radix(hex, 16)
+            .map_err(|e| AstroCliError::Usage(format!("invalid hex seed '{s}': {e}")))
     } else {
         s.parse::<u64>()
-            .map_err(|e| format!("invalid seed '{s}': {e}"))
+            .map_err(|e| AstroCliError::Usage(format!("invalid seed '{s}': {e}")))
     }
 }
 
-fn parse_tonemaps(s: &str) -> Result<Vec<ToneMapMode>, String> {
+fn parse_tonemaps(s: &str) -> Result<Vec<ToneMapMode>, AstroCliError> {
     let mut out = Vec::new();
     for tok in s.split(',') {
         let t = tok.trim();
@@ -149,7 +153,7 @@ fn parse_tonemaps(s: &str) -> Result<Vec<ToneMapMode>, String> {
                     ToneMapMode::MonochromeBw,
                 ]);
             }
-            _ => return Err(format!("unknown tonemap '{t}'")),
+            _ => return Err(AstroCliError::Usage(format!("unknown tonemap '{t}'"))),
         }
     }
     if out.is_empty() {
@@ -169,19 +173,18 @@ fn tonemap_tag(m: ToneMapMode) -> &'static str {
 }
 
 #[allow(clippy::too_many_lines, reason = "CLI flag parser table")]
-fn parse_args() -> Result<CliOpts, String> {
+fn parse_args(args: &[String]) -> Result<Option<CliOpts>, AstroCliError> {
     let mut opts = CliOpts::default();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0_usize;
     while i < args.len() {
         let flag = args.get(i).map_or("", String::as_str);
-        let next = |idx: usize| -> Result<&str, String> {
+        let next = |idx: usize| -> Result<&str, AstroCliError> {
             args.get(idx + 1)
                 .map(String::as_str)
-                .ok_or_else(|| format!("missing value for {flag}"))
+                .ok_or_else(|| AstroCliError::Usage(format!("missing value for {flag}")))
         };
         match flag {
-            "--help" | "-h" => return Err("HELP".to_owned()),
+            "--help" | "-h" => return Ok(None),
             "--mode" => {
                 next(i)?.clone_into(&mut opts.mode);
                 i += 1;
@@ -193,7 +196,11 @@ fn parse_args() -> Result<CliOpts, String> {
                     "blue-supergiant" => StarPreset::BlueSupergiant,
                     "red-giant" => StarPreset::RedGiant,
                     "wolf-rayet" => StarPreset::WolfRayet,
-                    v => return Err(format!("unknown --star-type '{v}'")),
+                    v => {
+                        return Err(AstroCliError::Usage(format!(
+                            "unknown --star-type '{v}'"
+                        )));
+                    }
                 };
                 i += 1;
             }
@@ -202,7 +209,11 @@ fn parse_args() -> Result<CliOpts, String> {
                     "snia-w7" => SupernovaPreset::SnIaW7,
                     "type-ii" | "snia-remnant" => SupernovaPreset::TypeIiCoreCollapse,
                     "kilonova" => SupernovaPreset::KilonovaGw170817,
-                    v => return Err(format!("unknown --sn-type '{v}'")),
+                    v => {
+                        return Err(AstroCliError::Usage(format!(
+                            "unknown --sn-type '{v}'"
+                        )));
+                    }
                 };
                 i += 1;
             }
@@ -212,66 +223,96 @@ fn parse_args() -> Result<CliOpts, String> {
                     "ap4" => NuclearEos::Ap4,
                     "mpa1" => NuclearEos::Mpa1,
                     "h4" => NuclearEos::H4,
-                    v => return Err(format!("unknown --eos '{v}'")),
+                    v => {
+                        return Err(AstroCliError::Usage(format!("unknown --eos '{v}'")));
+                    }
                 };
                 i += 1;
             }
             "--mass-msun" => {
-                opts.mass_msun = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.mass_msun = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--spin-hz" => {
-                opts.spin_hz = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.spin_hz = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--polytrope-n" => {
-                opts.polytrope_n = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.polytrope_n = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--beta" => {
-                opts.beta = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.beta = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--day" => {
-                opts.day = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.day = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--particles" => {
-                opts.particles = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.particles = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--steps" => {
-                opts.steps = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.steps = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--warmup" => {
-                opts.warmup = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.warmup = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--iters" => {
-                opts.iters = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.iters = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--width" => {
-                opts.width = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.width = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 opts.width_set = true;
                 i += 1;
             }
             "--height" => {
-                opts.height = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.height = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 opts.height_set = true;
                 i += 1;
             }
             "--imax" => opts.imax = true,
             "--tile-height" => {
-                opts.tile_height = next(i)?.parse().map_err(|e| format!("{e}"))?;
+                opts.tile_height = next(i)?
+                    .parse()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 i += 1;
             }
             "--resume" => opts.resume = true,
             "--threads" => {
-                let t = next(i)?.parse::<usize>().map_err(|e| format!("{e}"))?;
+                let t = next(i)?
+                    .parse::<usize>()
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?;
                 if t == 0 {
-                    return Err("--threads must be positive".to_owned());
+                    return Err(AstroCliError::Usage(
+                        "--threads must be positive".to_owned(),
+                    ));
                 }
                 opts.threads = Some(t);
                 i += 1;
@@ -287,7 +328,7 @@ fn parse_args() -> Result<CliOpts, String> {
             "--sharpen" => {
                 opts.sharpen = next(i)?
                     .parse::<f64>()
-                    .map_err(|e| format!("{e}"))?
+                    .map_err(|e| AstroCliError::Usage(format!("{e}")))?
                     .clamp(0.0, 3.0);
                 i += 1;
             }
@@ -300,7 +341,9 @@ fn parse_args() -> Result<CliOpts, String> {
                 opts.out_dir = PathBuf::from(next(i)?);
                 i += 1;
             }
-            other => return Err(format!("unknown flag '{other}'")),
+            other => {
+                return Err(AstroCliError::Usage(format!("unknown flag '{other}'")));
+            }
         }
         i += 1;
     }
@@ -314,13 +357,16 @@ fn parse_args() -> Result<CliOpts, String> {
         opts.bloom = true;
     }
     if opts.tile_height == 0 {
-        return Err("--tile-height must be positive".to_owned());
+        return Err(AstroCliError::Usage(
+            "--tile-height must be positive".to_owned(),
+        ));
     }
-    Ok(opts)
+    Ok(Some(opts))
 }
 
 fn write_line(msg: &str) {
     let mut out = io::stdout().lock();
+    // Best-effort stdout write for deterministic CLI machine-parsed lines.
     let _ = writeln!(out, "{msg}");
 }
 
@@ -393,30 +439,36 @@ fn save_tile_checkpoint(
     path: &Path,
     hdr: &[u8; TILE_HEADER_BYTES],
     src_slice: &[[f32; 3]],
-) -> Result<(), String> {
+) -> Result<(), AstroCliError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent)
+            .map_err(|e| AstroCliError::io("create checkpoint dir", e))?;
     }
     let tmp = path.with_extension("hdrf32.tmp");
-    let file = File::create(&tmp).map_err(|e| e.to_string())?;
+    let file =
+        File::create(&tmp).map_err(|e| AstroCliError::io("create checkpoint file", e))?;
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-    writer.write_all(hdr).map_err(|e| e.to_string())?;
+    writer
+        .write_all(hdr)
+        .map_err(|e| AstroCliError::io("write checkpoint header", e))?;
     for px in src_slice {
         writer
             .write_all(&px[0].to_le_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
         writer
             .write_all(&px[1].to_le_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
         writer
             .write_all(&px[2].to_le_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
     }
-    writer.flush().map_err(|e| e.to_string())?;
+    writer
+        .flush()
+        .map_err(|e| AstroCliError::io("flush checkpoint file", e))?;
     drop(writer);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    fs::rename(&tmp, path).map_err(|e| AstroCliError::io("rename checkpoint file", e))
 }
 
 fn save_hdr_tonemaps(
@@ -427,8 +479,8 @@ fn save_hdr_tonemaps(
     bloom: bool,
     telescope: bool,
     sharpen: f64,
-) -> Result<(), String> {
-    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+) -> Result<(), AstroCliError> {
+    fs::create_dir_all(out_dir).map_err(|e| AstroCliError::io("mkdir failed", e))?;
     if telescope && sharpen > 0.0 {
         apply_telescope_hdr_enhance_in_place(
             &mut img,
@@ -447,14 +499,14 @@ fn save_hdr_tonemaps(
             let full_name = format!("{stem}_18k_{tag}.ppm");
             let full_path = out_dir.join(full_name);
             let _ = write_hdr_ppm_p6_streaming_mode(&full_path, src, bloom_s, m)
-                .map_err(|e| format!("write ppm failed: {e}"))?;
+                .map_err(|e| AstroCliError::io("write ppm failed", e))?;
             write_line(&format!("SAVED {}", full_path.display()));
             let prev_name = format!("{stem}_preview_4k_{tag}.ppm");
             let prev_path = out_dir.join(prev_name);
             let _ = write_hdr_downsampled_preview_ppm_mode(
                 &prev_path, src, bloom_s, 4_096, m,
             )
-            .map_err(|e| format!("write preview ppm failed: {e}"))?;
+            .map_err(|e| AstroCliError::io("write preview ppm failed", e))?;
             write_line(&format!("SAVED {}", prev_path.display()));
         } else {
             let name = if modes.len() == 1 {
@@ -464,7 +516,7 @@ fn save_hdr_tonemaps(
             };
             let path = out_dir.join(name);
             let _ = write_hdr_ppm_p6_streaming_mode(&path, src, bloom_s, m)
-                .map_err(|e| format!("write ppm failed: {e}"))?;
+                .map_err(|e| AstroCliError::io("write ppm failed", e))?;
             write_line(&format!("SAVED {}", path.display()));
         }
     }
@@ -578,15 +630,14 @@ fn run_parity_mode() {
     ));
 }
 
-fn run_verify_mode() -> Result<(), String> {
+fn run_verify_mode() -> Result<(), AstroCliError> {
     // E1: Lane-Emden + TDE SPH + t^-5/3 fallback slope.
     let tde_cfg = TdeConfig {
         n_particles: 128,
         ..TdeConfig::default()
     };
-    let (mut state, mut gas) =
-        generate_tde_polytrope_ic(&tde_cfg).map_err(|e| format!("{e}"))?;
-    step_tde_sph(&mut state, &mut gas, &tde_cfg, 4).map_err(|e| format!("{e}"))?;
+    let (mut state, mut gas) = generate_tde_polytrope_ic(&tde_cfg)?;
+    step_tde_sph(&mut state, &mut gas, &tde_cfg, 4)?;
     let td = compute_tde_fallback_diagnostics(&state, &tde_cfg);
     write_line(&format!(
         "VERIFY_E1_TDE xi1={:.5} mass_param={:.5} bound={:.4} slope={:.4}",
@@ -596,7 +647,9 @@ fn run_verify_mode() -> Result<(), String> {
         || !(0.35..=0.65).contains(&td.bound_fraction)
         || (td.fallback_slope - (-5.0 / 3.0)).abs() > 0.05
     {
-        return Err("E1 TDE verification failed".into());
+        return Err(AstroCliError::GateFailed(
+            "E1 TDE verification failed".into(),
+        ));
     }
 
     // E2: TOV M(R) + NICER self-lensing.
@@ -617,11 +670,13 @@ fn run_verify_mode() -> Result<(), String> {
         || nicer.visible_surface_fraction <= 0.55
         || nicer.beloborodov_max_rel_err >= 0.03
     {
-        return Err("E2 TOV/NICER verification failed".into());
+        return Err(AstroCliError::GateFailed(
+            "E2 TOV/NICER verification failed".into(),
+        ));
     }
 
     // E3: Solar SSM + CRAM-16 fusion + Neckel & Labs (1994).
-    let sol = solve_stellar_structure(StarPreset::Solar).map_err(|e| format!("{e}"))?;
+    let sol = solve_stellar_structure(StarPreset::Solar)?;
     let nl = run_neckel_labs_benchmark(&sol);
     write_line(&format!(
         "VERIFY_E3_STAR tc={:.3e} rhoc={:.1} eps={:.2} xh_100myr={:.5} \
@@ -636,15 +691,16 @@ fn run_verify_mode() -> Result<(), String> {
         nl.max_rms
     ));
     if nl.max_rms >= 0.025 || sol.eps_core_erg_g_s <= 0.0 {
-        return Err("E3 stellar verification failed".into());
+        return Err(AstroCliError::GateFailed(
+            "E3 stellar verification failed".into(),
+        ));
     }
 
     // E4: CRAM-16 Bateman + W7 Arnett light curve + Si II 6355 P-Cygni.
     let mut max_bat_err = 0.0_f64;
     for day in [1.0_f64, 8.764, 30.0, 120.0, 400.0] {
         let ts = day * 86_400.0;
-        let num = solve_ni56_decay_cram16(ts, [1.0, 0.0, 0.0], 1)
-            .map_err(|e| format!("{e}"))?;
+        let num = solve_ni56_decay_cram16(ts, [1.0, 0.0, 0.0], 1)?;
         let ex = bateman_ni56_exact(ts);
         for k in 0..3 {
             let err = (num[k] - ex[k]).abs();
@@ -653,8 +709,7 @@ fn run_verify_mode() -> Result<(), String> {
             }
         }
     }
-    let lc = compute_supernova_lightcurve_mc(SupernovaPreset::SnIaW7, 0x5E4A)
-        .map_err(|e| format!("{e}"))?;
+    let lc = compute_supernova_lightcurve_mc(SupernovaPreset::SnIaW7, 0x5E4A)?;
     let spec = synthesize_pcygni_spectrum(SupernovaPreset::SnIaW7, 18.0);
     write_line(&format!(
         "VERIFY_E4_SN cram_bateman_err={:.3e} w7_tpeak={:.2}d \
@@ -671,13 +726,25 @@ fn run_verify_mode() -> Result<(), String> {
         || !(0.85..=1.18).contains(&lc.arnett_ratio)
         || !(6_050.0..=6_220.0).contains(&spec.si_ii_trough_ang)
     {
-        return Err("E4 supernova verification failed".into());
+        return Err(AstroCliError::GateFailed(
+            "E4 supernova verification failed".into(),
+        ));
     }
     write_line("STARS_VERIFY=PASS");
     Ok(())
 }
 
-fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
+#[allow(
+    clippy::too_many_lines,
+    reason = "CPU and CUDA benchmark table with fail-closed GPU guard"
+)]
+fn run_bench_mode(opts: &CliOpts) -> Result<(), AstroCliError> {
+    #[cfg(not(feature = "cuda"))]
+    if opts.gpu {
+        return Err(AstroCliError::GpuUnavailable(
+            "--gpu requires rebuilding atome-stars with --features cuda".into(),
+        ));
+    }
     let w = 256_usize;
     let h = 144_usize;
     let n_px = u32::try_from(w * h).unwrap_or(1);
@@ -691,15 +758,13 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
         let t0 = Instant::now();
         match name {
             "tde_stream" => {
-                let _ = render_tde_cpu(&TdeConfig::default(), 2, w, h)
-                    .map_err(|e| format!("{e}"))?;
+                let _ = render_tde_cpu(&TdeConfig::default(), 2, w, h)?;
             }
             "pulsar_sly4" => {
                 let _ = render_pulsar_cpu(&PulsarConfig::default(), w, h);
             }
             "star_solar" => {
-                let _ = render_star_cpu(StarPreset::Solar, w, h, opts.seed)
-                    .map_err(|e| format!("{e}"))?;
+                let _ = render_star_cpu(StarPreset::Solar, w, h, opts.seed)?;
             }
             _ => {
                 let _ = render_supernova_cpu(
@@ -708,8 +773,7 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
                     w,
                     h,
                     opts.seed,
-                )
-                .map_err(|e| format!("{e}"))?;
+                )?;
             }
         }
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
@@ -721,8 +785,7 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
     }
     #[cfg(feature = "cuda")]
     if opts.gpu {
-        let renderer = atome_astro_stars::gpu::GpuStarsRenderer::new()
-            .map_err(|e| format!("{e}"))?;
+        let renderer = atome_astro_stars::gpu::GpuStarsRenderer::new()?;
         let gw = opts.width;
         let gh = opts.height;
         let gn = u32::try_from(gw.saturating_mul(gh)).unwrap_or(1);
@@ -766,9 +829,8 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
         let dummy_field = [0.0_f64; 1];
         for (name, desc, u) in gcases {
             let t0 = Instant::now();
-            let _ = renderer
-                .render_kernel(desc, &u, &dummy_field, 0, gw, gh, opts.seed)
-                .map_err(|e| format!("{e}"))?;
+            let _ =
+                renderer.render_kernel(desc, &u, &dummy_field, 0, gw, gh, opts.seed)?;
             let ms = t0.elapsed().as_secs_f64() * 1_000.0;
             let mrays = (f64::from(gn) / 1.0e6) / (ms / 1_000.0).max(1.0e-9);
             write_line(&format!(
@@ -784,8 +846,15 @@ fn run_bench_mode(opts: &CliOpts) -> Result<(), String> {
     clippy::too_many_lines,
     reason = "7-workload GPU/CPU microbench runner"
 )]
-fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
-    fs::create_dir_all(&opts.out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+fn run_microbench_mode(opts: &CliOpts) -> Result<(), AstroCliError> {
+    #[cfg(not(feature = "cuda"))]
+    if opts.gpu {
+        return Err(AstroCliError::GpuUnavailable(
+            "--gpu requires rebuilding atome-stars with --features cuda".into(),
+        ));
+    }
+    fs::create_dir_all(&opts.out_dir)
+        .map_err(|e| AstroCliError::io("mkdir failed", e))?;
     let imax_px = 226_584_000.0_f64;
     let iters = opts.iters.max(1);
     let workloads: [(&str, &atome_mc_cuda::launch::KernelDescriptor, [f64; 24]); 7] = [
@@ -831,8 +900,7 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
         let gw = if opts.width_set { opts.width } else { 1_920 };
         let gh = if opts.height_set { opts.height } else { 1_080 };
         let gn_f = f64::from(u32::try_from(gw.saturating_mul(gh)).unwrap_or(1));
-        let renderer = atome_astro_stars::gpu::GpuStarsRenderer::new()
-            .map_err(|e| format!("{e}"))?;
+        let renderer = atome_astro_stars::gpu::GpuStarsRenderer::new()?;
         let csv_path = opts.out_dir.join("stars_gpu_microbench.csv");
         let mut csv = String::from(
             "name,kernel,width,height,warmup,iters,min_ms,median_ms,mean_ms,\
@@ -840,19 +908,17 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
         );
         for (name, desc, u) in &workloads {
             let dummy = [0.0_f64; 1];
-            let st = renderer
-                .bench_kernel_only(
-                    desc,
-                    u,
-                    &dummy,
-                    0,
-                    gw,
-                    gh,
-                    opts.seed,
-                    opts.warmup,
-                    iters,
-                )
-                .map_err(|e| format!("{e}"))?;
+            let st = renderer.bench_kernel_only(
+                desc,
+                u,
+                &dummy,
+                0,
+                gw,
+                gh,
+                opts.seed,
+                opts.warmup,
+                iters,
+            )?;
             let thr = (gn_f / 1.0e6) / (st.median_ms / 1_000.0).max(1.0e-9);
             let est_18k_s = (st.median_ms / 1_000.0) * (imax_px / gn_f);
             write_line(&format!(
@@ -883,7 +949,8 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
             );
             csv.push_str(&row);
         }
-        fs::write(&csv_path, csv).map_err(|e| format!("write csv failed: {e}"))?;
+        fs::write(&csv_path, csv)
+            .map_err(|e| AstroCliError::io("write csv failed", e))?;
         return Ok(());
     }
 
@@ -896,7 +963,7 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
         "name,kernel,width,height,warmup,iters,min_ms,median_ms,mean_ms,\
          p95_ms,thr_mrays_s,est_18k_s\n",
     );
-    let run_cpu_one = |name: &str, u: &[f64; 24]| -> Result<(), String> {
+    let run_cpu_one = |name: &str, u: &[f64; 24]| -> Result<(), AstroCliError> {
         match name {
             "tde_stream" => {
                 let nodes = build_tde_stream_nodes(u[13], u[14]);
@@ -915,12 +982,10 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
                 let _ = render_pulsar_cpu(&PulsarConfig::default(), cw, ch);
             }
             "star_solar" => {
-                let _ = render_star_cpu(StarPreset::Solar, cw, ch, opts.seed)
-                    .map_err(|e| format!("{e}"))?;
+                let _ = render_star_cpu(StarPreset::Solar, cw, ch, opts.seed)?;
             }
             "star_wolf_rayet" => {
-                let _ = render_star_cpu(StarPreset::WolfRayet, cw, ch, opts.seed)
-                    .map_err(|e| format!("{e}"))?;
+                let _ = render_star_cpu(StarPreset::WolfRayet, cw, ch, opts.seed)?;
             }
             "type_ii_supernova" => {
                 let _ = render_supernova_cpu(
@@ -929,8 +994,7 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
                     cw,
                     ch,
                     opts.seed,
-                )
-                .map_err(|e| format!("{e}"))?;
+                )?;
             }
             "snia_w7" => {
                 let _ = render_supernova_cpu(
@@ -939,8 +1003,7 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
                     cw,
                     ch,
                     opts.seed,
-                )
-                .map_err(|e| format!("{e}"))?;
+                )?;
             }
             _ => {
                 let _ = render_supernova_cpu(
@@ -949,8 +1012,7 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
                     cw,
                     ch,
                     opts.seed,
-                )
-                .map_err(|e| format!("{e}"))?;
+                )?;
             }
         }
         Ok(())
@@ -981,7 +1043,7 @@ fn run_microbench_mode(opts: &CliOpts) -> Result<(), String> {
         );
         csv.push_str(&row);
     }
-    fs::write(&csv_path, csv).map_err(|e| format!("write csv failed: {e}"))?;
+    fs::write(&csv_path, csv).map_err(|e| AstroCliError::io("write csv failed", e))?;
     Ok(())
 }
 
@@ -1000,29 +1062,32 @@ fn render_hdr_tiled_or_full<F>(
     field_f64: &[f64],
     field_n: u32,
     cpu_eval: F,
-    cpu_fallback_full: impl FnOnce() -> Result<HdrImage, String>,
-) -> Result<HdrImage, String>
+    cpu_fallback_full: impl FnOnce() -> Result<HdrImage, AstroCliError>,
+) -> Result<HdrImage, AstroCliError>
 where
     F: Fn(u32, u32, u32, u32) -> [f64; 3] + Sync,
 {
+    #[cfg(not(feature = "cuda"))]
+    if opts.gpu {
+        return Err(AstroCliError::GpuUnavailable(
+            "--gpu requires rebuilding atome-stars with --features cuda".into(),
+        ));
+    }
     let n_px = opts.width.saturating_mul(opts.height);
     let use_tiles = opts.imax || opts.resume || n_px > TILE_AUTO_PIXELS;
     if !use_tiles {
         #[cfg(feature = "cuda")]
         if opts.gpu {
-            let r = atome_astro_stars::gpu::GpuStarsRenderer::new()
-                .map_err(|e| format!("{e}"))?;
-            return r
-                .render_kernel(
-                    desc,
-                    u,
-                    field_f64,
-                    field_n,
-                    opts.width,
-                    opts.height,
-                    opts.seed,
-                )
-                .map_err(|e| format!("{e}"));
+            let r = atome_astro_stars::gpu::GpuStarsRenderer::new()?;
+            return Ok(r.render_kernel(
+                desc,
+                u,
+                field_f64,
+                field_n,
+                opts.width,
+                opts.height,
+                opts.seed,
+            )?);
         }
         let _ = (desc, u, field_f64, field_n, &cpu_eval);
         return cpu_fallback_full();
@@ -1033,15 +1098,13 @@ where
     let mut img = HdrImage::zeros(opts.width, opts.height);
     let tiles_dir = opts.out_dir.join("tiles");
     if opts.resume {
-        fs::create_dir_all(&tiles_dir).map_err(|e| format!("mkdir tiles failed: {e}"))?;
+        fs::create_dir_all(&tiles_dir)
+            .map_err(|e| AstroCliError::io("mkdir tiles failed", e))?;
     }
 
     #[cfg(feature = "cuda")]
     let gpu_renderer = if opts.gpu {
-        Some(
-            atome_astro_stars::gpu::GpuStarsRenderer::new()
-                .map_err(|e| format!("{e}"))?,
-        )
+        Some(atome_astro_stars::gpu::GpuStarsRenderer::new()?)
     } else {
         None
     };
@@ -1083,8 +1146,7 @@ where
                         row_start,
                         th,
                         opts.seed,
-                    )
-                    .map_err(|e| format!("{e}"))?
+                    )?
                 } else {
                     render_cpu_tile(&cpu_eval, opts, row_start, th)
                 }
@@ -1132,7 +1194,7 @@ where
 }
 
 #[allow(clippy::too_many_lines, reason = "top-level CLI mode dispatch")]
-fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
+fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
     match opts.mode.as_str() {
         "tde" => {
             let cfg = TdeConfig {
@@ -1142,11 +1204,9 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
                 seed: opts.seed,
                 ..TdeConfig::default()
             };
-            let (mut state, mut gas) =
-                generate_tde_polytrope_ic(&cfg).map_err(|e| format!("{e}"))?;
+            let (mut state, mut gas) = generate_tde_polytrope_ic(&cfg)?;
             if opts.steps > 0 {
-                step_tde_sph(&mut state, &mut gas, &cfg, opts.steps)
-                    .map_err(|e| format!("{e}"))?;
+                step_tde_sph(&mut state, &mut gas, &cfg, opts.steps)?;
             }
             let d = compute_tde_fallback_diagnostics(&state, &cfg);
             write_line(&format!(
@@ -1256,8 +1316,7 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
             )
         }
         "star" => {
-            let model =
-                solve_stellar_structure(opts.star_type).map_err(|e| format!("{e}"))?;
+            let model = solve_stellar_structure(opts.star_type)?;
             let (shell_tbl, n_shells) = pack_stellar_shell_table(&model);
             write_line(&format!(
                 "STAR_DIAG type={} teff={:.0}K tc={:.3e}K eps={:.2}",
@@ -1324,10 +1383,8 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
         }
         "supernova" => {
             let (shell_tbl, n_shells, q_norm) =
-                pack_supernova_shell_table(opts.sn_type, opts.day)
-                    .map_err(|e| format!("{e}"))?;
-            let lc = compute_supernova_lightcurve_mc(opts.sn_type, opts.seed)
-                .map_err(|e| format!("{e}"))?;
+                pack_supernova_shell_table(opts.sn_type, opts.day)?;
+            let lc = compute_supernova_lightcurve_mc(opts.sn_type, opts.seed)?;
             write_line(&format!(
                 "SN_DIAG type={} tpeak={:.2}d lpeak={:.3e} arnett={:.3}",
                 opts.sn_type.name(),
@@ -1390,7 +1447,7 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
         "verify-oracles" => run_verify_oracles_mode(opts),
         "bench" => run_bench_mode(opts),
         "microbench" => run_microbench_mode(opts),
-        other => Err(format!("unknown --mode '{other}'")),
+        other => Err(AstroCliError::Usage(format!("unknown --mode '{other}'"))),
     }
 }
 
@@ -1398,10 +1455,9 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), String> {
     clippy::too_many_lines,
     reason = "prints and writes CSV tables for all 5 Track E quantitative oracles"
 )]
-fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
+fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), AstroCliError> {
     use std::fmt::Write as _;
-    let rep =
-        atome_astro_stars::oracles::run_stars_oracles().map_err(|e| format!("{e}"))?;
+    let rep = atome_astro_stars::oracles::run_stars_oracles()?;
     for r in &rep.tov {
         write_line(&format!(
             "ORACLE_TOV eos={} m_max={:.4}(ref={:.3},err={:.2}%) \
@@ -1472,7 +1528,8 @@ fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
         if rep.passed { "PASS" } else { "FAIL" }
     ));
 
-    fs::create_dir_all(&opts.out_dir).map_err(|e| format!("{e}"))?;
+    fs::create_dir_all(&opts.out_dir)
+        .map_err(|e| AstroCliError::io("create oracle out_dir", e))?;
     let mut tov_csv = String::from(
         "eos,m_max_msun,ref_m_max_msun,m_max_rel_err,r_14_km,\
          ref_r_14_km,r_14_rel_err,passed\n",
@@ -1492,7 +1549,7 @@ fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
         );
     }
     fs::write(opts.out_dir.join("oracle_tov_eos.csv"), tov_csv)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| AstroCliError::io("write oracle_tov_eos.csv", e))?;
 
     let mut nic_csv = String::from("bin,phase,flux,rvm_evpa_rad\n");
     for (i, (&fl, &ev)) in rep
@@ -1506,7 +1563,7 @@ fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
         let _ = writeln!(nic_csv, "{i},{ph:.6},{fl:.6e},{ev:.6}");
     }
     fs::write(opts.out_dir.join("oracle_nicer_pulse.csv"), nic_csv)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| AstroCliError::io("write oracle_nicer_pulse.csv", e))?;
 
     let limb_csv = format!(
         "lambda_nm,rms\n373.7,{:.6}\n450.0,{:.6}\n550.0,{:.6}\n\
@@ -1518,7 +1575,7 @@ fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
         rep.limb.rms_850nm,
     );
     fs::write(opts.out_dir.join("oracle_neckel_labs.csv"), limb_csv)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| AstroCliError::io("write oracle_neckel_labs.csv", e))?;
 
     let mut sn_csv = String::from("day,l_bol_erg_s,b_flux,v_flux,r_flux\n");
     for p in &rep.sn_lc.points {
@@ -1529,7 +1586,7 @@ fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
         );
     }
     fs::write(opts.out_dir.join("oracle_snia_w7.csv"), sn_csv)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| AstroCliError::io("write oracle_snia_w7.csv", e))?;
 
     let mut cr_csv =
         String::from("day,max_abs_err,rel_inf_err,max_rel_err,mass_cons_err,passed\n");
@@ -1541,39 +1598,41 @@ fn run_verify_oracles_mode(opts: &CliOpts) -> Result<(), String> {
         );
     }
     fs::write(opts.out_dir.join("oracle_cram16_bateman.csv"), cr_csv)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| AstroCliError::io("write oracle_cram16_bateman.csv", e))?;
 
     if !rep.passed {
-        return Err("stars quantitative oracle suite failed".into());
+        return Err(AstroCliError::GateFailed(
+            "stars quantitative oracle suite failed".into(),
+        ));
     }
     Ok(())
 }
 
 fn main() -> std::process::ExitCode {
-    let opts = match parse_args() {
-        Ok(o) => o,
-        Err(msg) if msg == "HELP" => {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let (log_cfg, rest_args) = match parse_global_log_args(&raw_args) {
+        Ok(pair) => pair,
+        Err(err) => return report_and_exit(&err),
+    };
+    if let Err(err) = init_logging(&log_cfg) {
+        return report_and_exit(&err);
+    }
+    let opts = match parse_args(&rest_args) {
+        Ok(Some(o)) => o,
+        Ok(None) => {
             write_line(
                 "Usage: atome-stars --mode tde|pulsar|star|supernova|\
                  stars-parity|stars-verify|verify-oracles|bench|microbench [options]",
             );
             return std::process::ExitCode::SUCCESS;
         }
-        Err(msg) => {
-            let mut err = io::stderr().lock();
-            let _ = writeln!(err, "error: {msg}");
-            return std::process::ExitCode::FAILURE;
-        }
+        Err(err) => return report_and_exit(&err),
     };
     if let Some(t) = opts.threads {
         set_cpu_threads_override(t);
     }
     match render_dispatch(&opts) {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(msg) => {
-            let mut err = io::stderr().lock();
-            let _ = writeln!(err, "error: {msg}");
-            std::process::ExitCode::FAILURE
-        }
+        Err(err) => report_and_exit(&err),
     }
 }
