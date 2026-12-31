@@ -43,10 +43,14 @@ use atome_astro_rt::ppm::{
     write_hdr_ppm_p6_streaming_graded, write_hdr_ppm_p6_streaming_mode,
     write_results_manifest,
 };
+use atome_astro_rt::tile_io::{
+    TILE_HEADER_BYTES, encode_tile_header, load_tile_checkpoint, save_tile_checkpoint,
+    tonemap_tag,
+};
 use std::env;
 use std::f64::consts::TAU;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -67,9 +71,6 @@ const AUTO_TILE_HEIGHT: usize = 512;
 
 /// Magic prefix for resumable `.hdrf32` galaxy tile checkpoints.
 const TILE_MAGIC: &[u8; 8] = b"ATOMGF33";
-
-/// Header byte size: magic(8) + w,h,y0,th,n(5*4) + seed(8) = 36 bytes.
-const TILE_HEADER_BYTES: usize = 36;
 
 /// Default particle count for `--mode parity`.
 const PARITY_DEFAULT_PARTICLES: usize = 64;
@@ -1473,16 +1474,6 @@ fn companion_tonemap(tm: ToneMapMode) -> (ToneMapMode, &'static str) {
 }
 
 /// Maps a [`ToneMapMode`] to its short CLI/filename suffix.
-fn tonemap_tag(tm: ToneMapMode) -> &'static str {
-    match tm {
-        ToneMapMode::LuptonAsinh => "asinh",
-        ToneMapMode::AcesFilmic => "aces",
-        ToneMapMode::GargantuaOrange => "orange",
-        ToneMapMode::JwstInfrared => "jwst",
-        ToneMapMode::MonochromeBw => "bw",
-    }
-}
-
 /// Renders one frame (or resumes existing PPM), prints telemetry, and builds manifest.
 #[allow(
     clippy::too_many_lines,
@@ -1563,11 +1554,12 @@ fn render_and_record_frame(
             let hdr_stem = filename.strip_suffix(".ppm").unwrap_or(&filename);
             let hdr_path = ctx.out_dir.join(format!("{hdr_stem}.hdrf32"));
             let hdr_bytes = encode_tile_header(
+                TILE_MAGIC,
                 hdr.width,
                 hdr.height,
                 0,
                 hdr.height,
-                state.len(),
+                u32::try_from(state.len()).unwrap_or(0),
                 ctx.seed,
             );
             save_tile_checkpoint(&hdr_path, &hdr_bytes, &hdr.rgb_f32)?;
@@ -1840,96 +1832,6 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
     Ok(())
 }
 
-fn encode_tile_header(
-    width: usize,
-    height: usize,
-    row_start: usize,
-    tile_h: usize,
-    n_particles: usize,
-    seed: u64,
-) -> [u8; TILE_HEADER_BYTES] {
-    let mut hdr = [0_u8; TILE_HEADER_BYTES];
-    if let Some(dst) = hdr.get_mut(0..8) {
-        dst.copy_from_slice(TILE_MAGIC);
-    }
-    let fields = [
-        u32::try_from(width).unwrap_or(0).to_le_bytes(),
-        u32::try_from(height).unwrap_or(0).to_le_bytes(),
-        u32::try_from(row_start).unwrap_or(0).to_le_bytes(),
-        u32::try_from(tile_h).unwrap_or(0).to_le_bytes(),
-        u32::try_from(n_particles).unwrap_or(0).to_le_bytes(),
-    ];
-    for (idx, bytes) in fields.iter().enumerate() {
-        let off = 8 + idx * 4;
-        if let Some(dst) = hdr.get_mut(off..off + 4) {
-            dst.copy_from_slice(bytes);
-        }
-    }
-    if let Some(dst) = hdr.get_mut(28..36) {
-        dst.copy_from_slice(&seed.to_le_bytes());
-    }
-    hdr
-}
-
-fn load_tile_checkpoint(
-    path: &Path,
-    expected_hdr: &[u8; TILE_HEADER_BYTES],
-    dst_slice: &mut [[f32; 3]],
-) -> bool {
-    let expected_payload = dst_slice.len().saturating_mul(12);
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    let expected_len = u64::try_from(TILE_HEADER_BYTES + expected_payload).unwrap_or(0);
-    if meta.len() != expected_len {
-        return false;
-    }
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hdr = [0_u8; TILE_HEADER_BYTES];
-    if reader.read_exact(&mut hdr).is_err() || &hdr != expected_hdr {
-        return false;
-    }
-    let mut buf = [0_u8; 12];
-    for px in dst_slice.iter_mut() {
-        if reader.read_exact(&mut buf).is_err() {
-            return false;
-        }
-        *px = [
-            f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-            f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-        ];
-    }
-    true
-}
-
-fn save_tile_checkpoint(
-    path: &Path,
-    hdr: &[u8; TILE_HEADER_BYTES],
-    src_slice: &[[f32; 3]],
-) -> Result<(), AstroCliError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(rt_err)?;
-    }
-    let tmp = path.with_extension("hdrf32.tmp");
-    let file = File::create(&tmp).map_err(rt_err)?;
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-    writer.write_all(hdr).map_err(rt_err)?;
-    for px in src_slice {
-        writer.write_all(&px[0].to_le_bytes()).map_err(rt_err)?;
-        writer.write_all(&px[1].to_le_bytes()).map_err(rt_err)?;
-        writer.write_all(&px[2].to_le_bytes()).map_err(rt_err)?;
-    }
-    writer.flush().map_err(rt_err)?;
-    drop(writer);
-    fs::rename(&tmp, path).map_err(rt_err)
-}
-
 /// Executes resumable tiled 18K IMAX Hubble rendering (`imax` or `merger-imax`).
 #[expect(
     clippy::too_many_lines,
@@ -2080,7 +1982,15 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
         let row_end = row_start + th;
         let px_start = row_start * cam.width;
         let px_end = row_end * cam.width;
-        let hdr = encode_tile_header(cam.width, cam.height, row_start, th, n, seed);
+        let hdr = encode_tile_header(
+            TILE_MAGIC,
+            cam.width,
+            cam.height,
+            row_start,
+            th,
+            u32::try_from(n).unwrap_or(0),
+            seed,
+        );
         let ckpt = out_dir
             .join("tiles")
             .join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"));

@@ -45,6 +45,23 @@ const KS_EPS: f64 = 1.0e-12;
 
 /// Rotating Kerr spacetime parameterized by mass `M` and dimensionless spin
 /// `a* = a / M in [0.0, 1.0)`.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use atome_astro_rt::kerr::KerrMetric;
+///
+/// let schw = KerrMetric::new(1.0, 0.0)?;
+/// assert_eq!(schw.horizon_radius(), 2.0);
+/// assert!((schw.isco_prograde() - 6.0).abs() < 1.0e-12);
+///
+/// let ext = KerrMetric::extremal();
+/// assert!(ext.horizon_radius() < schw.horizon_radius());
+/// assert!(ext.isco_prograde() < 2.0);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct KerrMetric {
     /// Geometric mass `M` (`G = c = 1`, Schwarzschild radius `r_s = 2M`).

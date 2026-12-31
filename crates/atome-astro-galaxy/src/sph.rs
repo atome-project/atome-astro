@@ -171,18 +171,7 @@ fn initial_h_guess(tree: &FlatLbvH, n_gas: usize, h_min: f64) -> f64 {
     (span / deterministic_cbrt_pos(n_f) * 1.5).max(h_min)
 }
 
-/// Lossless/deterministic `usize` -> `f64` helper without `as` casts.
-#[inline]
-fn usize_to_f64(v: usize) -> f64 {
-    u32::try_from(v).map_or_else(
-        |_| {
-            let hi = u32::try_from(v >> 32).unwrap_or(0);
-            let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
-            f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-        },
-        f64::from,
-    )
-}
+use atome_astro_rt::math_util::usize_to_f64;
 
 /// Accumulates `(rho, div_v_sum, curl_x, curl_y, curl_z, n_ngb_sum)` at `h`.
 #[expect(

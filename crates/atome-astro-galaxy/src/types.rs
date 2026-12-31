@@ -41,6 +41,35 @@ pub enum SolverKind {
 // - state and parameter types section                                                - //
 
 /// Structure-of-arrays state for an `N`-particle gravitational system.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use atome_astro_galaxy::types::{GalaxyState, ParticleKind};
+///
+/// let state = GalaxyState {
+///     x: vec![-1.0, 1.0],
+///     y: vec![0.0, 0.0],
+///     z: vec![0.0, 0.0],
+///     vx: vec![0.0, 0.0],
+///     vy: vec![0.5, -0.5],
+///     vz: vec![0.0, 0.0],
+///     ax: vec![0.0, 0.0],
+///     ay: vec![0.0, 0.0],
+///     az: vec![0.0, 0.0],
+///     pot: vec![0.0, 0.0],
+///     mass: vec![1.0, 1.0],
+///     kind: vec![ParticleKind::DiskStar, ParticleKind::DiskStar],
+///     temp_k: vec![5_500.0, 5_500.0],
+///     lum: vec![1.0, 1.0],
+///     time: 0.0,
+/// };
+/// assert_eq!(state.len(), 2);
+/// state.validate()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct GalaxyState {
     /// Particle `x` coordinates.
@@ -325,6 +354,19 @@ impl SphEos {
 }
 
 /// SPH hydrodynamics parameters.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use atome_astro_galaxy::types::{SphEos, SphParams};
+///
+/// let params = SphParams::default();
+/// assert_eq!(params.eos, SphEos::IdealGas);
+/// params.validate()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SphParams {
     /// Adiabatic index `gamma` (5/3 for monatomic gas, 1.4 for diatomic Sod).
@@ -484,6 +526,20 @@ impl SphParams {
 }
 
 /// Numerical parameters for gravitational N-body evolution.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use atome_astro_galaxy::types::SimParams;
+///
+/// let params = SimParams::default();
+/// params.validate()?;
+/// assert!(params.softening > 0.0);
+/// assert!(SimParams { dt: 0.0, ..params }.validate().is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimParams {
     /// Gravitational constant `G` in code units.

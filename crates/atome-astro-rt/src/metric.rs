@@ -20,6 +20,21 @@ use std::f64::consts::TAU;
 
 /// Non-rotating Schwarzschild spacetime parameterized by event-horizon radius
 /// `r_s = 2 G M / c^2` (geometric units `G = c = 1`).
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use atome_astro_rt::metric::SchwarzschildMetric;
+///
+/// let metric = SchwarzschildMetric::new(2.0)?;
+/// assert_eq!(metric.r_s(), 2.0);
+/// assert_eq!(metric.photon_sphere_radius(), 3.0);
+/// assert_eq!(metric.isco_radius(), 6.0);
+/// assert!(SchwarzschildMetric::new(0.0).is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct SchwarzschildMetric {
     /// Schwarzschild event-horizon radius `r_s = 2M`.

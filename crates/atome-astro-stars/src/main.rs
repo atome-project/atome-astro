@@ -8,8 +8,8 @@
 //! full `stars-verify` physics validation suite, and emits repeatable
 //! `STARS_BENCH` rows.
 
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -19,6 +19,9 @@ use atome_astro_rt::cli::{
 use atome_astro_rt::ppm::{
     HdrImage, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance_in_place,
     write_hdr_downsampled_preview_ppm_mode, write_hdr_ppm_p6_streaming_mode,
+};
+use atome_astro_rt::tile_io::{
+    encode_tile_header, load_tile_checkpoint, save_tile_checkpoint, tonemap_tag,
 };
 use atome_astro_stars::cram::{bateman_ni56_exact, solve_ni56_decay_cram16};
 use atome_astro_stars::geometry::{
@@ -51,7 +54,6 @@ const IMAX_DEFAULT_WIDTH: usize = 18_000;
 const IMAX_DEFAULT_HEIGHT: usize = 12_588;
 const DEFAULT_TILE_HEIGHT: usize = 512;
 const TILE_MAGIC: &[u8; 8] = b"ATOMGF33";
-const TILE_HEADER_BYTES: usize = 36;
 const TILE_AUTO_PIXELS: usize = 8_388_608;
 
 #[derive(Debug, Clone)]
@@ -160,16 +162,6 @@ fn parse_tonemaps(s: &str) -> Result<Vec<ToneMapMode>, AstroCliError> {
         out.push(ToneMapMode::LuptonAsinh);
     }
     Ok(out)
-}
-
-fn tonemap_tag(m: ToneMapMode) -> &'static str {
-    match m {
-        ToneMapMode::LuptonAsinh => "asinh",
-        ToneMapMode::AcesFilmic => "aces",
-        ToneMapMode::GargantuaOrange => "orange",
-        ToneMapMode::JwstInfrared => "jwst",
-        ToneMapMode::MonochromeBw => "bw",
-    }
 }
 
 #[allow(clippy::too_many_lines, reason = "CLI flag parser table")]
@@ -368,107 +360,6 @@ fn write_line(msg: &str) {
     let mut out = io::stdout().lock();
     // Best-effort stdout write for deterministic CLI machine-parsed lines.
     let _ = writeln!(out, "{msg}");
-}
-
-fn encode_tile_header(
-    width: usize,
-    height: usize,
-    row_start: usize,
-    tile_h: usize,
-    seed: u64,
-) -> [u8; TILE_HEADER_BYTES] {
-    let mut hdr = [0_u8; TILE_HEADER_BYTES];
-    if let Some(dst) = hdr.get_mut(0..8) {
-        dst.copy_from_slice(TILE_MAGIC);
-    }
-    let fields = [
-        u32::try_from(width).unwrap_or(0).to_le_bytes(),
-        u32::try_from(height).unwrap_or(0).to_le_bytes(),
-        u32::try_from(row_start).unwrap_or(0).to_le_bytes(),
-        u32::try_from(tile_h).unwrap_or(0).to_le_bytes(),
-        0_u32.to_le_bytes(),
-    ];
-    for (idx, bytes) in fields.iter().enumerate() {
-        let off = 8 + idx * 4;
-        if let Some(dst) = hdr.get_mut(off..off + 4) {
-            dst.copy_from_slice(bytes);
-        }
-    }
-    if let Some(dst) = hdr.get_mut(28..36) {
-        dst.copy_from_slice(&seed.to_le_bytes());
-    }
-    hdr
-}
-
-fn load_tile_checkpoint(
-    path: &Path,
-    expected_hdr: &[u8; TILE_HEADER_BYTES],
-    dst_slice: &mut [[f32; 3]],
-) -> bool {
-    let expected_payload = dst_slice.len().saturating_mul(12);
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    let expected_len = u64::try_from(TILE_HEADER_BYTES + expected_payload).unwrap_or(0);
-    if meta.len() != expected_len {
-        return false;
-    }
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hdr = [0_u8; TILE_HEADER_BYTES];
-    if reader.read_exact(&mut hdr).is_err() || &hdr != expected_hdr {
-        return false;
-    }
-    let mut buf = [0_u8; 12];
-    for px in dst_slice.iter_mut() {
-        if reader.read_exact(&mut buf).is_err() {
-            return false;
-        }
-        *px = [
-            f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-            f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-        ];
-    }
-    true
-}
-
-fn save_tile_checkpoint(
-    path: &Path,
-    hdr: &[u8; TILE_HEADER_BYTES],
-    src_slice: &[[f32; 3]],
-) -> Result<(), AstroCliError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| AstroCliError::io("create checkpoint dir", e))?;
-    }
-    let tmp = path.with_extension("hdrf32.tmp");
-    let file =
-        File::create(&tmp).map_err(|e| AstroCliError::io("create checkpoint file", e))?;
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-    writer
-        .write_all(hdr)
-        .map_err(|e| AstroCliError::io("write checkpoint header", e))?;
-    for px in src_slice {
-        writer
-            .write_all(&px[0].to_le_bytes())
-            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
-        writer
-            .write_all(&px[1].to_le_bytes())
-            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
-        writer
-            .write_all(&px[2].to_le_bytes())
-            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
-    }
-    writer
-        .flush()
-        .map_err(|e| AstroCliError::io("flush checkpoint file", e))?;
-    drop(writer);
-    fs::rename(&tmp, path).map_err(|e| AstroCliError::io("rename checkpoint file", e))
 }
 
 fn save_hdr_tonemaps(
@@ -1115,7 +1006,15 @@ where
         let row_end = row_start + th;
         let px_start = row_start * opts.width;
         let px_end = row_end * opts.width;
-        let hdr = encode_tile_header(opts.width, opts.height, row_start, th, opts.seed);
+        let hdr = encode_tile_header(
+            TILE_MAGIC,
+            opts.width,
+            opts.height,
+            row_start,
+            th,
+            0,
+            opts.seed,
+        );
         let ckpt =
             tiles_dir.join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"));
 

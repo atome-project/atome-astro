@@ -244,6 +244,37 @@ thread_local! {
 }
 
 /// Flat `SoA` arrays for a `2N - 1` node stackless DFS-preorder binary LBVH.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use atome_astro_galaxy::lbvh::FlatLbvH;
+/// use atome_astro_galaxy::types::{GalaxyState, ParticleKind};
+///
+/// let state = GalaxyState {
+///     x: vec![-1.0, 1.0],
+///     y: vec![0.0, 0.0],
+///     z: vec![0.0, 0.0],
+///     vx: vec![0.0, 0.0],
+///     vy: vec![0.0, 0.0],
+///     vz: vec![0.0, 0.0],
+///     ax: vec![0.0, 0.0],
+///     ay: vec![0.0, 0.0],
+///     az: vec![0.0, 0.0],
+///     pot: vec![0.0, 0.0],
+///     mass: vec![1.0, 2.0],
+///     kind: vec![ParticleKind::DiskStar, ParticleKind::DiskStar],
+///     temp_k: vec![5_000.0, 5_000.0],
+///     lum: vec![1.0, 1.0],
+///     time: 0.0,
+/// };
+/// let tree = FlatLbvH::build(&state)?;
+/// assert_eq!(tree.n_particles, 2);
+/// assert_eq!(tree.n_nodes, 3);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct FlatLbvH {
     /// Left child index per internal node (`EMPTY` for leaves).

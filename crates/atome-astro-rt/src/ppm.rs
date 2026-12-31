@@ -7,6 +7,7 @@
 //! integer binary search (`0..=255`), matching `opgraph/cpp/grrt_emulation_test.cpp`
 //! to the exact byte.
 
+use crate::math_util::floor_idx as idx_floor_usize;
 use crate::render::FrameBuffer;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -17,6 +18,16 @@ use std::path::Path;
 // - tone mapping section                                                             - //
 
 /// Display tone-mapping operator applied when encoding linear HDR radiance.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_rt::ppm::ToneMapMode;
+/// use atome_astro_rt::tile_io::tonemap_tag;
+///
+/// assert_eq!(ToneMapMode::default(), ToneMapMode::AcesFilmic);
+/// assert_eq!(tonemap_tag(ToneMapMode::LuptonAsinh), "asinh");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToneMapMode {
     /// Narkowicz ACES filmic tone-mapping curve (default for backward compat).
@@ -141,24 +152,6 @@ fn sample_bilinear(buf: &[[f32; 3]], w: usize, h: usize, u: f64, v: f64) -> [f32
         }
     }
     out
-}
-
-/// Converts non-negative `x` to `usize` in `0..=max_idx` with zero `as` casts.
-#[inline]
-#[must_use]
-fn idx_floor_usize(x: f64, max_idx: usize) -> usize {
-    let mut lo = 0_usize;
-    let mut hi = max_idx;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let mid_f = f64::from(u32::try_from(mid).unwrap_or(u32::MAX));
-        if x >= mid_f {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
 }
 
 /// Runs a deterministic 9-tap separable Gaussian blur (`sigma = 1.6`, `r = 4`)
@@ -933,6 +926,28 @@ pub fn tonemap_lupton_asinh_u8(rgb: [f64; 3]) -> [u8; 3] {
 }
 
 /// Encodes a [`FrameBuffer`] as a binary PPM P6 byte buffer.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_rt::ppm::encode_ppm_p6;
+/// use atome_astro_rt::render::FrameBuffer;
+///
+/// let frame = FrameBuffer {
+///     width: 2,
+///     height: 1,
+///     rgb: vec![[0.0, 0.0, 0.0], [1.0, 0.5, 0.25]],
+///     real_collisions: 0,
+///     virtual_collisions: 0,
+///     boundary_events: 0,
+///     horizon_absorptions: 0,
+///     red_channel_sum: 1.0,
+///     global_red_tally: 1.0,
+/// };
+/// let ppm = encode_ppm_p6(&frame);
+/// assert!(ppm.starts_with(b"P6\n2 1\n255\n"));
+/// assert_eq!(ppm.len(), b"P6\n2 1\n255\n".len() + 6);
+/// ```
 #[must_use]
 pub fn encode_ppm_p6(frame: &FrameBuffer) -> Vec<u8> {
     encode_ppm_p6_with_mode(frame, 0.0, ToneMapMode::AcesFilmic)

@@ -34,6 +34,15 @@ fn usize_to_u32_checked(v: usize) -> Option<u32> {
 
 /// Returns the checked node count `2 * n_particles - 1` for a non-empty flat
 /// binary radix tree whose node indices fit inside `u32` (`< u32::MAX`).
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::lbvh_index::lbvh_node_count;
+///
+/// assert_eq!(lbvh_node_count(0), None);
+/// assert_eq!(lbvh_node_count(4), Some(7));
+/// ```
 #[must_use]
 #[ensures(match result {
     Some(count) => n_particles@ >= 1
@@ -62,6 +71,22 @@ pub fn lbvh_node_count(n_particles: usize) -> Option<usize> {
 /// - every internal child index is `< n_nodes` and strictly `> u`,
 /// - every `skip_index[u]` is either `LBVH_EMPTY` or in `(u, n_nodes)`,
 /// - every leaf range `leaf_start[u] + leaf_count[u]` is `<= n_particles`.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::lbvh_index::{LBVH_EMPTY, validate_lbvh_topology};
+///
+/// let valid = validate_lbvh_topology(
+///     2,
+///     &[1, LBVH_EMPTY, LBVH_EMPTY],
+///     &[2, LBVH_EMPTY, LBVH_EMPTY],
+///     &[LBVH_EMPTY, 2, LBVH_EMPTY],
+///     &[0, 0, 1],
+///     &[2, 1, 1],
+/// );
+/// assert!(valid);
+/// ```
 #[must_use]
 pub fn validate_lbvh_topology(
     n_particles: usize,

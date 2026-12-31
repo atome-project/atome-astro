@@ -1340,7 +1340,7 @@ pub fn run_periodic_sod_3d_at_res(m_side: u32, tiles_x_r: u32) -> SodResolutionP
         passed: false,
     };
     if let Err(e) = tree.rebuild_into(&state, &mut ws) {
-        tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+        tracing::warn!(error = %e, "periodic_hydro LBVH rebuild failed");
         return failed_sod(0, 0.0);
     }
     compute_periodic_sph_density_h_grad_h(
@@ -1405,7 +1405,7 @@ pub fn run_periodic_sod_3d_at_res(m_side: u32, tiles_x_r: u32) -> SodResolutionP
             }
         }
         if let Err(e) = tree.rebuild_into(&state, &mut ws) {
-            tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+            tracing::warn!(error = %e, "periodic_hydro LBVH rebuild failed");
             break;
         }
         compute_periodic_sph_density_h_grad_h(
@@ -1436,7 +1436,7 @@ pub fn run_periodic_sod_3d_at_res(m_side: u32, tiles_x_r: u32) -> SodResolutionP
     }
 
     if let Err(e) = tree.rebuild_into(&state, &mut ws) {
-        tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+        tracing::warn!(error = %e, "periodic_hydro LBVH rebuild failed");
         return failed_sod(steps, t);
     }
     compute_periodic_sph_density_h_grad_h(
@@ -1658,7 +1658,7 @@ pub fn run_periodic_sedov_3d_detailed(n_side: u32) -> SedovResolutionPoint {
     let e_init = total_energy(&state, &gas);
     let mut omega = vec![1.0_f64; n];
     if let Err(e) = tree.rebuild_into(&state, &mut ws) {
-        tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+        tracing::warn!(error = %e, "periodic_hydro LBVH rebuild failed");
         return SedovResolutionPoint {
             n_side,
             n_particles: n,
@@ -1740,7 +1740,7 @@ pub fn run_periodic_sedov_3d_detailed(n_side: u32) -> SedovResolutionPoint {
             }
         }
         if let Err(e) = tree.rebuild_into(&state, &mut ws) {
-            tracing::error!(error = %e, "periodic_hydro LBVH rebuild failed");
+            tracing::warn!(error = %e, "periodic_hydro LBVH rebuild failed");
             break;
         }
         compute_periodic_sph_density_h_grad_h(

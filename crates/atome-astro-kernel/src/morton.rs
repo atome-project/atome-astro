@@ -20,6 +20,15 @@ pub const MORTON_MAX_COORD: u32 = 0x1F_FFFF;
 
 /// Expands a 21-bit integer into a 63-bit Morton axis code by inserting two
 /// zero bits between adjacent value bits.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::morton::{MORTON_MAX_COORD, morton_expand21};
+///
+/// assert_eq!(morton_expand21(0b101), 0b1_000_001);
+/// assert_eq!(morton_expand21(MORTON_MAX_COORD), 0x1249_2492_4924_9249);
+/// ```
 #[must_use]
 #[bitwise_proof]
 #[requires(v@ <= 0x1F_FFFF)]
@@ -36,6 +45,16 @@ pub fn morton_expand21(v: u32) -> u64 {
 
 /// Computes the 63-bit Z-order Morton code `(ex << 2) | (ey << 1) | ez` for
 /// three 21-bit coordinates `(ix, iy, iz)`.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::morton::morton_code_3d;
+///
+/// assert_eq!(morton_code_3d(1, 0, 0), 0b100);
+/// assert_eq!(morton_code_3d(0, 1, 0), 0b010);
+/// assert_eq!(morton_code_3d(0, 0, 1), 0b001);
+/// ```
 #[must_use]
 #[bitwise_proof]
 #[requires(ix@ <= 0x1F_FFFF && iy@ <= 0x1F_FFFF && iz@ <= 0x1F_FFFF)]

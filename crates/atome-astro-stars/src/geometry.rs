@@ -28,23 +28,7 @@ pub const ROMAN_AXES_6: [[f64; 2]; 6] = [
 
 // - vector helpers section                                                           - //
 
-/// Dot product of two 3-vectors.
-#[inline]
-#[must_use]
-pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// Cross product of two 3-vectors.
-#[inline]
-#[must_use]
-pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
+pub use atome_astro_rt::math_util::{cross3, dot3};
 
 /// Normalizes a 3-vector with safe zero guard.
 #[inline]
