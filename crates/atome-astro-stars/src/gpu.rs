@@ -22,7 +22,7 @@ pub const STARS_TDE_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "stars_tde_trace",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 3_504,
     params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
@@ -44,7 +44,7 @@ pub const STARS_PHOTO_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "stars_photosphere_trace",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 3_840,
     params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
@@ -55,7 +55,7 @@ pub const STARS_SN_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "stars_supernova_trace",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 2_592,
     params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
@@ -385,107 +385,65 @@ pub use live::GpuStarsRenderer;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ConstF64, MutF64, ParamKind, STARS_RT_DESCRIPTORS, STARS_RT_SRC, U32, U64,
-    };
     #[cfg(feature = "cuda")]
     use super::{
-        GpuStarsRenderer, KernelDescriptor, STARS_PHOTO_TRACE_DESCRIPTOR,
-        STARS_PULSAR_TRACE_DESCRIPTOR, STARS_SN_TRACE_DESCRIPTOR,
-        STARS_TDE_TRACE_DESCRIPTOR,
+        GpuStarsRenderer, STARS_PHOTO_TRACE_DESCRIPTOR, STARS_PULSAR_TRACE_DESCRIPTOR,
+        STARS_SN_TRACE_DESCRIPTOR, STARS_TDE_TRACE_DESCRIPTOR,
     };
+    use super::{KernelDescriptor, STARS_RT_DESCRIPTORS, STARS_RT_SRC};
+    use atome_mc_cuda::launch::{parse_cu_entry_points, strip_cu_comments};
     use atome_mc_kernel::error::McError;
 
-    fn strip_cu_comments(src: &str) -> String {
-        let mut out = String::with_capacity(src.len());
-        for line in src.lines() {
-            let trimmed = line.split("//").next().unwrap_or("");
-            out.push_str(trimmed);
-            out.push('\n');
-        }
-        out
-    }
-
-    fn parse_cu_entry_points(
+    fn check_cu_contract(
+        filename: &str,
         src: &str,
-    ) -> Result<Vec<(String, Vec<ParamKind>)>, McError> {
-        let mut out = Vec::new();
-        let mut search = src;
-        while let Some(ep) = search.find("extern \"C\" __global__") {
-            let from_ep = search
-                .get(ep..)
-                .ok_or_else(|| McError::Geometry("parse overflow".into()))?;
-            let Some(pos) = from_ep.find(" void ") else {
-                break;
-            };
-            let after = from_ep
-                .get((pos + 6)..)
-                .ok_or_else(|| McError::Geometry("parse overflow".into()))?;
-            let Some(paren) = after.find('(') else {
-                search = after;
-                continue;
-            };
-            let name = after.get(..paren).unwrap_or("").trim();
-            if name.is_empty() || name.contains(' ') {
-                search = after;
-                continue;
-            }
-            let tail = after.get((paren + 1)..).unwrap_or("");
-            let Some(end) = tail.find(')') else {
-                return Err(McError::Geometry("unclosed param list".into()));
-            };
-            let sig = tail.get(..end).unwrap_or("");
-            let mut params = Vec::new();
-            for raw in sig.split(',') {
-                let p = raw.trim();
-                if p.is_empty() {
-                    continue;
-                }
-                let kind = if p.contains("f64*") {
-                    if p.starts_with("const ") {
-                        ConstF64
-                    } else {
-                        MutF64
-                    }
-                } else if p.contains("uint64_t") {
-                    U64
-                } else if p.contains("uint32_t") {
-                    U32
-                } else {
-                    return Err(McError::Geometry(format!("unknown param: {p}")));
-                };
-                params.push(kind);
-            }
-            out.push((name.to_owned(), params));
-            search = tail.get((end + 1)..).unwrap_or("");
-        }
-        Ok(out)
-    }
-
-    #[test]
-    fn stars_rt_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+        min_faial: usize,
+        descriptors: &[KernelDescriptor],
+    ) -> Result<(), McError> {
         assert!(
-            !STARS_RT_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "stars_rt.cu must be header-free"
+            !src.lines().any(|l| l.trim_start().starts_with("#include")),
+            "{filename} must be header-free"
         );
-        let stripped = strip_cu_comments(STARS_RT_SRC);
-        assert!(!stripped.contains("atomicAdd"));
-        assert!(!stripped.contains("atan2"));
-        assert!(!stripped.contains("powf"));
-        let faial_open = STARS_RT_SRC.matches("/*@").count();
-        let faial_close = STARS_RT_SRC.matches("@*/").count();
+        let stripped = strip_cu_comments(src);
+        for banned in ["atomicAdd", "atan2", "powf"] {
+            assert!(
+                !stripped.contains(banned),
+                "{filename} must not use {banned}"
+            );
+        }
+        let faial_open = src.matches("/*@").count();
+        let faial_close = src.matches("@*/").count();
         assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 4);
+        assert!(faial_open >= min_faial);
 
-        let parsed = parse_cu_entry_points(STARS_RT_SRC)?;
-        assert_eq!(parsed.len(), 4);
-        for ((name, params), desc) in parsed.iter().zip(&STARS_RT_DESCRIPTORS) {
+        let parsed = parse_cu_entry_points(src)?;
+        assert_eq!(parsed.len(), descriptors.len());
+        for ((name, params), desc) in parsed.iter().zip(descriptors) {
             assert_eq!(name, desc.name);
             assert_eq!(params.as_slice(), desc.params);
         }
         Ok(())
+    }
+
+    #[test]
+    fn stars_rt_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+        check_cu_contract("stars_rt.cu", STARS_RT_SRC, 4, &STARS_RT_DESCRIPTORS)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn try_init_gpu_renderer_for_test(test_name: &str) -> Option<GpuStarsRenderer> {
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !atome_mc_cuda::driver::cuda_libraries_present() {
+            assert!(!require, "{test_name}: GPU required but absent");
+            return None;
+        }
+        match GpuStarsRenderer::new() {
+            Ok(r) => Some(r),
+            Err(e) => {
+                assert!(!require, "{test_name}: init failed: {e}");
+                None
+            }
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -587,23 +545,10 @@ mod tests {
     )]
     #[test]
     fn gpu_stars_rt_matches_cpu_parity() -> Result<(), McError> {
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !atome_mc_cuda::driver::cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_stars_rt_matches_cpu_parity: GPU required but absent"
-            );
+        let Some(renderer) =
+            try_init_gpu_renderer_for_test("gpu_stars_rt_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let renderer = match GpuStarsRenderer::new() {
-            Ok(r) => r,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_stars_rt_matches_cpu_parity: init failed: {e}"
-                );
-                return Ok(());
-            }
         };
         let w = 32_usize;
         let h = 24_usize;

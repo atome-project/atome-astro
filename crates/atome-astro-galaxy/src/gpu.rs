@@ -746,8 +746,55 @@ pub const GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR: KernelDescriptor =
         ],
     };
 
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_merge_upper` (17).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_MERGE_UPPER_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_lbvh_build",
+    name: "galaxy_lbvh_merge_upper",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::SingleBlock,
+    static_shared_bytes: 1_060,
+    params: &[
+        ConstU32, ConstU32, ConstU32,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutU32, MutF64,
+        U32, U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_merge_h_upper` (6).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_MERGE_H_UPPER_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_lbvh_build",
+    name: "galaxy_lbvh_merge_h_upper",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::SingleBlock,
+    static_shared_bytes: 1_060,
+    params: &[ConstU32, ConstU32, ConstU32, MutF64, U32, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_quad_merge_upper_f32` (20).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_QUAD_MERGE_UPPER_F32_DESCRIPTOR: KernelDescriptor =
+    KernelDescriptor {
+        module: "galaxy_lbvh_build",
+        name: "galaxy_lbvh_quad_merge_upper_f32",
+        block_rule: BlockRule::Exact(256),
+        grid_rule: GridRule::SingleBlock,
+        static_shared_bytes: 1_060,
+        params: &[
+            ConstU32, ConstU32, ConstU32,
+            MutU32, MutU32, MutU32, MutU32, MutU32, MutU32,
+            MutU32, MutU32, MutU32, MutU32,
+            MutU32, MutU32, MutU32, MutU32, MutU32,
+            U32, U32,
+        ],
+    };
+
 /// All descriptors in `kernels/galaxy_lbvh_build.cu` in declaration order.
-pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 24] = [
+pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 27] = [
     GALAXY_LBVH_MORTON_CODES_DESCRIPTOR,
     GALAXY_LBVH_KARRAS_RANGES_DESCRIPTOR,
     GALAXY_LBVH_AABB_LEAF_DESCRIPTOR,
@@ -772,6 +819,9 @@ pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 24] = [
     GALAXY_LBVH_GAS_FLAGS_DESCRIPTOR,
     GALAXY_LBVH_QUAD_LEAF_F32_DESCRIPTOR,
     GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR,
+    GALAXY_LBVH_MERGE_UPPER_DESCRIPTOR,
+    GALAXY_LBVH_MERGE_H_UPPER_DESCRIPTOR,
+    GALAXY_LBVH_QUAD_MERGE_UPPER_F32_DESCRIPTOR,
 ];
 
 // - live cuda galaxy solver section                                                  - //
@@ -3775,11 +3825,14 @@ mod live {
         max_depth_fn: CudaFunction,
         aabb_leaf_full: CudaFunction,
         merge_depth: CudaFunction,
+        merge_upper: CudaFunction,
         h_leaf: CudaFunction,
         merge_h_depth: CudaFunction,
+        merge_h_upper: CudaFunction,
         gas_flags: CudaFunction,
         quad_leaf_f32: CudaFunction,
         quad_merge_depth_f32: CudaFunction,
+        quad_merge_upper_f32: CudaFunction,
         cq_block_scan: CudaFunction,
         cq_scan_blocks: CudaFunction,
         cq_compact: CudaFunction,
@@ -3844,10 +3897,15 @@ mod live {
                     "galaxy_lbvh_aabb_leaf_full",
                 )?,
                 merge_depth: CudaRuntime::load_function(&m, "galaxy_lbvh_merge_depth")?,
+                merge_upper: CudaRuntime::load_function(&m, "galaxy_lbvh_merge_upper")?,
                 h_leaf: CudaRuntime::load_function(&m, "galaxy_lbvh_h_leaf")?,
                 merge_h_depth: CudaRuntime::load_function(
                     &m,
                     "galaxy_lbvh_merge_h_depth",
+                )?,
+                merge_h_upper: CudaRuntime::load_function(
+                    &m,
+                    "galaxy_lbvh_merge_h_upper",
                 )?,
                 gas_flags: CudaRuntime::load_function(&m, "galaxy_lbvh_gas_flags")?,
                 quad_leaf_f32: CudaRuntime::load_function(
@@ -3857,6 +3915,10 @@ mod live {
                 quad_merge_depth_f32: CudaRuntime::load_function(
                     &m,
                     "galaxy_lbvh_quad_merge_depth_f32",
+                )?,
+                quad_merge_upper_f32: CudaRuntime::load_function(
+                    &m,
+                    "galaxy_lbvh_quad_merge_upper_f32",
                 )?,
                 cq_block_scan: CudaRuntime::load_function(
                     &cm,
@@ -4195,7 +4257,8 @@ mod live {
                 rt.dtoh_into(s, &sc.bbox, &mut sc.h_bbox)?;
                 rt.dtoh_into(s, &sc.max_depth_dev, &mut sc.h_max_depth)?;
                 max_depth = sc.h_max_depth[0];
-                for d in (0..=max_depth).rev() {
+                let top_d = max_depth.min(7);
+                for d in ((top_d + 1)..=max_depth).rev() {
                     GpuLaunch::new(
                         s,
                         &self.merge_depth,
@@ -4220,6 +4283,29 @@ mod live {
                     .u32(&n)
                     .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
                 }
+                GpuLaunch::new(
+                    s,
+                    &self.merge_upper,
+                    &super::GALAXY_LBVH_MERGE_UPPER_DESCRIPTOR,
+                )
+                .const_u32(left, nn)
+                .const_u32(&sc.right, nn)
+                .const_u32(&sc.depths, n_int)
+                .mut_f64(aabb_min.0, nn)
+                .mut_f64(aabb_min.1, nn)
+                .mut_f64(aabb_min.2, nn)
+                .mut_f64(aabb_max.0, nn)
+                .mut_f64(aabb_max.1, nn)
+                .mut_f64(aabb_max.2, nn)
+                .mut_f64(com.0, nn)
+                .mut_f64(com.1, nn)
+                .mut_f64(com.2, nn)
+                .mut_f64(node_mass, nn)
+                .mut_u32(node_has_gas, nn)
+                .mut_f64(node_max_h, nn)
+                .u32(&top_d)
+                .u32(&n)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
             } else {
                 rt.dtoh_into(s, &sc.bbox, &mut sc.h_bbox)?;
             }
@@ -4313,7 +4399,8 @@ mod live {
 
             if n > 1 {
                 let grid_int = n_int_u32.div_ceil(DEFAULT_BLOCK_DIM).max(1);
-                for d in (0..=max_depth).rev() {
+                let top_d = max_depth.min(7);
+                for d in ((top_d + 1)..=max_depth).rev() {
                     GpuLaunch::new(
                         s,
                         &self.quad_merge_depth_f32,
@@ -4341,6 +4428,32 @@ mod live {
                     .u32(&n)
                     .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
                 }
+                GpuLaunch::new(
+                    s,
+                    &self.quad_merge_upper_f32,
+                    &super::GALAXY_LBVH_QUAD_MERGE_UPPER_F32_DESCRIPTOR,
+                )
+                .const_u32(left, nn)
+                .const_u32(&sc.right, nn)
+                .const_u32(&sc.depths, n_int)
+                .mut_u32(q_min.0, nn)
+                .mut_u32(q_min.1, nn)
+                .mut_u32(q_min.2, nn)
+                .mut_u32(q_max.0, nn)
+                .mut_u32(q_max.1, nn)
+                .mut_u32(q_max.2, nn)
+                .mut_u32(q_com.0, nn)
+                .mut_u32(q_com.1, nn)
+                .mut_u32(q_com.2, nn)
+                .mut_u32(q_mass, nn)
+                .mut_u32(q_quad.0, nn)
+                .mut_u32(q_quad.1, nn)
+                .mut_u32(q_quad.2, nn)
+                .mut_u32(q_quad.3, nn)
+                .mut_u32(q_quad.4, nn)
+                .u32(&top_d)
+                .u32(&n)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
             }
             Ok(())
         }
@@ -4389,7 +4502,8 @@ mod live {
                 .launch_1d(grid_n, DEFAULT_BLOCK_DIM)?;
             if n > 1 {
                 let grid_int = n_int_u32.div_ceil(DEFAULT_BLOCK_DIM).max(1);
-                for d in (0..=max_depth).rev() {
+                let top_d = max_depth.min(7);
+                for d in ((top_d + 1)..=max_depth).rev() {
                     GpuLaunch::new(
                         s,
                         &self.merge_h_depth,
@@ -4403,6 +4517,18 @@ mod live {
                     .u32(&n)
                     .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
                 }
+                GpuLaunch::new(
+                    s,
+                    &self.merge_h_upper,
+                    &super::GALAXY_LBVH_MERGE_H_UPPER_DESCRIPTOR,
+                )
+                .const_u32(left, nn)
+                .const_u32(&sc.right, nn)
+                .const_u32(&sc.depths, n_int)
+                .mut_f64(node_max_h, nn)
+                .u32(&top_d)
+                .u32(&n)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
             }
             Ok(())
         }
@@ -4460,8 +4586,13 @@ mod live {
                 .u32(&n)
                 .launch_1d(n_blk_u32, DEFAULT_BLOCK_DIM)?;
             let mut host_status = vec![0_u32; n_sz];
-            rt.dtoh_into(s, &sc.cq_status, &mut host_status)?;
-            Self::check_cq_status(&host_status, "compact_queue_block_scan")?;
+            Self::dtoh_check_cq_status(
+                rt,
+                s,
+                &sc.cq_status,
+                &mut host_status,
+                "compact_queue_block_scan",
+            )?;
             GpuLaunch::new(s, &self.cq_scan_blocks, desc_sblk)
                 .const_u32(&sc.cq_blk_tot, n_blk)
                 .mut_u32(&mut sc.cq_blk_off, n_blk)
@@ -4470,8 +4601,13 @@ mod live {
                 .u32(&n_blk_u32)
                 .launch_1d(1, DEFAULT_BLOCK_DIM)?;
             let mut host_scan_status = [0_u32; 1];
-            rt.dtoh_into(s, &sc.cq_scan_status, &mut host_scan_status)?;
-            Self::check_cq_status(&host_scan_status, "compact_queue_scan_blocks")?;
+            Self::dtoh_check_cq_status(
+                rt,
+                s,
+                &sc.cq_scan_status,
+                &mut host_scan_status,
+                "compact_queue_scan_blocks",
+            )?;
             GpuLaunch::new(s, &self.cq_compact, desc_cmp)
                 .const_u32(&sc.gas_gi_in, n_sz)
                 .const_u8(&sc.gas_flag, n_sz)
@@ -4483,8 +4619,24 @@ mod live {
                 .mut_u32(&mut sc.cq_status, n_sz)
                 .u32(&n)
                 .launch_1d(n_blk_u32, DEFAULT_BLOCK_DIM)?;
-            rt.dtoh_into(s, &sc.cq_status, &mut host_status)?;
-            Self::check_cq_status(&host_status, "compact_queue")
+            Self::dtoh_check_cq_status(
+                rt,
+                s,
+                &sc.cq_status,
+                &mut host_status,
+                "compact_queue",
+            )
+        }
+
+        fn dtoh_check_cq_status(
+            rt: &CudaRuntime,
+            stream: &Arc<CudaStream>,
+            dev: &CudaSlice<u32>,
+            host: &mut [u32],
+            kernel: &str,
+        ) -> Result<(), McError> {
+            rt.dtoh_into(stream, dev, host)?;
+            Self::check_cq_status(host, kernel)
         }
 
         fn check_cq_status(status: &[u32], kernel: &str) -> Result<(), McError> {
@@ -4695,196 +4847,109 @@ mod tests {
     use atome_mc_cuda::launch::{parse_cu_entry_points, strip_cu_comments};
     use atome_mc_kernel::error::McError;
 
-    #[test]
-    fn galaxy_nbody_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+    fn check_cu_contract(
+        filename: &str,
+        src: &str,
+        min_faial: usize,
+        expected: &[&KernelDescriptor],
+    ) -> Result<(), McError> {
         assert!(
-            !GALAXY_NBODY_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "galaxy_nbody.cu must be header-free"
+            !src.lines().any(|l| l.trim_start().starts_with("#include")),
+            "{filename} must be header-free"
         );
-        let stripped = strip_cu_comments(GALAXY_NBODY_SRC);
-        assert!(
-            !stripped.contains("atomicAdd"),
-            "galaxy_nbody.cu must not use atomicAdd"
-        );
-        assert!(
-            !stripped.contains("atan2"),
-            "galaxy_nbody.cu must not use atan2"
-        );
-        assert!(
-            !stripped.contains("powf"),
-            "galaxy_nbody.cu must not use powf"
-        );
-        let faial_open = GALAXY_NBODY_SRC.matches("/*@").count();
-        let faial_close = GALAXY_NBODY_SRC.matches("@*/").count();
+        let stripped = strip_cu_comments(src);
+        for banned in ["atomicAdd", "atan2", "powf"] {
+            assert!(
+                !stripped.contains(banned),
+                "{filename} must not use {banned}"
+            );
+        }
+        let faial_open = src.matches("/*@").count();
+        let faial_close = src.matches("@*/").count();
         assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 3);
+        assert!(faial_open >= min_faial);
 
-        let parsed = parse_cu_entry_points(GALAXY_NBODY_SRC)?;
-        assert_eq!(parsed.len(), GALAXY_DESCRIPTORS.len());
-        for ((name, params), desc) in parsed.iter().zip(&GALAXY_DESCRIPTORS) {
+        let parsed = parse_cu_entry_points(src)?;
+        assert_eq!(parsed.len(), expected.len());
+        for ((name, params), desc) in parsed.iter().zip(expected) {
             assert_eq!(name, desc.name);
             assert_eq!(params.as_slice(), desc.params);
         }
         Ok(())
+    }
+
+    #[test]
+    fn galaxy_nbody_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+        let expected: Vec<&KernelDescriptor> = GALAXY_DESCRIPTORS.iter().collect();
+        check_cu_contract("galaxy_nbody.cu", GALAXY_NBODY_SRC, 3, &expected)
     }
 
     #[test]
     fn galaxy_tree_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
-        assert!(
-            !GALAXY_TREE_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "galaxy_tree.cu must be header-free"
-        );
-        let stripped = strip_cu_comments(GALAXY_TREE_SRC);
-        assert!(
-            !stripped.contains("atomicAdd"),
-            "galaxy_tree.cu must not use atomicAdd"
-        );
-        assert!(
-            !stripped.contains("atan2"),
-            "galaxy_tree.cu must not use atan2"
-        );
-        assert!(
-            !stripped.contains("powf"),
-            "galaxy_tree.cu must not use powf"
-        );
-        let faial_open = GALAXY_TREE_SRC.matches("/*@").count();
-        let faial_close = GALAXY_TREE_SRC.matches("@*/").count();
-        assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 1);
-
-        let parsed = parse_cu_entry_points(GALAXY_TREE_SRC)?;
-        assert_eq!(parsed.len(), 2);
-        let (name, params) = parsed
-            .first()
-            .ok_or_else(|| McError::Launch("no entry point in galaxy_tree.cu".into()))?;
-        assert_eq!(name, GALAXY_TREE_ACCEL_DESCRIPTOR.name);
-        assert_eq!(params.as_slice(), GALAXY_TREE_ACCEL_DESCRIPTOR.params);
-        let (name2, params2) = parsed.get(1).ok_or_else(|| {
-            McError::Launch("missing quad entry point in galaxy_tree.cu".into())
-        })?;
-        assert_eq!(name2, GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR.name);
-        assert_eq!(
-            params2.as_slice(),
-            GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR.params
-        );
-        Ok(())
+        check_cu_contract(
+            "galaxy_tree.cu",
+            GALAXY_TREE_SRC,
+            1,
+            &[
+                &GALAXY_TREE_ACCEL_DESCRIPTOR,
+                &GALAXY_TREE_ACCEL_QUAD_F32_DESCRIPTOR,
+            ],
+        )
     }
 
     #[test]
     fn galaxy_sph_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
-        assert!(
-            !GALAXY_SPH_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "galaxy_sph.cu must be header-free"
-        );
-        let stripped = strip_cu_comments(GALAXY_SPH_SRC);
-        assert!(
-            !stripped.contains("atomicAdd"),
-            "galaxy_sph.cu must not use atomicAdd"
-        );
-        assert!(
-            !stripped.contains("atan2"),
-            "galaxy_sph.cu must not use atan2"
-        );
-        assert!(
-            !stripped.contains("powf"),
-            "galaxy_sph.cu must not use powf"
-        );
-        let faial_open = GALAXY_SPH_SRC.matches("/*@").count();
-        let faial_close = GALAXY_SPH_SRC.matches("@*/").count();
-        assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 4);
-
-        let parsed = parse_cu_entry_points(GALAXY_SPH_SRC)?;
-        assert_eq!(parsed.len(), 5);
-        let expected = [
-            &GALAXY_SPH_DENSITY_H_DESCRIPTOR,
-            &GALAXY_SPH_FORCES_DESCRIPTOR,
-            &GALAXY_SPH_COOL_SFR_DESCRIPTOR,
-            &GALAXY_KDK_HYDRO_STEP_DESCRIPTOR,
-            &GALAXY_KDK_HYDRO_CLOSE_DESCRIPTOR,
-        ];
-        for ((name, params), desc) in parsed.iter().zip(&expected) {
-            assert_eq!(name, desc.name);
-            assert_eq!(params.as_slice(), desc.params);
-        }
-        Ok(())
+        check_cu_contract(
+            "galaxy_sph.cu",
+            GALAXY_SPH_SRC,
+            4,
+            &[
+                &GALAXY_SPH_DENSITY_H_DESCRIPTOR,
+                &GALAXY_SPH_FORCES_DESCRIPTOR,
+                &GALAXY_SPH_COOL_SFR_DESCRIPTOR,
+                &GALAXY_KDK_HYDRO_STEP_DESCRIPTOR,
+                &GALAXY_KDK_HYDRO_CLOSE_DESCRIPTOR,
+            ],
+        )
     }
 
     #[test]
     fn galaxy_volrt_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
-        assert!(
-            !GALAXY_VOLRT_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "galaxy_volrt.cu must be header-free"
-        );
-        let stripped = strip_cu_comments(GALAXY_VOLRT_SRC);
-        assert!(
-            !stripped.contains("atomicAdd"),
-            "galaxy_volrt.cu must not use atomicAdd"
-        );
-        assert!(
-            !stripped.contains("atan2"),
-            "galaxy_volrt.cu must not use atan2"
-        );
-        assert!(
-            !stripped.contains("powf"),
-            "galaxy_volrt.cu must not use powf"
-        );
-        let faial_open = GALAXY_VOLRT_SRC.matches("/*@").count();
-        let faial_close = GALAXY_VOLRT_SRC.matches("@*/").count();
-        assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 8);
-
-        let parsed = parse_cu_entry_points(GALAXY_VOLRT_SRC)?;
-        assert_eq!(parsed.len(), 8);
-        for ((name, params), desc) in parsed.iter().zip(&GALAXY_VOLRT_DESCRIPTORS) {
-            assert_eq!(name, desc.name);
-            assert_eq!(params.as_slice(), desc.params);
-        }
-        Ok(())
+        let expected: Vec<&KernelDescriptor> = GALAXY_VOLRT_DESCRIPTORS.iter().collect();
+        check_cu_contract("galaxy_volrt.cu", GALAXY_VOLRT_SRC, 8, &expected)
     }
 
     #[test]
     fn galaxy_lbvh_build_cu_matches_descriptor_and_faial_contract() -> Result<(), McError>
     {
-        assert!(
-            !GALAXY_LBVH_BUILD_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "galaxy_lbvh_build.cu must be header-free"
-        );
-        let stripped = strip_cu_comments(GALAXY_LBVH_BUILD_SRC);
-        assert!(
-            !stripped.contains("atomicAdd"),
-            "galaxy_lbvh_build.cu must not use atomicAdd"
-        );
-        assert!(
-            !stripped.contains("atan2"),
-            "galaxy_lbvh_build.cu must not use atan2"
-        );
-        assert!(
-            !stripped.contains("powf"),
-            "galaxy_lbvh_build.cu must not use powf"
-        );
-        let faial_open = GALAXY_LBVH_BUILD_SRC.matches("/*@").count();
-        let faial_close = GALAXY_LBVH_BUILD_SRC.matches("@*/").count();
-        assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 21);
+        let expected: Vec<&KernelDescriptor> =
+            GALAXY_LBVH_BUILD_DESCRIPTORS.iter().collect();
+        check_cu_contract("galaxy_lbvh_build.cu", GALAXY_LBVH_BUILD_SRC, 21, &expected)
+    }
 
-        let parsed = parse_cu_entry_points(GALAXY_LBVH_BUILD_SRC)?;
-        assert_eq!(parsed.len(), GALAXY_LBVH_BUILD_DESCRIPTORS.len());
-        for ((name, params), desc) in parsed.iter().zip(&GALAXY_LBVH_BUILD_DESCRIPTORS) {
-            assert_eq!(name, desc.name);
-            assert_eq!(params.as_slice(), desc.params);
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test helper logs graceful skips when CUDA is absent"
+    )]
+    fn try_init_gpu_for_test(
+        test_name: &str,
+    ) -> Option<atome_mc_cuda::driver::CudaRuntime> {
+        use atome_mc_cuda::driver::{CudaRuntime, cuda_libraries_present};
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(!require, "{test_name}: GPU required but absent");
+            eprintln!("[gpu-test] {test_name}: skipped");
+            return None;
         }
-        Ok(())
+        match CudaRuntime::try_init(0) {
+            Ok(rt) => Some(rt),
+            Err(e) => {
+                assert!(!require, "{test_name}: init failed: {e}");
+                eprintln!("[gpu-test] {test_name}: skipped");
+                None
+            }
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -4898,27 +4963,11 @@ mod tests {
         use crate::ic::generate_parity_cluster;
         use crate::integrator::{initialize_accel, step_kdk};
         use crate::types::{SimParams, SolverKind};
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_galaxy_nbody_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_galaxy_nbody_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_galaxy_nbody_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_galaxy_nbody_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_galaxy_nbody_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_gpu_tests");
         let params = SimParams::default();
@@ -4994,27 +5043,11 @@ mod tests {
             compute_sph_hydro_forces,
         };
         use crate::types::{GasState, ParticleKind, SphParams};
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_galaxy_tree_sph_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_galaxy_tree_sph_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_galaxy_tree_sph_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_galaxy_tree_sph_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_galaxy_tree_sph_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_tree_sph_gpu_tests");
         let solver = GpuTreeSphSolver::new(&rt, &cache)?;
@@ -5268,28 +5301,12 @@ mod tests {
             VoxelGrid, compute_voxel_majorants, deposit_to_single_grid,
             woodcock_track_grid,
         };
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
         use atome_mc_kernel::rng::SplitMix64;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_galaxy_volrt_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_galaxy_volrt_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_galaxy_volrt_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_galaxy_volrt_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_galaxy_volrt_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_volrt_gpu_tests");
         let renderer = GpuVolrtRenderer::new(&rt, &cache)?;
@@ -5601,27 +5618,11 @@ mod tests {
             compute_karras_levels_cpu, morton_codes_cpu,
         };
         use atome_astro_kernel::morton::MORTON_MAX_COORD;
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_galaxy_lbvh_build_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_galaxy_lbvh_build_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_galaxy_lbvh_build_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_galaxy_lbvh_build_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_galaxy_lbvh_build_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_lbvh_build_gpu_tests");
         let builder = GpuLbvhBuilder::new(&rt, &cache)?;
@@ -5748,29 +5749,12 @@ mod tests {
         use crate::lbvh::FlatLbvH;
         use crate::sph::{build_h_by_particle, compute_sph_density_h};
         use crate::types::{GasState, ParticleKind, SphParams};
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_galaxy_lbvh_resident_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_galaxy_lbvh_resident_matches_cpu_parity: skipped");
+        let Some(rt) =
+            try_init_gpu_for_test("gpu_galaxy_lbvh_resident_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_galaxy_lbvh_resident_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!(
-                    "[gpu-test] gpu_galaxy_lbvh_resident_matches_cpu_parity: skipped"
-                );
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_lbvh_res_gpu_tests");
         let mut runner = GpuTreeSphRunner::new(&rt, &cache)?;
@@ -5946,23 +5930,10 @@ mod tests {
     fn gpu_galaxy_quad_f32_matches_cpu_parity() -> Result<(), McError> {
         use crate::ic::{GalaxyIcConfig, GalaxyPreset, generate_galaxy};
         use crate::lbvh::{CompactParticlesF32, CompactQuadLbvh, FlatLbvH};
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_galaxy_quad_f32_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_galaxy_quad_f32_matches_cpu_parity: skipped");
+        use atome_mc_cuda::driver::PtxDiskCache;
+        let Some(rt) = try_init_gpu_for_test("gpu_galaxy_quad_f32_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(r) => r,
-            Err(e) if !require => {
-                eprintln!("skip gpu_galaxy_quad_f32_matches_cpu_parity: {e}");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_galaxy_quad_test");
         let runner = GpuTreeSphRunner::new(&rt, &cache)?;

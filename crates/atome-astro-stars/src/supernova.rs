@@ -25,6 +25,16 @@ use crate::geometry::{
 // - presets and sobolev escape section                                               - //
 
 /// Supported explosive transient presets.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_stars::supernova::SupernovaPreset;
+///
+/// assert_eq!(SupernovaPreset::SnIaW7.name(), "snia-w7");
+/// assert_eq!(SupernovaPreset::KilonovaGw170817.name(), "kilonova");
+/// assert_eq!(SupernovaPreset::TypeIiCoreCollapse.name(), "type-ii");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupernovaPreset {
     /// Thermonuclear Type Ia supernova (`W7`, `0.6 M_sun 56Ni`, `1.38 M_sun`) —

@@ -28,23 +28,7 @@ pub const ROMAN_AXES_6: [[f64; 2]; 6] = [
 
 // - vector helpers section                                                           - //
 
-/// Dot product of two 3-vectors.
-#[inline]
-#[must_use]
-pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// Cross product of two 3-vectors.
-#[inline]
-#[must_use]
-pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
+pub use atome_astro_rt::math_util::{cross3, dot3};
 
 /// Normalizes a 3-vector with safe zero guard.
 #[inline]
@@ -98,36 +82,39 @@ fn hash_f64_lattice(fx: f64, fy: f64, fz: f64) -> f64 {
 }
 
 /// Smooth trilinear 3D value noise in `[0, 1)` (organic, zero grid banding).
+///
+/// Lattice hash outputs are exact 24-bit mantissa values, so interpolating
+/// with `f32` keeps exact CPU/GPU parity while boosting FP32 throughput.
 #[inline]
 #[must_use]
 pub fn vnoise3(x: f64, y: f64, z: f64) -> f64 {
     let ix = x.floor();
     let iy = y.floor();
     let iz = z.floor();
-    let fx = x - ix;
-    let fy = y - iy;
-    let fz = z - iz;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let fx = f64_to_f32(x - ix);
+    let fy = f64_to_f32(y - iy);
+    let fz = f64_to_f32(z - iz);
+    let ux = fx * fx * (3.0_f32 - 2.0_f32 * fx);
+    let uy = fy * fy * (3.0_f32 - 2.0_f32 * fy);
+    let uz = fz * fz * (3.0_f32 - 2.0_f32 * fz);
     let ix1 = ix + 1.0;
     let iy1 = iy + 1.0;
     let iz1 = iz + 1.0;
-    let c000 = hash_f64_lattice(ix, iy, iz);
-    let c100 = hash_f64_lattice(ix1, iy, iz);
-    let c010 = hash_f64_lattice(ix, iy1, iz);
-    let c110 = hash_f64_lattice(ix1, iy1, iz);
-    let c001 = hash_f64_lattice(ix, iy, iz1);
-    let c101 = hash_f64_lattice(ix1, iy, iz1);
-    let c011 = hash_f64_lattice(ix, iy1, iz1);
-    let c111 = hash_f64_lattice(ix1, iy1, iz1);
+    let c000 = f64_to_f32(hash_f64_lattice(ix, iy, iz));
+    let c100 = f64_to_f32(hash_f64_lattice(ix1, iy, iz));
+    let c010 = f64_to_f32(hash_f64_lattice(ix, iy1, iz));
+    let c110 = f64_to_f32(hash_f64_lattice(ix1, iy1, iz));
+    let c001 = f64_to_f32(hash_f64_lattice(ix, iy, iz1));
+    let c101 = f64_to_f32(hash_f64_lattice(ix1, iy, iz1));
+    let c011 = f64_to_f32(hash_f64_lattice(ix, iy1, iz1));
+    let c111 = f64_to_f32(hash_f64_lattice(ix1, iy1, iz1));
     let x00 = c000 + (c100 - c000) * ux;
     let x10 = c010 + (c110 - c010) * ux;
     let x01 = c001 + (c101 - c001) * ux;
     let x11 = c011 + (c111 - c011) * ux;
     let y0 = x00 + (x10 - x00) * uy;
     let y1 = x01 + (x11 - x01) * uy;
-    y0 + (y1 - y0) * uz
+    f64::from(y0 + (y1 - y0) * uz)
 }
 
 /// Three-octave organic domain-shifted value-noise fBM in `[-1, 1]`.

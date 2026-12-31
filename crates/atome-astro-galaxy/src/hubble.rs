@@ -102,21 +102,7 @@ struct SpikeStar {
     rgb: [f64; 3],
 }
 
-#[inline]
-#[must_use]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-#[must_use]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
+use atome_astro_rt::math_util::{cross3, dot3, floor_idx as idx_floor_usize};
 
 #[inline]
 #[must_use]
@@ -146,26 +132,6 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let span = (edge1 - edge0).max(1.0e-9);
     let t = ((x - edge0) / span).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-#[inline]
-#[must_use]
-fn idx_floor_usize(x: f64, max_idx: usize) -> usize {
-    if !x.is_finite() || x <= 0.0 {
-        return 0;
-    }
-    let mut lo = 0_usize;
-    let mut hi = max_idx;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let mid_f = f64::from(u32::try_from(mid).unwrap_or(u32::MAX));
-        if x >= mid_f {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
 }
 
 #[inline]

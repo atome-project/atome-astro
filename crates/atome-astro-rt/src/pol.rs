@@ -52,19 +52,7 @@ pub const PW_TOLERANCE: f64 = 1.0e-7;
 /// Faraday rotation accuracy tolerance (`|Delta chi| < 1e-6`).
 pub const FARADAY_TOLERANCE: f64 = 1.0e-6;
 
-/// Converts `usize` to `f64` without `as` casts.
-#[inline]
-#[must_use]
-fn usize_to_f64(v: usize) -> f64 {
-    u32::try_from(v).map_or_else(
-        |_| {
-            let hi = u32::try_from(v >> 32).unwrap_or(0);
-            let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
-            f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-        },
-        f64::from,
-    )
-}
+use crate::math_util::{floor_idx as floor_idx_u, usize_to_f64};
 
 // - stokes vector section                                                            - //
 
@@ -1175,28 +1163,6 @@ fn floor_u8(v: f64) -> u8 {
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if f64::from(mid) <= clamped {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-#[inline]
-fn floor_idx_u(v: f64, max_i: usize) -> usize {
-    if !v.is_finite() || v <= 0.0 || max_i == 0 {
-        return 0;
-    }
-    let max_f = usize_to_f64(max_i);
-    if v >= max_f {
-        return max_i;
-    }
-    let mut lo = 0_usize;
-    let mut hi = max_i;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if usize_to_f64(mid) <= v {
             lo = mid;
         } else {
             hi = mid - 1;

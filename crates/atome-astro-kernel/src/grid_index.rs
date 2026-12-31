@@ -12,6 +12,15 @@ use creusot_std::prelude::*;
 
 /// Computes the checked Fortran-order flat index `ir + nr * (it + ntheta * ip)`
 /// for a 3D `(nr, ntheta, nphi)` GRMHD grid.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::grid_index::grmhd_cell_to_flat;
+///
+/// assert_eq!(grmhd_cell_to_flat(1, 2, 3, 4, 5, 6), Some(69));
+/// assert_eq!(grmhd_cell_to_flat(4, 0, 0, 4, 5, 6), None);
+/// ```
 #[must_use]
 #[ensures(match result {
     Some(idx) => ir@ < nr@ && it@ < ntheta@ && ip@ < nphi@
@@ -36,6 +45,15 @@ pub fn grmhd_cell_to_flat(
 }
 
 /// Inverts a Fortran-order flat index back into `(ir, it, ip)` coordinates.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::grid_index::grmhd_flat_to_cell;
+///
+/// assert_eq!(grmhd_flat_to_cell(69, 4, 5, 6), Some((1, 2, 3)));
+/// assert_eq!(grmhd_flat_to_cell(120, 4, 5, 6), None);
+/// ```
 #[must_use]
 #[ensures(match result {
     Some((ir, it, ip)) => nr@ > 0 && ntheta@ > 0 && nphi@ > 0
@@ -67,6 +85,15 @@ pub fn grmhd_flat_to_cell(
 
 /// Computes the exact checked payload byte count for a 3D GRMHD snapshot of
 /// `nr * ntheta * nphi` cells with `fields_per_cell` `f64` values each.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::grid_index::checked_grmhd_payload_bytes;
+///
+/// assert_eq!(checked_grmhd_payload_bytes(2, 3, 4, 10), Some(1920));
+/// assert_eq!(checked_grmhd_payload_bytes(0, 3, 4, 10), None);
+/// ```
 #[must_use]
 #[ensures(match result {
     Some(bytes) => nr@ > 0 && ntheta@ > 0 && nphi@ > 0 && fields_per_cell@ > 0
@@ -93,6 +120,15 @@ pub fn checked_grmhd_payload_bytes(
 
 /// Computes the checked Fortran-order flat index `vx + nx * (vy + ny * vz)`
 /// for a 3D voxel grid.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::grid_index::voxel_to_flat;
+///
+/// assert_eq!(voxel_to_flat(2, 1, 0, 4, 4, 4), Some(6));
+/// assert_eq!(voxel_to_flat(0, 4, 0, 4, 4, 4), None);
+/// ```
 #[must_use]
 #[ensures(match result {
     Some(idx) => vx@ < nx@ && vy@ < ny@ && vz@ < nz@
@@ -112,6 +148,15 @@ pub fn voxel_to_flat(
 }
 
 /// Inverts a voxel flat index back into `(vx, vy, vz)` coordinates.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::grid_index::flat_to_voxel;
+///
+/// assert_eq!(flat_to_voxel(6, 4, 4, 4), Some((2, 1, 0)));
+/// assert_eq!(flat_to_voxel(64, 4, 4, 4), None);
+/// ```
 #[must_use]
 #[ensures(match result {
     Some((vx, vy, vz)) => nx@ > 0 && ny@ > 0 && nz@ > 0
@@ -146,6 +191,15 @@ fn is_finite_f64(x: f64) -> bool {
 
 /// Checks that `tot` and `maj` share equal length and that every element is
 /// finite, non-negative, and satisfies `maj[i] >= tot[i]`.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::grid_index::check_majorant_array;
+///
+/// assert!(check_majorant_array(&[0.5, 1.0], &[0.5, 1.2]));
+/// assert!(!check_majorant_array(&[1.0], &[0.9]));
+/// ```
 #[must_use]
 pub fn check_majorant_array(tot: &[f64], maj: &[f64]) -> bool {
     if tot.len() != maj.len() {

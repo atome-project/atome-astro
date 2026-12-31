@@ -93,48 +93,27 @@ fn f64_to_f32_lossy(x: f64) -> f32 {
     f32::from_bits((sign | exp_f32).wrapping_add(mant_f32))
 }
 
-/// Converts a `usize` coordinate into `f64` without `as` casts.
-#[inline]
-#[must_use]
-fn usize_to_f64(v: usize) -> f64 {
-    u32::try_from(v).map_or_else(
-        |_| {
-            let hi = u32::try_from(v >> 32).unwrap_or(0);
-            let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
-            f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-        },
-        f64::from,
-    )
-}
-
-/// Exact floor of a non-negative finite `f64` into `[0, max_idx]`.
-#[inline]
-#[must_use]
-fn floor_idx(val: f64, max_idx: usize) -> usize {
-    if !val.is_finite() || val <= 0.0 || max_idx == 0 {
-        return 0;
-    }
-    let max_f = usize_to_f64(max_idx);
-    if val >= max_f {
-        return max_idx;
-    }
-    let mut lo = 0_usize;
-    let mut hi = max_idx;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if usize_to_f64(mid) <= val {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
+use atome_astro_rt::math_util::{floor_idx, usize_to_f64};
 
 // - voxel grid section                                                               - //
 
 /// Compact `16 B/voxel` 3D emission and dust grid with coarse `8x8x8`
 /// chromatic block majorants (`Sigma_max >= 1.44 * kappa_dust`).
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use atome_astro_galaxy::volrt::VoxelGrid;
+///
+/// let grid = VoxelGrid::zeros([8, 8, 8], [0.0; 3], [10.0; 3])?;
+/// assert_eq!(grid.len(), 512);
+/// assert_eq!(grid.block_dims, [1, 1, 1]);
+/// assert!(grid.world_to_voxel([0.0, 0.0, 0.0]).is_some());
+/// assert_eq!(grid.world_to_voxel([20.0, 0.0, 0.0]), None);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct VoxelGrid {
     /// Grid dimensions `(nx, ny, nz)`.

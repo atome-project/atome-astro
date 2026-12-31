@@ -161,6 +161,26 @@ namespace atome_astro {
 #endif
 }
 
+/// Longest common prefix length with preloaded c_i and index tie-break.
+[[nodiscard]] __device__ __forceinline__ int32_t lbvh_delta_ci(
+    const uint64_t* codes,
+    const uint32_t  n,
+    const uint64_t  c_i,
+    const int32_t   i,
+    const int32_t   j)
+{
+    if (j < 0 || static_cast<uint32_t>(j) >= n) {
+        return -1;
+    }
+    const uint64_t c_j = ro_load(codes + j);
+    if (c_i != c_j) {
+        return lbvh_clz64(c_i ^ c_j);
+    }
+    const uint32_t idx_xor =
+        static_cast<uint32_t>(i) ^ static_cast<uint32_t>(j);
+    return 64 + lbvh_clz32(idx_xor);
+}
+
 /// Longest common prefix length between sorted keys i and j with index tie.
 [[nodiscard]] __device__ __forceinline__ int32_t lbvh_delta(
     const uint64_t* codes,
@@ -171,14 +191,7 @@ namespace atome_astro {
     if (j < 0 || static_cast<uint32_t>(j) >= n) {
         return -1;
     }
-    const uint64_t c_i = ro_load(codes + i);
-    const uint64_t c_j = ro_load(codes + j);
-    if (c_i != c_j) {
-        return lbvh_clz64(c_i ^ c_j);
-    }
-    const uint32_t idx_xor =
-        static_cast<uint32_t>(i) ^ static_cast<uint32_t>(j);
-    return 64 + lbvh_clz32(idx_xor);
+    return lbvh_delta_ci(codes, n, ro_load(codes + i), i, j);
 }
 
 }  // namespace atome_astro
@@ -243,41 +256,44 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_karras_ranges(
     using atome_astro::uint32_t;
 
     const int32_t ii = static_cast<int32_t>(i);
+    const atome_astro::uint64_t c_i = atome_astro::ro_load(sorted_codes + i);
     const int32_t d_pos =
-        atome_astro::lbvh_delta(sorted_codes, n, ii, ii + 1);
+        atome_astro::lbvh_delta_ci(sorted_codes, n, c_i, ii, ii + 1);
     const int32_t d_neg =
-        atome_astro::lbvh_delta(sorted_codes, n, ii, ii - 1);
+        atome_astro::lbvh_delta_ci(sorted_codes, n, c_i, ii, ii - 1);
     const int32_t dir = (d_pos > d_neg) ? 1 : -1;
     const int32_t d_min = (dir > 0) ? d_neg : d_pos;
 
     int32_t l_max = 2;
-    while (atome_astro::lbvh_delta(sorted_codes, n, ii, ii + l_max * dir)
+    while (atome_astro::lbvh_delta_ci(
+               sorted_codes, n, c_i, ii, ii + l_max * dir)
            > d_min) {
         l_max *= 2;
     }
     int32_t l = 0;
     for (int32_t t = l_max / 2; t >= 1; t /= 2) {
-        if (atome_astro::lbvh_delta(
-                sorted_codes, n, ii, ii + (l + t) * dir)
-            > d_min) {
-            l += t;
-        }
+        const bool ext = atome_astro::lbvh_delta_ci(
+                             sorted_codes, n, c_i, ii, ii + (l + t) * dir)
+                         > d_min;
+        l += ext ? t : 0;
     }
     const int32_t j = ii + l * dir;
     const int32_t first = (ii < j) ? ii : j;
     const int32_t last = (ii < j) ? j : ii;
+    const atome_astro::uint64_t c_first =
+        atome_astro::ro_load(sorted_codes + first);
     const int32_t d_node =
-        atome_astro::lbvh_delta(sorted_codes, n, first, last);
+        atome_astro::lbvh_delta_ci(sorted_codes, n, c_first, first, last);
     int32_t s = 0;
     int32_t step = last - first;
     do {
         step = (step + 1) / 2;
-        if (first + s + step < last
-            && atome_astro::lbvh_delta(
-                   sorted_codes, n, first, first + s + step)
-                   > d_node) {
-            s += step;
-        }
+        const bool ok = (first + s + step < last)
+                        && (atome_astro::lbvh_delta_ci(
+                                sorted_codes, n, c_first, first,
+                                first + s + step)
+                            > d_node);
+        s += ok ? step : 0;
     } while (step > 1);
     const uint32_t split = static_cast<uint32_t>(first + s);
     const uint32_t u_first = static_cast<uint32_t>(first);
@@ -1415,4 +1431,283 @@ __launch_bounds__(256, 2) void galaxy_lbvh_quad_merge_depth_f32(
         q_yz, i,
         atome_astro::lbvh_rd_f32(q_yz, l) + 3.0 * lm * ldy * ldz
         + atome_astro::lbvh_rd_f32(q_yz, r) + 3.0 * rm * rdy * rdz);
+}
+
+/*@
+  context_everywhere n > 1 && gridDim.x == 1 && blockDim.x == 256;
+  requires \pointer(left, 2*n-1, read) && \pointer(right, 2*n-1, read)
+        && \pointer(depths, n-1, read)
+        && \pointer(node_has_gas, 2*n-1, read_write)
+        && \pointer(node_max_h, 2*n-1, read_write);
+  ensures merges upper levels top_depth..=0 in one thread with zero atomics;
+@*/
+extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_merge_upper(
+    const atome_astro::uint32_t* __restrict__ left,
+    const atome_astro::uint32_t* __restrict__ right,
+    const atome_astro::uint32_t* __restrict__ depths,
+    atome_astro::f64* __restrict__ aabb_min_x,
+    atome_astro::f64* __restrict__ aabb_min_y,
+    atome_astro::f64* __restrict__ aabb_min_z,
+    atome_astro::f64* __restrict__ aabb_max_x,
+    atome_astro::f64* __restrict__ aabb_max_y,
+    atome_astro::f64* __restrict__ aabb_max_z,
+    atome_astro::f64* __restrict__ com_x,
+    atome_astro::f64* __restrict__ com_y,
+    atome_astro::f64* __restrict__ com_z,
+    atome_astro::f64* __restrict__ node_mass,
+    atome_astro::uint32_t* __restrict__ node_has_gas,
+    atome_astro::f64* __restrict__ node_max_h,
+    const atome_astro::uint32_t top_depth,
+    const atome_astro::uint32_t n)
+{
+    using atome_astro::f64;
+    using atome_astro::uint32_t;
+    (void)depths;
+    __shared__ uint32_t sh_q[256];
+    if (blockIdx.x != 0U || threadIdx.x != 0U) {
+        return;
+    }
+    const uint32_t n_int = n - 1U;
+    const uint32_t td_lim = (top_depth < 7U) ? top_depth : 7U;
+    sh_q[0] = 0U;
+    uint32_t level_start = 0U;
+    uint32_t tail = 1U;
+    for (uint32_t d = 0U; d < td_lim; ++d) {
+        const uint32_t s0 = level_start;
+        const uint32_t s1 = tail;
+        level_start = tail;
+        for (uint32_t p = s0; p < s1 && tail < 256U; ++p) {
+            const uint32_t node = sh_q[p];
+            const uint32_t l = atome_astro::ro_load(left + node);
+            if (l < n_int && tail < 256U) {
+                sh_q[tail++] = l;
+            }
+            const uint32_t r = atome_astro::ro_load(right + node);
+            if (r < n_int && tail < 256U) {
+                sh_q[tail++] = r;
+            }
+        }
+    }
+    for (uint32_t p = tail; p > 0U; --p) {
+        const uint32_t i = sh_q[p - 1U];
+        const uint32_t l = atome_astro::ro_load(left + i);
+        const uint32_t r = atome_astro::ro_load(right + i);
+        const f64 lm = node_mass[l], rm = node_mass[r];
+        aabb_min_x[i] = (aabb_min_x[l] < aabb_min_x[r])
+                            ? aabb_min_x[l] : aabb_min_x[r];
+        aabb_min_y[i] = (aabb_min_y[l] < aabb_min_y[r])
+                            ? aabb_min_y[l] : aabb_min_y[r];
+        aabb_min_z[i] = (aabb_min_z[l] < aabb_min_z[r])
+                            ? aabb_min_z[l] : aabb_min_z[r];
+        aabb_max_x[i] = (aabb_max_x[l] > aabb_max_x[r])
+                            ? aabb_max_x[l] : aabb_max_x[r];
+        aabb_max_y[i] = (aabb_max_y[l] > aabb_max_y[r])
+                            ? aabb_max_y[l] : aabb_max_y[r];
+        aabb_max_z[i] = (aabb_max_z[l] > aabb_max_z[r])
+                            ? aabb_max_z[l] : aabb_max_z[r];
+        const f64 m = lm + rm;
+        node_mass[i] = m;
+        const f64 im = (m > 0.0) ? (1.0 / m) : 0.0;
+        com_x[i] = (lm * com_x[l] + rm * com_x[r]) * im;
+        com_y[i] = (lm * com_y[l] + rm * com_y[r]) * im;
+        com_z[i] = (lm * com_z[l] + rm * com_z[r]) * im;
+        node_has_gas[i] = node_has_gas[l] | node_has_gas[r];
+        node_max_h[i] = (node_max_h[l] > node_max_h[r])
+                            ? node_max_h[l] : node_max_h[r];
+    }
+}
+
+/*@
+  context_everywhere n > 1 && gridDim.x == 1 && blockDim.x == 256;
+  requires \pointer(left, 2*n-1, read) && \pointer(right, 2*n-1, read)
+        && \pointer(depths, n-1, read)
+        && \pointer(node_max_h, 2*n-1, read_write);
+  ensures propagates max_h for upper levels top_depth..=0 in one thread;
+@*/
+extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_merge_h_upper(
+    const atome_astro::uint32_t* __restrict__ left,
+    const atome_astro::uint32_t* __restrict__ right,
+    const atome_astro::uint32_t* __restrict__ depths,
+    atome_astro::f64* __restrict__ node_max_h,
+    const atome_astro::uint32_t top_depth,
+    const atome_astro::uint32_t n)
+{
+    using atome_astro::uint32_t;
+    (void)depths;
+    __shared__ uint32_t sh_q[256];
+    if (blockIdx.x != 0U || threadIdx.x != 0U) {
+        return;
+    }
+    const uint32_t n_int = n - 1U;
+    const uint32_t td_lim = (top_depth < 7U) ? top_depth : 7U;
+    sh_q[0] = 0U;
+    uint32_t level_start = 0U;
+    uint32_t tail = 1U;
+    for (uint32_t d = 0U; d < td_lim; ++d) {
+        const uint32_t s0 = level_start;
+        const uint32_t s1 = tail;
+        level_start = tail;
+        for (uint32_t p = s0; p < s1 && tail < 256U; ++p) {
+            const uint32_t node = sh_q[p];
+            const uint32_t l = atome_astro::ro_load(left + node);
+            if (l < n_int && tail < 256U) {
+                sh_q[tail++] = l;
+            }
+            const uint32_t r = atome_astro::ro_load(right + node);
+            if (r < n_int && tail < 256U) {
+                sh_q[tail++] = r;
+            }
+        }
+    }
+    for (uint32_t p = tail; p > 0U; --p) {
+        const uint32_t i = sh_q[p - 1U];
+        const uint32_t l = atome_astro::ro_load(left + i);
+        const uint32_t r = atome_astro::ro_load(right + i);
+        node_max_h[i] = (node_max_h[l] > node_max_h[r])
+                            ? node_max_h[l] : node_max_h[r];
+    }
+}
+
+/*@
+  context_everywhere n > 1 && gridDim.x == 1 && blockDim.x == 256;
+  requires \pointer(left, 2*n-1, read) && \pointer(right, 2*n-1, read)
+        && \pointer(depths, n-1, read)
+        && \pointer(n_min_x, 2*n-1, read_write)
+        && \pointer(n_max_x, 2*n-1, read_write)
+        && \pointer(n_com_x, 2*n-1, read_write)
+        && \pointer(n_mass, 2*n-1, read_write)
+        && \pointer(q_xx, 2*n-1, read_write)
+        && \pointer(q_yy, 2*n-1, read_write)
+        && \pointer(q_xy, 2*n-1, read_write)
+        && \pointer(q_xz, 2*n-1, read_write)
+        && \pointer(q_yz, 2*n-1, read_write);
+  ensures merges f32 quadrupole upper levels top_depth..=0 in one thread;
+@*/
+extern "C" __global__
+__launch_bounds__(256, 2) void galaxy_lbvh_quad_merge_upper_f32(
+    const atome_astro::uint32_t* __restrict__ left,
+    const atome_astro::uint32_t* __restrict__ right,
+    const atome_astro::uint32_t* __restrict__ depths,
+    atome_astro::uint32_t* __restrict__ n_min_x,
+    atome_astro::uint32_t* __restrict__ n_min_y,
+    atome_astro::uint32_t* __restrict__ n_min_z,
+    atome_astro::uint32_t* __restrict__ n_max_x,
+    atome_astro::uint32_t* __restrict__ n_max_y,
+    atome_astro::uint32_t* __restrict__ n_max_z,
+    atome_astro::uint32_t* __restrict__ n_com_x,
+    atome_astro::uint32_t* __restrict__ n_com_y,
+    atome_astro::uint32_t* __restrict__ n_com_z,
+    atome_astro::uint32_t* __restrict__ n_mass,
+    atome_astro::uint32_t* __restrict__ q_xx,
+    atome_astro::uint32_t* __restrict__ q_yy,
+    atome_astro::uint32_t* __restrict__ q_xy,
+    atome_astro::uint32_t* __restrict__ q_xz,
+    atome_astro::uint32_t* __restrict__ q_yz,
+    const atome_astro::uint32_t top_depth,
+    const atome_astro::uint32_t n)
+{
+    using atome_astro::f64;
+    using atome_astro::uint32_t;
+    (void)depths;
+    __shared__ uint32_t sh_q[256];
+    if (blockIdx.x != 0U || threadIdx.x != 0U) {
+        return;
+    }
+    const uint32_t n_int = n - 1U;
+    const uint32_t td_lim = (top_depth < 7U) ? top_depth : 7U;
+    sh_q[0] = 0U;
+    uint32_t level_start = 0U;
+    uint32_t tail = 1U;
+    for (uint32_t d = 0U; d < td_lim; ++d) {
+        const uint32_t s0 = level_start;
+        const uint32_t s1 = tail;
+        level_start = tail;
+        for (uint32_t p = s0; p < s1 && tail < 256U; ++p) {
+            const uint32_t node = sh_q[p];
+            const uint32_t l = atome_astro::ro_load(left + node);
+            if (l < n_int && tail < 256U) {
+                sh_q[tail++] = l;
+            }
+            const uint32_t r = atome_astro::ro_load(right + node);
+            if (r < n_int && tail < 256U) {
+                sh_q[tail++] = r;
+            }
+        }
+    }
+    for (uint32_t p = tail; p > 0U; --p) {
+        const uint32_t i = sh_q[p - 1U];
+        const uint32_t l = atome_astro::ro_load(left + i);
+        const uint32_t r = atome_astro::ro_load(right + i);
+        const f64 lminx = atome_astro::lbvh_rd_f32(n_min_x, l);
+        const f64 rminx = atome_astro::lbvh_rd_f32(n_min_x, r);
+        const f64 lminy = atome_astro::lbvh_rd_f32(n_min_y, l);
+        const f64 rminy = atome_astro::lbvh_rd_f32(n_min_y, r);
+        const f64 lminz = atome_astro::lbvh_rd_f32(n_min_z, l);
+        const f64 rminz = atome_astro::lbvh_rd_f32(n_min_z, r);
+        const f64 lmaxx = atome_astro::lbvh_rd_f32(n_max_x, l);
+        const f64 rmaxx = atome_astro::lbvh_rd_f32(n_max_x, r);
+        const f64 lmaxy = atome_astro::lbvh_rd_f32(n_max_y, l);
+        const f64 rmaxy = atome_astro::lbvh_rd_f32(n_max_y, r);
+        const f64 lmaxz = atome_astro::lbvh_rd_f32(n_max_z, l);
+        const f64 rmaxz = atome_astro::lbvh_rd_f32(n_max_z, r);
+        atome_astro::lbvh_wr_f32(
+            n_min_x, i, (lminx < rminx) ? lminx : rminx);
+        atome_astro::lbvh_wr_f32(
+            n_min_y, i, (lminy < rminy) ? lminy : rminy);
+        atome_astro::lbvh_wr_f32(
+            n_min_z, i, (lminz < rminz) ? lminz : rminz);
+        atome_astro::lbvh_wr_f32(
+            n_max_x, i, (lmaxx > rmaxx) ? lmaxx : rmaxx);
+        atome_astro::lbvh_wr_f32(
+            n_max_y, i, (lmaxy > rmaxy) ? lmaxy : rmaxy);
+        atome_astro::lbvh_wr_f32(
+            n_max_z, i, (lmaxz > rmaxz) ? lmaxz : rmaxz);
+
+        const f64 lm = atome_astro::lbvh_rd_f32(n_mass, l);
+        const f64 rm = atome_astro::lbvh_rd_f32(n_mass, r);
+        const f64 lcx = atome_astro::lbvh_rd_f32(n_com_x, l);
+        const f64 rcx = atome_astro::lbvh_rd_f32(n_com_x, r);
+        const f64 lcy = atome_astro::lbvh_rd_f32(n_com_y, l);
+        const f64 rcy = atome_astro::lbvh_rd_f32(n_com_y, r);
+        const f64 lcz = atome_astro::lbvh_rd_f32(n_com_z, l);
+        const f64 rcz = atome_astro::lbvh_rd_f32(n_com_z, r);
+        const f64 m = lm + rm;
+        const f64 im = (m > 0.0) ? (1.0 / m) : 0.0;
+        const f64 cx = (lm * lcx + rm * rcx) * im;
+        const f64 cy = (lm * lcy + rm * rcy) * im;
+        const f64 cz = (lm * lcz + rm * rcz) * im;
+        atome_astro::lbvh_wr_f32(n_mass, i, m);
+        atome_astro::lbvh_wr_f32(n_com_x, i, cx);
+        atome_astro::lbvh_wr_f32(n_com_y, i, cy);
+        atome_astro::lbvh_wr_f32(n_com_z, i, cz);
+
+        const f64 ldx = lcx - cx, ldy = lcy - cy, ldz = lcz - cz;
+        const f64 ld2 = ldx * ldx + ldy * ldy + ldz * ldz;
+        const f64 rdx = rcx - cx, rdy = rcy - cy, rdz = rcz - cz;
+        const f64 rd2 = rdx * rdx + rdy * rdy + rdz * rdz;
+        atome_astro::lbvh_wr_f32(
+            q_xx, i,
+            atome_astro::lbvh_rd_f32(q_xx, l)
+            + lm * (3.0 * ldx * ldx - ld2)
+            + atome_astro::lbvh_rd_f32(q_xx, r)
+            + rm * (3.0 * rdx * rdx - rd2));
+        atome_astro::lbvh_wr_f32(
+            q_yy, i,
+            atome_astro::lbvh_rd_f32(q_yy, l)
+            + lm * (3.0 * ldy * ldy - ld2)
+            + atome_astro::lbvh_rd_f32(q_yy, r)
+            + rm * (3.0 * rdy * rdy - rd2));
+        atome_astro::lbvh_wr_f32(
+            q_xy, i,
+            atome_astro::lbvh_rd_f32(q_xy, l) + 3.0 * lm * ldx * ldy
+            + atome_astro::lbvh_rd_f32(q_xy, r) + 3.0 * rm * rdx * rdy);
+        atome_astro::lbvh_wr_f32(
+            q_xz, i,
+            atome_astro::lbvh_rd_f32(q_xz, l) + 3.0 * lm * ldx * ldz
+            + atome_astro::lbvh_rd_f32(q_xz, r) + 3.0 * rm * rdx * rdz);
+        atome_astro::lbvh_wr_f32(
+            q_yz, i,
+            atome_astro::lbvh_rd_f32(q_yz, l) + 3.0 * lm * ldy * ldz
+            + atome_astro::lbvh_rd_f32(q_yz, r) + 3.0 * rm * rdy * rdz);
+    }
 }

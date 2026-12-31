@@ -34,6 +34,19 @@ static LOG_LEVEL_OFF: AtomicBool = AtomicBool::new(false);
 // - error taxonomy section                                                           - //
 
 /// Unified error type for all `atome-astro` CLI binaries.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_rt::cli::{AstroCliError, EXIT_GATE_FAILED, EXIT_USAGE};
+///
+/// let usage = AstroCliError::Usage("missing --width".into());
+/// assert_eq!(usage.exit_code_u8(), EXIT_USAGE);
+/// assert_eq!(usage.kind(), "usage");
+///
+/// let gate = AstroCliError::GateFailed("parity mismatch".into());
+/// assert_eq!(gate.exit_code_u8(), EXIT_GATE_FAILED);
+/// ```
 #[derive(Debug, thiserror::Error)]
 pub enum AstroCliError {
     /// Invalid CLI flag, missing argument value, or invalid option range.
@@ -132,6 +145,17 @@ pub enum LogFormat {
 }
 
 /// Parsed global logging settings shared by all `atome-astro` CLIs.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_rt::cli::{LogConfig, LogFormat};
+///
+/// let cfg = LogConfig::default();
+/// assert_eq!(cfg.level, "info");
+/// assert_eq!(cfg.format, LogFormat::Text);
+/// assert!(cfg.timestamps);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogConfig {
     /// Effective level directive (`trace|debug|info|warn|error|off`).

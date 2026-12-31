@@ -124,7 +124,7 @@ pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "grrt_kerr_step",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 96,
     params: &[
         ConstU32,
         MutF64, MutF64, MutF64,
@@ -525,6 +525,17 @@ mod live {
         Ok(())
     }
 
+    fn dtoh_check_status(
+        rt: &CudaRuntime,
+        stream: &Arc<CudaStream>,
+        dev: &CudaSlice<u32>,
+        host: &mut [u32],
+        kernel: &str,
+    ) -> Result<(), McError> {
+        rt.dtoh_into(stream, dev, host)?;
+        check_status(host, kernel)
+    }
+
     struct AllocatedWorkspace {
         n_pixels: usize,
         chunk_rays: usize,
@@ -835,8 +846,13 @@ mod live {
                 .u32(&p.n_active)
                 .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
 
-            rt.dtoh_into(&self.stream, &ws.sc.scan_status, &mut ws.host_scan_st)?;
-            check_status(&ws.host_scan_st, "compact_queue_scan_blocks")?;
+            dtoh_check_status(
+                rt,
+                &self.stream,
+                &ws.sc.scan_status,
+                &mut ws.host_scan_st,
+                "compact_queue_scan_blocks",
+            )?;
             rt.dtoh_into(&self.stream, &ws.sc.kept, &mut ws.host_kept)?;
             std::mem::swap(&mut ws.sc.active_in, &mut ws.sc.active_out);
             Ok(ws.host_kept[0])
@@ -857,10 +873,20 @@ mod live {
                 .host_ray_err
                 .get_mut(..chunk_rays)
                 .ok_or_else(|| McError::Launch("short host_ray_err buffer".into()))?;
-            rt.dtoh_into(&self.stream, &ws.sc.ray_err, err_slice)?;
-            check_status(err_slice, "grrt_woodcock_step")?;
-            rt.dtoh_into(&self.stream, &ws.sc.compact_status, err_slice)?;
-            check_status(err_slice, "compact_queue")?;
+            dtoh_check_status(
+                rt,
+                &self.stream,
+                &ws.sc.ray_err,
+                err_slice,
+                "grrt_woodcock_step",
+            )?;
+            dtoh_check_status(
+                rt,
+                &self.stream,
+                &ws.sc.compact_status,
+                err_slice,
+                "compact_queue",
+            )?;
 
             let n_px_u32 = u32::try_from(n_pixels)
                 .map_err(|_| McError::Launch("n_pixels overflows u32".into()))?;
@@ -1221,8 +1247,13 @@ mod live {
                 .u32(&p.n_active)
                 .launch_1d(n_blocks, DEFAULT_BLOCK_DIM)?;
 
-            rt.dtoh_into(&self.stream, &ws.sc.scan_status, &mut ws.host_scan_st)?;
-            check_status(&ws.host_scan_st, "compact_queue_scan_blocks")?;
+            dtoh_check_status(
+                rt,
+                &self.stream,
+                &ws.sc.scan_status,
+                &mut ws.host_scan_st,
+                "compact_queue_scan_blocks",
+            )?;
             rt.dtoh_into(&self.stream, &ws.sc.kept, &mut ws.host_kept)?;
             std::mem::swap(&mut ws.sc.active_in, &mut ws.sc.active_out);
             Ok(ws.host_kept[0])
@@ -1245,11 +1276,15 @@ mod live {
                 .host_ray_err
                 .get_mut(..chunk_rays)
                 .ok_or_else(|| McError::Launch("short host_ray_err buffer".into()))?;
-            rt.dtoh_into(&self.stream, &ws.sc.ray_err, err_slice)?;
-            check_status(err_slice, step_label)?;
+            dtoh_check_status(rt, &self.stream, &ws.sc.ray_err, err_slice, step_label)?;
             if check_compact {
-                rt.dtoh_into(&self.stream, &ws.sc.compact_status, err_slice)?;
-                check_status(err_slice, "compact_queue")?;
+                dtoh_check_status(
+                    rt,
+                    &self.stream,
+                    &ws.sc.compact_status,
+                    err_slice,
+                    "compact_queue",
+                )?;
             }
 
             let n_px_u32 = u32::try_from(n_pixels)
@@ -1320,7 +1355,6 @@ mod live {
                 .checked_mul(tile_height)
                 .ok_or_else(|| McError::Launch("tile pixel count overflow".into()))?;
             let stride = u64::from(cfg.max_steps) * 4 + 16;
-            let steps_per_launch = exec.steps_per_launch.max(1);
             let max_chunk_spp = exec.chunk_spp_override.map_or_else(
                 || auto_chunk_spp(n_pixels, cfg.spp, rt.info.total_vram_bytes),
                 |s| s.max(1).min(cfg.spp),
@@ -1328,6 +1362,14 @@ mod live {
             let max_chunk_rays = n_pixels
                 .checked_mul(usize::try_from(max_chunk_spp).unwrap_or(1))
                 .ok_or_else(|| McError::Launch("max_chunk_rays overflow".into()))?;
+            let steps_per_launch = if exec.steps_per_launch
+                == super::DEFAULT_STEPS_PER_LAUNCH
+                && max_chunk_rays > 262_144
+            {
+                16
+            } else {
+                exec.steps_per_launch.max(1)
+            };
             self.ensure_workspace(rt, n_pixels, max_chunk_rays)?;
 
             {
@@ -2180,85 +2222,78 @@ mod tests {
     use atome_mc_cuda::launch::{parse_cu_entry_points, strip_cu_comments};
     use atome_mc_kernel::error::McError;
 
-    #[test]
-    fn grrt_woodcock_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+    fn check_cu_contract(
+        filename: &str,
+        src: &str,
+        min_faial: usize,
+        descriptors: &[KernelDescriptor],
+    ) -> Result<(), McError> {
         assert!(
-            !GRRT_WOODCOCK_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "grrt_woodcock.cu must be header-free"
+            !src.lines().any(|l| l.trim_start().starts_with("#include")),
+            "{filename} must be header-free"
         );
-        let stripped = strip_cu_comments(GRRT_WOODCOCK_SRC);
+        let stripped = strip_cu_comments(src);
         assert!(
             !stripped.contains("atomicAdd"),
-            "grrt_woodcock.cu must not use atomicAdd"
+            "{filename} must not use atomicAdd"
         );
-        let faial_open = GRRT_WOODCOCK_SRC.matches("/*@").count();
-        let faial_close = GRRT_WOODCOCK_SRC.matches("@*/").count();
+        let faial_open = src.matches("/*@").count();
+        let faial_close = src.matches("@*/").count();
         assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 3);
+        assert!(faial_open >= min_faial);
 
-        let parsed = parse_cu_entry_points(GRRT_WOODCOCK_SRC)?;
-        assert_eq!(parsed.len(), GRRT_DESCRIPTORS.len());
-        for ((name, params), desc) in parsed.iter().zip(&GRRT_DESCRIPTORS) {
+        let parsed = parse_cu_entry_points(src)?;
+        assert_eq!(parsed.len(), descriptors.len());
+        for ((name, params), desc) in parsed.iter().zip(descriptors) {
             assert_eq!(name, desc.name);
             assert_eq!(params.as_slice(), desc.params);
         }
         Ok(())
+    }
+
+    #[test]
+    fn grrt_woodcock_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
+        check_cu_contract("grrt_woodcock.cu", GRRT_WOODCOCK_SRC, 3, &GRRT_DESCRIPTORS)
     }
 
     #[test]
     fn grrt_kerr_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
-        assert!(
-            !GRRT_KERR_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "grrt_kerr.cu must be header-free"
-        );
-        let stripped = strip_cu_comments(GRRT_KERR_SRC);
-        assert!(
-            !stripped.contains("atomicAdd"),
-            "grrt_kerr.cu must not use atomicAdd"
-        );
-        let faial_open = GRRT_KERR_SRC.matches("/*@").count();
-        let faial_close = GRRT_KERR_SRC.matches("@*/").count();
-        assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 3);
-
-        let parsed = parse_cu_entry_points(GRRT_KERR_SRC)?;
-        assert_eq!(parsed.len(), KERR_DESCRIPTORS.len());
-        for ((name, params), desc) in parsed.iter().zip(&KERR_DESCRIPTORS) {
-            assert_eq!(name, desc.name);
-            assert_eq!(params.as_slice(), desc.params);
-        }
-        Ok(())
+        check_cu_contract("grrt_kerr.cu", GRRT_KERR_SRC, 3, &KERR_DESCRIPTORS)
     }
 
     #[test]
     fn grrt_kerr_pol_cu_matches_descriptor_and_faial_contract() -> Result<(), McError> {
-        assert!(
-            !GRRT_KERR_POL_SRC
-                .lines()
-                .any(|l| l.trim_start().starts_with("#include")),
-            "grrt_kerr_pol.cu must be header-free"
-        );
-        let stripped = strip_cu_comments(GRRT_KERR_POL_SRC);
-        assert!(
-            !stripped.contains("atomicAdd"),
-            "grrt_kerr_pol.cu must not use atomicAdd"
-        );
-        let faial_open = GRRT_KERR_POL_SRC.matches("/*@").count();
-        let faial_close = GRRT_KERR_POL_SRC.matches("@*/").count();
-        assert_eq!(faial_open, faial_close);
-        assert!(faial_open >= 2);
+        check_cu_contract(
+            "grrt_kerr_pol.cu",
+            GRRT_KERR_POL_SRC,
+            2,
+            &KERR_POL_DESCRIPTORS,
+        )
+    }
 
-        let parsed = parse_cu_entry_points(GRRT_KERR_POL_SRC)?;
-        assert_eq!(parsed.len(), KERR_POL_DESCRIPTORS.len());
-        for ((name, params), desc) in parsed.iter().zip(&KERR_POL_DESCRIPTORS) {
-            assert_eq!(name, desc.name);
-            assert_eq!(params.as_slice(), desc.params);
+    #[cfg(feature = "cuda")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "GPU test helper logs graceful skips when CUDA is absent"
+    )]
+    fn try_init_gpu_for_test(
+        test_name: &str,
+    ) -> Option<atome_mc_cuda::driver::CudaRuntime> {
+        use atome_mc_cuda::driver::{CudaRuntime, cuda_libraries_present};
+        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
+        if !cuda_libraries_present() {
+            assert!(!require, "{test_name}: GPU required but absent");
+            eprintln!("[gpu-test] {test_name}: skipped");
+            return None;
         }
-        Ok(())
+        match CudaRuntime::try_init(0) {
+            Ok(rt) => Some(rt),
+            Err(e) => {
+                assert!(!require, "{test_name}: init failed: {e}");
+                eprintln!("[gpu-test] {test_name}: skipped");
+                None
+            }
+        }
     }
 
     #[test]
@@ -2285,27 +2320,11 @@ mod tests {
         use crate::render::{
             FrameBuffer, RenderConfig, compare_frames_ulp, render_frame_cpu,
         };
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_grrt_woodcock_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_grrt_woodcock_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_grrt_woodcock_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_grrt_woodcock_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_grrt_woodcock_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_gpu_tests");
         let medium = SchwarzschildDiskCorona::default();
@@ -2458,36 +2477,15 @@ mod tests {
         clippy::print_stderr,
         reason = "GPU test logs graceful skips and Kerr CPU vs GPU parity"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "live GPU Kerr parity test checks chunks, batching, remainder, and tiles"
-    )]
     #[test]
     fn gpu_grrt_kerr_matches_cpu_parity() -> Result<(), McError> {
         use crate::kerr::{KerrDiskCorona, KerrRenderConfig, render_kerr_frame_cpu};
         use crate::ppm::{encode_ppm_p6, sha256_hex};
         use crate::render::{FrameBuffer, compare_frames_ulp};
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_grrt_kerr_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_grrt_kerr_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_grrt_kerr_matches_cpu_parity") else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_grrt_kerr_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_grrt_kerr_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_gpu_tests");
         let medium = KerrDiskCorona::default();
@@ -2591,27 +2589,11 @@ mod tests {
             FaradayCoefficients, PolarizedAbsorption, PolarizedEmission, StokesVector,
             parallel_transport_step, polarized_transfer_step,
         };
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_grrt_kerr_pol_matches_cpu_parity: GPU required but absent"
-            );
-            eprintln!("[gpu-test] gpu_grrt_kerr_pol_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_grrt_kerr_pol_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_grrt_kerr_pol_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_grrt_kerr_pol_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_pol_gpu_tests");
         let solver = GpuKerrPolSolver::new(&rt, &cache)?;
@@ -2835,29 +2817,12 @@ mod tests {
     fn gpu_grrt_kerr_slowlight_matches_cpu_parity() -> Result<(), McError> {
         use crate::kerr::{KerrDiskCorona, KerrRenderConfig, render_kerr_frame_cpu};
         use crate::render::compare_frames_ulp;
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_grrt_kerr_slowlight_matches_cpu_parity: GPU required"
-            );
-            eprintln!("[gpu-test] gpu_grrt_kerr_slowlight_matches_cpu_parity: skipped");
+        let Some(rt) =
+            try_init_gpu_for_test("gpu_grrt_kerr_slowlight_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_grrt_kerr_slowlight_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!(
-                    "[gpu-test] gpu_grrt_kerr_slowlight_matches_cpu_parity: skipped"
-                );
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_sl_gpu_tests");
         let medium = KerrDiskCorona::default();
@@ -2911,27 +2876,11 @@ mod tests {
         };
         use crate::kerr::KerrRenderConfig;
         use crate::render::compare_frames_ulp;
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_grrt_kerr_grmhd_matches_cpu_parity: GPU required"
-            );
-            eprintln!("[gpu-test] gpu_grrt_kerr_grmhd_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_grrt_kerr_grmhd_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_grrt_kerr_grmhd_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_grrt_kerr_grmhd_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_kerr_grmhd_gpu_tests");
         let grid = generate_synthetic_mad(&SyntheticMadConfig {
@@ -2971,27 +2920,11 @@ mod tests {
     fn gpu_postproc_bloom_matches_cpu_parity() -> Result<(), McError> {
         use crate::ppm::{HdrImage, ToneMapMode, encode_ppm_p6_with_mode, f64_to_f32};
         use crate::render::FrameBuffer;
-        use atome_mc_cuda::driver::{CudaRuntime, PtxDiskCache, cuda_libraries_present};
+        use atome_mc_cuda::driver::PtxDiskCache;
 
-        let require = std::env::var("ATOME_REQUIRE_GPU").is_ok_and(|v| v.trim() == "1");
-        if !cuda_libraries_present() {
-            assert!(
-                !require,
-                "gpu_postproc_bloom_matches_cpu_parity: GPU required"
-            );
-            eprintln!("[gpu-test] gpu_postproc_bloom_matches_cpu_parity: skipped");
+        let Some(rt) = try_init_gpu_for_test("gpu_postproc_bloom_matches_cpu_parity")
+        else {
             return Ok(());
-        }
-        let rt = match CudaRuntime::try_init(0) {
-            Ok(rt) => rt,
-            Err(e) => {
-                assert!(
-                    !require,
-                    "gpu_postproc_bloom_matches_cpu_parity: init failed: {e}"
-                );
-                eprintln!("[gpu-test] gpu_postproc_bloom_matches_cpu_parity: skipped");
-                return Ok(());
-            }
         };
         let cache = PtxDiskCache::from_env_or_temp("atome_astro_postproc_gpu_tests");
         let pp = GpuPostProc::new(&rt, &cache)?;

@@ -127,6 +127,16 @@ pub fn solve_lane_emden(n_poly: f64, dxi: f64) -> LaneEmdenTable {
 // - tde configuration and sph evolution section                                      - //
 
 /// Configuration for a parabolic Tidal Disruption Event simulation.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_stars::tde::TdeConfig;
+///
+/// let cfg = TdeConfig::default();
+/// assert!((cfg.tidal_radius() - 10.0).abs() < 1.0e-12);
+/// assert!((cfg.pericenter() - (10.0 / cfg.beta)).abs() < 1.0e-12);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TdeConfig {
     /// Black hole mass in code units (`M_BH`, default `1000.0`).

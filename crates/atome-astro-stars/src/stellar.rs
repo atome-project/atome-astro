@@ -24,6 +24,16 @@ use crate::geometry::{
 // - presets and opacity section                                                      - //
 
 /// Physical star class presets spanning the Hertzsprung-Russell diagram.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_stars::stellar::StarPreset;
+///
+/// assert_eq!(StarPreset::Solar.name(), "solar");
+/// let (mass, radius, lum, t_eff, _tc, _rhoc, _wind) = StarPreset::Solar.ssm_params();
+/// assert_eq!((mass, radius, lum, t_eff), (1.0, 1.0, 1.0, 5_778.0));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StarPreset {
     /// G2V solar-type main-sequence star (`5778 K`, `1 M_sun`, `1 R_sun`).

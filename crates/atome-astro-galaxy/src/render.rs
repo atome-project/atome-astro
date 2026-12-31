@@ -97,23 +97,7 @@ fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     Some([v[0] * inv, v[1] * inv, v[2] * inv])
 }
 
-/// Computes the 3D cross product `a x b`.
-#[inline]
-#[must_use]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-/// Computes the 3D dot product `a . b`.
-#[inline]
-#[must_use]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
+use atome_astro_rt::math_util::{cross3, dot3, floor_idx as idx_floor_usize};
 
 /// Validates camera parameters and returns `(width_f64, height_f64)`.
 fn validate_camera(cam: &GalaxyCamera) -> Result<(f64, f64), McError> {
@@ -189,27 +173,6 @@ fn build_camera_basis(
         half_w,
         half_h,
     })
-}
-
-/// Converts a non-negative `f64` to `usize` in `0..=max_idx` with zero `as` casts.
-#[inline]
-#[must_use]
-fn idx_floor_usize(x: f64, max_idx: usize) -> usize {
-    if !x.is_finite() || x <= 0.0 {
-        return 0;
-    }
-    let mut lo = 0_usize;
-    let mut hi = max_idx;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let mid_f = f64::from(u32::try_from(mid).unwrap_or(u32::MAX));
-        if x >= mid_f {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
 }
 
 /// Converts a signed pixel coordinate to `usize` clamped in `0..=max_idx`.

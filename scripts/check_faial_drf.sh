@@ -18,12 +18,12 @@ if [[ "${#cu_files[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-# Data-dependent indirect-index kernels whose write disjointness depends on
-# runtime input invariants (unique radix offsets, compacted active-ray queues,
+# Data-dependent indirect-index/bijection kernels whose write disjointness
+# depends on runtime input invariants (unique radix offsets, Morton/gas
+# permutations, tiled 8x8x4 voxel bijection, compacted active-ray queues,
 # Karras tree topology, level disjointness). Verified with `--find-true-dr`
 # (zero CIDI true alarms, zero shared-memory races, zero parse errors); all
-# other 57/65 kernels (7/10 full .cu files + 25/33 in the 3 split files) run
-# strict zero-flag `faial-drf` (zero CIDI & CIDD).
+# other kernels run strict zero-flag `faial-drf` (zero CIDI & CIDD).
 CIDD_LBVH_KERNELS=(
   "galaxy_radix_scatter"
   "galaxy_lbvh_init_parents"
@@ -31,6 +31,17 @@ CIDD_LBVH_KERNELS=(
   "galaxy_lbvh_merge_depth"
   "galaxy_lbvh_merge_h_depth"
   "galaxy_lbvh_quad_merge_depth_f32"
+)
+CIDD_SPH_KERNELS=(
+  "galaxy_sph_density_h"
+  "galaxy_sph_forces"
+)
+CIDD_TREE_KERNELS=(
+  "galaxy_tree_accel"
+  "galaxy_tree_accel_quad_f32"
+)
+CIDD_VOLRT_KERNELS=(
+  "galaxy_volrt_deposit"
 )
 CIDD_KERR_KERNELS=(
   "grrt_kerr_step"
@@ -114,6 +125,15 @@ if command -v faial-drf >/dev/null 2>&1; then
     case "${rel}" in
       "crates/atome-astro-galaxy/kernels/galaxy_lbvh_build.cu")
         run_split_file "${f}" "${rel}" "${CIDD_LBVH_KERNELS[@]}"
+        ;;
+      "crates/atome-astro-galaxy/kernels/galaxy_sph.cu")
+        run_split_file "${f}" "${rel}" "${CIDD_SPH_KERNELS[@]}"
+        ;;
+      "crates/atome-astro-galaxy/kernels/galaxy_tree.cu")
+        run_split_file "${f}" "${rel}" "${CIDD_TREE_KERNELS[@]}"
+        ;;
+      "crates/atome-astro-galaxy/kernels/galaxy_volrt.cu")
+        run_split_file "${f}" "${rel}" "${CIDD_VOLRT_KERNELS[@]}"
         ;;
       "crates/atome-astro-rt/kernels/grrt_kerr.cu")
         run_split_file "${f}" "${rel}" "${CIDD_KERR_KERNELS[@]}"

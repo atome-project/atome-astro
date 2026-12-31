@@ -328,6 +328,17 @@ pub fn compute_mass_radius_curve(eos: NuclearEos) -> MassRadiusCurve {
 // - self-lensed pulsar rendering and nicer section                                   - //
 
 /// Configuration for the self-lensed millisecond pulsar renderer and NICER bench.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_stars::neutron_star::{NuclearEos, PulsarConfig};
+///
+/// let cfg = PulsarConfig::default();
+/// assert_eq!(cfg.eos, NuclearEos::Sly4);
+/// assert_eq!(cfg.mass_msun, 1.4);
+/// assert_eq!(cfg.spin_hz, 400.0);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PulsarConfig {
     /// Nuclear-matter EOS determining `R` from `M`.

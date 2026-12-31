@@ -8,8 +8,8 @@
 //! full `stars-verify` physics validation suite, and emits repeatable
 //! `STARS_BENCH` rows.
 
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -19,6 +19,9 @@ use atome_astro_rt::cli::{
 use atome_astro_rt::ppm::{
     HdrImage, TelescopeParams, ToneMapMode, apply_telescope_hdr_enhance_in_place,
     write_hdr_downsampled_preview_ppm_mode, write_hdr_ppm_p6_streaming_mode,
+};
+use atome_astro_rt::tile_io::{
+    encode_tile_header, load_tile_checkpoint, save_tile_checkpoint, tonemap_tag,
 };
 use atome_astro_stars::cram::{bateman_ni56_exact, solve_ni56_decay_cram16};
 use atome_astro_stars::geometry::{
@@ -51,7 +54,6 @@ const IMAX_DEFAULT_WIDTH: usize = 18_000;
 const IMAX_DEFAULT_HEIGHT: usize = 12_588;
 const DEFAULT_TILE_HEIGHT: usize = 512;
 const TILE_MAGIC: &[u8; 8] = b"ATOMGF33";
-const TILE_HEADER_BYTES: usize = 36;
 const TILE_AUTO_PIXELS: usize = 8_388_608;
 
 #[derive(Debug, Clone)]
@@ -160,16 +162,6 @@ fn parse_tonemaps(s: &str) -> Result<Vec<ToneMapMode>, AstroCliError> {
         out.push(ToneMapMode::LuptonAsinh);
     }
     Ok(out)
-}
-
-fn tonemap_tag(m: ToneMapMode) -> &'static str {
-    match m {
-        ToneMapMode::LuptonAsinh => "asinh",
-        ToneMapMode::AcesFilmic => "aces",
-        ToneMapMode::GargantuaOrange => "orange",
-        ToneMapMode::JwstInfrared => "jwst",
-        ToneMapMode::MonochromeBw => "bw",
-    }
 }
 
 #[allow(clippy::too_many_lines, reason = "CLI flag parser table")]
@@ -368,107 +360,6 @@ fn write_line(msg: &str) {
     let mut out = io::stdout().lock();
     // Best-effort stdout write for deterministic CLI machine-parsed lines.
     let _ = writeln!(out, "{msg}");
-}
-
-fn encode_tile_header(
-    width: usize,
-    height: usize,
-    row_start: usize,
-    tile_h: usize,
-    seed: u64,
-) -> [u8; TILE_HEADER_BYTES] {
-    let mut hdr = [0_u8; TILE_HEADER_BYTES];
-    if let Some(dst) = hdr.get_mut(0..8) {
-        dst.copy_from_slice(TILE_MAGIC);
-    }
-    let fields = [
-        u32::try_from(width).unwrap_or(0).to_le_bytes(),
-        u32::try_from(height).unwrap_or(0).to_le_bytes(),
-        u32::try_from(row_start).unwrap_or(0).to_le_bytes(),
-        u32::try_from(tile_h).unwrap_or(0).to_le_bytes(),
-        0_u32.to_le_bytes(),
-    ];
-    for (idx, bytes) in fields.iter().enumerate() {
-        let off = 8 + idx * 4;
-        if let Some(dst) = hdr.get_mut(off..off + 4) {
-            dst.copy_from_slice(bytes);
-        }
-    }
-    if let Some(dst) = hdr.get_mut(28..36) {
-        dst.copy_from_slice(&seed.to_le_bytes());
-    }
-    hdr
-}
-
-fn load_tile_checkpoint(
-    path: &Path,
-    expected_hdr: &[u8; TILE_HEADER_BYTES],
-    dst_slice: &mut [[f32; 3]],
-) -> bool {
-    let expected_payload = dst_slice.len().saturating_mul(12);
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    let expected_len = u64::try_from(TILE_HEADER_BYTES + expected_payload).unwrap_or(0);
-    if meta.len() != expected_len {
-        return false;
-    }
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hdr = [0_u8; TILE_HEADER_BYTES];
-    if reader.read_exact(&mut hdr).is_err() || &hdr != expected_hdr {
-        return false;
-    }
-    let mut buf = [0_u8; 12];
-    for px in dst_slice.iter_mut() {
-        if reader.read_exact(&mut buf).is_err() {
-            return false;
-        }
-        *px = [
-            f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-            f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-        ];
-    }
-    true
-}
-
-fn save_tile_checkpoint(
-    path: &Path,
-    hdr: &[u8; TILE_HEADER_BYTES],
-    src_slice: &[[f32; 3]],
-) -> Result<(), AstroCliError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| AstroCliError::io("create checkpoint dir", e))?;
-    }
-    let tmp = path.with_extension("hdrf32.tmp");
-    let file =
-        File::create(&tmp).map_err(|e| AstroCliError::io("create checkpoint file", e))?;
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-    writer
-        .write_all(hdr)
-        .map_err(|e| AstroCliError::io("write checkpoint header", e))?;
-    for px in src_slice {
-        writer
-            .write_all(&px[0].to_le_bytes())
-            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
-        writer
-            .write_all(&px[1].to_le_bytes())
-            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
-        writer
-            .write_all(&px[2].to_le_bytes())
-            .map_err(|e| AstroCliError::io("write checkpoint pixel", e))?;
-    }
-    writer
-        .flush()
-        .map_err(|e| AstroCliError::io("flush checkpoint file", e))?;
-    drop(writer);
-    fs::rename(&tmp, path).map_err(|e| AstroCliError::io("rename checkpoint file", e))
 }
 
 fn save_hdr_tonemaps(
@@ -1062,7 +953,7 @@ fn render_hdr_tiled_or_full<F>(
     field_f64: &[f64],
     field_n: u32,
     cpu_eval: F,
-    cpu_fallback_full: impl FnOnce() -> Result<HdrImage, AstroCliError>,
+    cpu_fallback_full: Option<Box<dyn FnOnce() -> Result<HdrImage, AstroCliError>>>,
 ) -> Result<HdrImage, AstroCliError>
 where
     F: Fn(u32, u32, u32, u32) -> [f64; 3] + Sync,
@@ -1089,8 +980,11 @@ where
                 opts.seed,
             )?);
         }
-        let _ = (desc, u, field_f64, field_n, &cpu_eval);
-        return cpu_fallback_full();
+        let _ = (desc, u, field_f64, field_n);
+        return match cpu_fallback_full {
+            Some(f) => f(),
+            None => Ok(render_cpu_tile(&cpu_eval, opts, 0, opts.height)),
+        };
     }
 
     let tile_h = opts.tile_height.min(opts.height).max(1);
@@ -1115,7 +1009,15 @@ where
         let row_end = row_start + th;
         let px_start = row_start * opts.width;
         let px_end = row_end * opts.width;
-        let hdr = encode_tile_header(opts.width, opts.height, row_start, th, opts.seed);
+        let hdr = encode_tile_header(
+            TILE_MAGIC,
+            opts.width,
+            opts.height,
+            row_start,
+            th,
+            0,
+            opts.seed,
+        );
         let ckpt =
             tiles_dir.join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"));
 
@@ -1195,7 +1097,7 @@ where
 
 #[allow(clippy::too_many_lines, reason = "top-level CLI mode dispatch")]
 fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
-    match opts.mode.as_str() {
+    let (stem, img) = match opts.mode.as_str() {
         "tde" => {
             let cfg = TdeConfig {
                 polytrope_n: opts.polytrope_n,
@@ -1215,11 +1117,11 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
             ));
             let field = deposit_tde_sph_voxel_grid(&state, &gas, 32);
             let u = pack_tde_uniforms_with_field(&cfg, state.time * 0.08, &field);
-            let stem = "tde_disruption";
+            let stem = "tde_disruption".to_owned();
             let stream_nodes = build_tde_stream_nodes(u[13], u[14]);
             let img = render_hdr_tiled_or_full(
                 opts,
-                stem,
+                &stem,
                 &atome_astro_stars::gpu::STARS_TDE_TRACE_DESCRIPTOR,
                 &u,
                 &field.data,
@@ -1237,38 +1139,9 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
                         &stream_nodes,
                     )
                 },
-                || {
-                    Ok(render_tile_parallel_rows(
-                        opts.width,
-                        opts.height,
-                        0,
-                        opts.height,
-                        opts.threads.unwrap_or_else(default_cpu_threads),
-                        |px_u, py_u, w_u32, h_u32| {
-                            eval_tde_pixel_with_field(
-                                &u,
-                                &field.data,
-                                field.grid_n,
-                                px_u,
-                                py_u,
-                                w_u32,
-                                h_u32,
-                                opts.seed,
-                                &stream_nodes,
-                            )
-                        },
-                    ))
-                },
+                None,
             )?;
-            save_hdr_tonemaps(
-                img,
-                &opts.out_dir,
-                stem,
-                &opts.tonemaps,
-                opts.bloom,
-                opts.telescope,
-                opts.sharpen,
-            )
+            (stem, img)
         }
         "pulsar" => {
             let cfg = PulsarConfig {
@@ -1283,6 +1156,7 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
             let u = pack_pulsar_uniforms(&cfg, r_km);
             let stem = format!("pulsar_{}", cfg.eos.name());
             let dummy = [0.0_f64; 1];
+            let (w, h) = (opts.width, opts.height);
             let img = render_hdr_tiled_or_full(
                 opts,
                 &stem,
@@ -1293,8 +1167,8 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
                 |px_u, py_u, w_u32, h_u32| {
                     eval_pulsar_pixel(&u, px_u, py_u, w_u32, h_u32, opts.seed)
                 },
-                || {
-                    let (cpu_img, sol) = render_pulsar_cpu(&cfg, opts.width, opts.height);
+                Some(Box::new(move || {
+                    let (cpu_img, sol) = render_pulsar_cpu(&cfg, w, h);
                     write_line(&format!(
                         "PULSAR_DIAG eos={} r_km={:.2} comp={:.4} z={:.4}",
                         cfg.eos.name(),
@@ -1303,17 +1177,9 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
                         sol.redshift_z
                     ));
                     Ok(cpu_img)
-                },
+                })),
             )?;
-            save_hdr_tonemaps(
-                img,
-                &opts.out_dir,
-                &stem,
-                &opts.tonemaps,
-                opts.bloom,
-                opts.telescope,
-                opts.sharpen,
-            )
+            (stem, img)
         }
         "star" => {
             let model = solve_stellar_structure(opts.star_type)?;
@@ -1348,38 +1214,9 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
                         wr_globs.as_ref(),
                     )
                 },
-                || {
-                    Ok(render_tile_parallel_rows(
-                        opts.width,
-                        opts.height,
-                        0,
-                        opts.height,
-                        opts.threads.unwrap_or_else(default_cpu_threads),
-                        |px_u, py_u, w_u32, h_u32| {
-                            eval_photosphere_pixel_with_shells(
-                                &u,
-                                &shell_tbl,
-                                n_shells,
-                                px_u,
-                                py_u,
-                                w_u32,
-                                h_u32,
-                                opts.seed,
-                                wr_globs.as_ref(),
-                            )
-                        },
-                    ))
-                },
+                None,
             )?;
-            save_hdr_tonemaps(
-                img,
-                &opts.out_dir,
-                &stem,
-                &opts.tonemaps,
-                opts.bloom,
-                opts.telescope,
-                opts.sharpen,
-            )
+            (stem, img)
         }
         "supernova" => {
             let (shell_tbl, n_shells, q_norm) =
@@ -1398,11 +1235,12 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
                 SupernovaPreset::SnIaW7 => "snia_w7",
                 SupernovaPreset::KilonovaGw170817 => "kilonova_gw170817",
                 SupernovaPreset::TypeIiCoreCollapse => "type_ii_supernova",
-            };
+            }
+            .to_owned();
             let knots = pack_supernova_knots(u[14], opts.seed);
             let img = render_hdr_tiled_or_full(
                 opts,
-                stem,
+                &stem,
                 &atome_astro_stars::gpu::STARS_SN_TRACE_DESCRIPTOR,
                 &u,
                 &shell_tbl,
@@ -1413,42 +1251,29 @@ fn render_dispatch(opts: &CliOpts) -> Result<(), AstroCliError> {
                         &knots,
                     )
                 },
-                || {
-                    Ok(render_tile_parallel_rows(
-                        opts.width,
-                        opts.height,
-                        0,
-                        opts.height,
-                        opts.threads.unwrap_or_else(default_cpu_threads),
-                        |px_u, py_u, w_u32, h_u32| {
-                            eval_supernova_pixel_with_shells(
-                                &u, &shell_tbl, n_shells, px_u, py_u, w_u32, h_u32,
-                                opts.seed, &knots,
-                            )
-                        },
-                    ))
-                },
+                None,
             )?;
-            save_hdr_tonemaps(
-                img,
-                &opts.out_dir,
-                stem,
-                &opts.tonemaps,
-                opts.bloom,
-                opts.telescope,
-                opts.sharpen,
-            )
+            (stem, img)
         }
         "stars-parity" => {
             run_parity_mode();
-            Ok(())
+            return Ok(());
         }
-        "stars-verify" => run_verify_mode(),
-        "verify-oracles" => run_verify_oracles_mode(opts),
-        "bench" => run_bench_mode(opts),
-        "microbench" => run_microbench_mode(opts),
-        other => Err(AstroCliError::Usage(format!("unknown --mode '{other}'"))),
-    }
+        "stars-verify" => return run_verify_mode(),
+        "verify-oracles" => return run_verify_oracles_mode(opts),
+        "bench" => return run_bench_mode(opts),
+        "microbench" => return run_microbench_mode(opts),
+        other => return Err(AstroCliError::Usage(format!("unknown --mode '{other}'"))),
+    };
+    save_hdr_tonemaps(
+        img,
+        &opts.out_dir,
+        &stem,
+        &opts.tonemaps,
+        opts.bloom,
+        opts.telescope,
+        opts.sharpen,
+    )
 }
 
 #[allow(

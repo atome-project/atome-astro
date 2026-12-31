@@ -37,12 +37,14 @@ pub mod cli;
 pub mod gpu;
 pub mod grmhd;
 pub mod kerr;
+pub mod math_util;
 pub mod medium;
 pub mod metric;
 pub mod oracles;
 pub mod pol;
 pub mod ppm;
 pub mod render;
+pub mod tile_io;
 
 #[cfg(kani)]
 mod kani_harnesses;

@@ -272,6 +272,19 @@ pub fn solve_ni56_decay_cram16(
 
 /// Closed-form Bateman analytical solution for `56Ni -> 56Co -> 56Fe` starting
 /// from pure `[1, 0, 0]` at `t = 0`.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_stars::cram::bateman_ni56_exact;
+///
+/// let t0 = bateman_ni56_exact(0.0);
+/// assert_eq!(t0, [1.0, 0.0, 0.0]);
+///
+/// let [ni, co, fe] = bateman_ni56_exact(10.0 * 86_400.0);
+/// assert!((ni + co + fe - 1.0).abs() < 1.0e-12);
+/// assert!(ni < 1.0 && co > 0.0 && fe > 0.0);
+/// ```
 #[must_use]
 pub fn bateman_ni56_exact(t_s: f64) -> [f64; 3] {
     let t = t_s.max(0.0);

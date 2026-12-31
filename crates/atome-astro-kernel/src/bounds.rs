@@ -49,6 +49,15 @@ fn usize_to_u32_checked(v: usize) -> Option<u32> {
 /// `pixels * chunk_spp * bytes_per_ray` fits within `vram_budget_bytes`
 /// without integer overflow. Returns `1` when even a single spp exceeds the
 /// budget (caller handles tiling).
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::bounds::auto_chunk_spp_checked;
+///
+/// assert_eq!(auto_chunk_spp_checked(100, 16, 1024, 1), 10);
+/// assert_eq!(auto_chunk_spp_checked(10_000, 16, 1024, 1), 1);
+/// ```
 #[must_use]
 #[requires(spp@ >= 1)]
 #[ensures(result@ >= 1 && result@ <= spp@)]
@@ -80,6 +89,15 @@ pub fn auto_chunk_spp_checked(
 /// Validates `.atgrmhd` integer header dimensions `(nr, ntheta, nphi)` and
 /// returns the exact expected payload byte count (10 `f64` fields per cell)
 /// when `payload_bytes` matches exactly.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::bounds::validate_grmhd_header_ints;
+///
+/// assert_eq!(validate_grmhd_header_ints(2, 3, 4, 1920), Some(1920));
+/// assert_eq!(validate_grmhd_header_ints(2, 3, 4, 1919), None);
+/// ```
 #[must_use]
 pub fn validate_grmhd_header_ints(
     nr: u32,
@@ -135,6 +153,16 @@ fn u64_to_u32_checked(v: u64) -> Option<u32> {
 
 /// Maps a pulsar phase step in `[0, n_steps)` into a phase bin in `[0, n_bins)`
 /// without intermediate overflow.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::bounds::stars_phase_bin_index;
+///
+/// assert_eq!(stars_phase_bin_index(0, 64, 16), 0);
+/// assert_eq!(stars_phase_bin_index(32, 64, 16), 8);
+/// assert_eq!(stars_phase_bin_index(63, 64, 16), 15);
+/// ```
 #[must_use]
 #[requires(n_steps@ >= 1 && n_bins@ >= 1 && phase_step@ < n_steps@)]
 #[ensures(result@ < n_bins@)]
@@ -154,6 +182,15 @@ pub fn stars_phase_bin_index(phase_step: u32, n_steps: u32, n_bins: u32) -> u32 
 }
 
 /// Checked spherical-shell table index lookup.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::bounds::checked_shell_index;
+///
+/// assert_eq!(checked_shell_index(5, 32), Some(5));
+/// assert_eq!(checked_shell_index(32, 32), None);
+/// ```
 #[inline]
 #[must_use]
 #[ensures(match result {
@@ -165,6 +202,15 @@ pub fn checked_shell_index(idx: usize, n_shells: usize) -> Option<usize> {
 }
 
 /// Maps any raw cube-map face selector to a valid face index in `0..6`.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::bounds::cubemap_face_index_checked;
+///
+/// assert_eq!(cubemap_face_index_checked(2), 2);
+/// assert_eq!(cubemap_face_index_checked(99), 5);
+/// ```
 #[inline]
 #[must_use]
 #[ensures(result@ < 6)]
@@ -186,6 +232,15 @@ pub fn cubemap_face_index_checked(face: u64) -> usize {
 
 /// Computes the exact number of disjoint work-stealing chunks of length
 /// `chunk_len` covering `len` elements without overflow.
+///
+/// # Examples
+///
+/// ```
+/// use atome_astro_kernel::bounds::worksteal_chunk_count;
+///
+/// assert_eq!(worksteal_chunk_count(0, 64), 0);
+/// assert_eq!(worksteal_chunk_count(65, 64), 2);
+/// ```
 #[inline]
 #[must_use]
 #[requires(chunk_len@ >= 1)]

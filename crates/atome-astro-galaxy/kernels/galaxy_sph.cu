@@ -348,11 +348,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_density_h(
     const atome_astro::uint32_t n_gas,
     const atome_astro::uint32_t n)
 {
-    (void)gas_order;
-    const atome_astro::uint32_t gi = blockIdx.x * 256U + threadIdx.x;
-    if (gi >= n_gas) {
+    const atome_astro::uint32_t tid = blockIdx.x * 256U + threadIdx.x;
+    if (tid >= n_gas) {
         return;
     }
+    const atome_astro::uint32_t gi = atome_astro::ro_load(gas_order + tid);
     const atome_astro::uint32_t i = atome_astro::ro_load(gas_idx + gi);
     if (i >= n) {
         return;
@@ -580,11 +580,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_sph_forces(
     const atome_astro::uint32_t n_gas,
     const atome_astro::uint32_t n)
 {
-    (void)gas_order;
-    const atome_astro::uint32_t gi = blockIdx.x * 256U + threadIdx.x;
-    if (gi >= n_gas) {
+    const atome_astro::uint32_t tid = blockIdx.x * 256U + threadIdx.x;
+    if (tid >= n_gas) {
         return;
     }
+    const atome_astro::uint32_t gi = atome_astro::ro_load(gas_order + tid);
     const atome_astro::uint32_t i = atome_astro::ro_load(gas_idx + gi);
     const atome_astro::f64 rho_i = atome_astro::ro_load(rho + gi);
     const atome_astro::f64 h_i = atome_astro::ro_load(h_smooth + gi);

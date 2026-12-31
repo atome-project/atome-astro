@@ -2,9 +2,11 @@
 
 All notable changes to `atome-astro` are documented in this file.
 
-## [0.2.0] - 2026-12-27
+## [0.2.0] - 2026-12-31
 
 ### Added
+- **Track E stellar transients (`crates/atome-astro-stars`):** Type II supernova, kilonova (`GW170817`), and tidal disruption event (`TDE`) models with real-field coupling and 18K IMAX rendering support.
+- **Cosmology (`FLRW` / `ΛCDM` / HUDF deep field):** Extragalactic deep-sky generation integrated alongside black-hole and galaxy renderers.
 - `crates/atome-astro-galaxy` (re-exported as `atome_astro::galaxy`) and
   `atome-galaxy` CLI supporting `parity`, `spiral`, `merger`, `plummer`, and
   `snapshot` modes with population-normalized multi-population HDR splatting
@@ -19,6 +21,11 @@ All notable changes to `atome-astro` are documented in this file.
 - Tiled resumable 18K IMAX (`18000x12588`) rendering pipeline, 5-octave
   pyramid HDR bloom, and realistic deep-space sky + turbulent disk in
   `atome-astro-rt`.
+
+### Performance & Hygiene (2026-12-31)
+- **CPU Pass 3 (Apple M2 PMU):** `karras_build` `4.44×`, `lbvh_gravity` `2.36×` (`-87%` L1D load MPKI), `kerr_grrt` `2.08×` at `0`-ULP parity, `sph_coupled` `1.71×`, and full recovery of Pass 2 dips on `kerr_slowlight_flare` and `kerr_pol_230ghz`.
+- **L4 `sm_89` Pass 2 GPU silicon cert:** 5-stage cert with `10/10` `.cu` kernels passing `0`-spill compilation and `0`-hazard `compute-sanitizer` (memcheck/racecheck/synccheck/initcheck) + Faial DRF.
+- **Error, logging & documentation hygiene:** Unified `AstroCliError`, `tracing` stderr/JSON logging, fail-closed `--gpu`, LBVH status checks, and crate-root doc-tests.
 
 ### Changed
 - Bumped workspace version to `0.2.0` (`atome-mc-kernel` stays pinned at `0.1.0`).

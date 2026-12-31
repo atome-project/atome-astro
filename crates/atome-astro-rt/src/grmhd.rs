@@ -90,43 +90,7 @@ pub fn parse_grmhd_header(bytes: &[u8]) -> Option<(usize, usize, usize, f64, f64
     Some((nr, ntheta, nphi, r_in, r_out, spin))
 }
 
-/// Converts `usize` to `f64` without `as` casts.
-#[inline]
-#[must_use]
-fn usize_to_f64(v: usize) -> f64 {
-    u32::try_from(v).map_or_else(
-        |_| {
-            let hi = u32::try_from(v >> 32).unwrap_or(0);
-            let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
-            f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
-        },
-        f64::from,
-    )
-}
-
-/// Floors a non-negative `f64` into `[0, max_idx]` without `as` casts.
-#[inline]
-#[must_use]
-fn floor_idx(val: f64, max_idx: usize) -> usize {
-    if !val.is_finite() || val <= 0.0 || max_idx == 0 {
-        return 0;
-    }
-    let max_f = usize_to_f64(max_idx);
-    if val >= max_f {
-        return max_idx;
-    }
-    let mut lo = 0_usize;
-    let mut hi = max_idx;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if usize_to_f64(mid) <= val {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
+use crate::math_util::{floor_idx, usize_to_f64};
 
 // - grmhd grid section                                                               - //
 
