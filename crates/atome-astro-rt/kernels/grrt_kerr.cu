@@ -1691,7 +1691,7 @@ kerr_real_collision_noinline(
   ensures each thread gid updates strictly unique compacted ray slot
           idx = active_ids[gid] with zero races;
 @*/
-extern "C" __global__ __launch_bounds__(256, 2) void grrt_kerr_step(
+extern "C" __global__ __launch_bounds__(256, 1) void grrt_kerr_step(
     const atome_astro::uint32_t* __restrict__ active_ids,
     atome_astro::f64* __restrict__ pos_x,
     atome_astro::f64* __restrict__ pos_y,

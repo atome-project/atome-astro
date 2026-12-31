@@ -1295,7 +1295,7 @@ __launch_bounds__(256, 2) void stars_tde_trace(
   ensures writes disjoint pixel RGB for E2 self-lensed pulsar;
 @*/
 extern "C" __global__
-__launch_bounds__(256, 2) void stars_pulsar_trace(
+__launch_bounds__(256, 1) void stars_pulsar_trace(
     const atome_astro::f64* __restrict__ u_f64,
     const atome_astro::f64* __restrict__ field_f64,
     atome_astro::f64* __restrict__ out_r,
@@ -1553,7 +1553,7 @@ __launch_bounds__(256, 2) void stars_pulsar_trace(
   ensures writes disjoint pixel RGB for E3 star photosphere and corona;
 @*/
 extern "C" __global__
-__launch_bounds__(256, 2) void stars_photosphere_trace(
+__launch_bounds__(256, 1) void stars_photosphere_trace(
     const atome_astro::f64* __restrict__ u_f64,
     const atome_astro::f64* __restrict__ field_f64,
     atome_astro::f64* __restrict__ out_r,
