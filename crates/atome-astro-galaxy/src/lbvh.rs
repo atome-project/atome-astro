@@ -531,14 +531,17 @@ impl FlatLbvH {
             let maxy = self.aabb_max_y.get(u).copied().unwrap_or(0.0);
             let maxz = self.aabb_max_z.get(u).copied().unwrap_or(0.0);
             let size = (maxx - minx).max(maxy - miny).max(maxz - minz);
+            let raw_left = self.left.get(u).copied().unwrap_or(EMPTY);
+            let skip = self.skip_index.get(u).copied().unwrap_or(EMPTY);
             self.accel_nodes.push(AccelNode {
                 com_x: self.com_x.get(u).copied().unwrap_or(0.0),
                 com_y: self.com_y.get(u).copied().unwrap_or(0.0),
                 com_z: self.com_z.get(u).copied().unwrap_or(0.0),
                 mass: self.mass.get(u).copied().unwrap_or(0.0),
                 size_sq: size * size,
-                left: self.left.get(u).copied().unwrap_or(EMPTY),
-                skip: self.skip_index.get(u).copied().unwrap_or(EMPTY),
+                // Pre-resolve next_open so internal descent needs zero branch.
+                left: if raw_left == EMPTY { skip } else { raw_left },
+                skip,
                 leaf_start: self.leaf_start.get(u).copied().unwrap_or(EMPTY),
                 leaf_count: self.leaf_count.get(u).copied().unwrap_or(0),
                 _pad: [0; 2],
@@ -724,9 +727,16 @@ impl FlatLbvH {
                 .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(usize::MAX);
             let p = self.sorted_pos.get(mi).copied().unwrap_or([0.0; 4]);
-            let (ax, ay, az, pot) =
-                self.eval_particle_accel(orig_i, p[0], p[1], p[2], g_const, eps2, theta2,
-                    force_exact);
+            let (ax, ay, az, pot) = self.eval_particle_accel(
+                orig_i,
+                p[0],
+                p[1],
+                p[2],
+                g_const,
+                eps2,
+                theta2,
+                force_exact,
+            );
             [ax, ay, az, pot]
         };
 
@@ -838,19 +848,18 @@ impl FlatLbvH {
                     let Some(&j_u32) = self.sorted_indices.get(slot) else {
                         break;
                     };
-                    if usize::try_from(j_u32).unwrap_or(usize::MAX) == orig_i {
-                        continue;
-                    }
+                    let j = usize::try_from(j_u32).unwrap_or(usize::MAX);
                     let Some(&pj) = self.sorted_pos.get(slot) else {
                         continue;
                     };
+                    let mask = if j == orig_i { 0.0 } else { 1.0 };
                     let dx = pj[0] - xi;
                     let dy = pj[1] - yi;
                     let dz = pj[2] - zi;
                     let r2 = dx * dx + dy * dy + dz * dz + eps2;
                     let inv_r = 1.0 / r2.sqrt();
                     let inv_r3 = inv_r * inv_r * inv_r;
-                    let gm = g_const * pj[3];
+                    let gm = g_const * pj[3] * mask;
                     let s = gm * inv_r3;
                     ax_i += s * dx;
                     ay_i += s * dy;
@@ -878,11 +887,7 @@ impl FlatLbvH {
                 pot_i -= gm * inv_r;
                 cur = node.skip;
             } else {
-                cur = if node.left == EMPTY {
-                    node.skip
-                } else {
-                    node.left
-                };
+                cur = node.left;
             }
         }
         (ax_i, ay_i, az_i, pot_i)
@@ -2181,7 +2186,18 @@ mod tests {
             floor_clamped_to_u32(f64::from(MORTON_MAX_COORD) + 99.0),
             MORTON_MAX_COORD
         );
-        for k in [0_u32, 1, 2, 3, 7, 255, 1024, 65_535, 1_048_575, MORTON_MAX_COORD] {
+        for k in [
+            0_u32,
+            1,
+            2,
+            3,
+            7,
+            255,
+            1024,
+            65_535,
+            1_048_575,
+            MORTON_MAX_COORD,
+        ] {
             assert_eq!(floor_clamped_to_u32(f64::from(k)), k);
             if k < MORTON_MAX_COORD {
                 assert_eq!(floor_clamped_to_u32(f64::from(k) + 0.999), k);
