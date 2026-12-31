@@ -233,10 +233,12 @@ extern "C" __global__ __launch_bounds__(256, 1) void galaxy_tree_accel(
     const atome_astro::f64      theta,
     const atome_astro::uint32_t n)
 {
-    const atome_astro::uint32_t i = blockIdx.x * 256U + threadIdx.x;
-    if (i >= n) {
+    const atome_astro::uint32_t tid = blockIdx.x * 256U + threadIdx.x;
+    if (tid >= n) {
         return;
     }
+    const atome_astro::uint32_t i =
+        atome_astro::ro_load(sorted_indices + tid);
 
     const atome_astro::f64 xi = atome_astro::ro_load(x + i);
     const atome_astro::f64 yi = atome_astro::ro_load(y + i);
@@ -414,10 +416,11 @@ __launch_bounds__(256, 2) void galaxy_tree_accel_quad_f32(
 {
     using atome_astro::f64;
     using atome_astro::uint32_t;
-    const uint32_t i = blockIdx.x * 256U + threadIdx.x;
-    if (i >= n) {
+    const uint32_t tid = blockIdx.x * 256U + threadIdx.x;
+    if (tid >= n) {
         return;
     }
+    const uint32_t i = atome_astro::ro_load(sorted_indices + tid);
     const f64 xi = static_cast<f64>(
         atome_astro::astro_bits_to_f32(atome_astro::ro_load(x_f32 + i)));
     const f64 yi = static_cast<f64>(

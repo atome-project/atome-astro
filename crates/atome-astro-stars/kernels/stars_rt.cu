@@ -265,30 +265,30 @@ s_vnoise3(
     const f64 ix = s_floor(x);
     const f64 iy = s_floor(y);
     const f64 iz = s_floor(z);
-    const f64 fx = x - ix;
-    const f64 fy = y - iy;
-    const f64 fz = z - iz;
-    const f64 ux = fx * fx * (3.0 - 2.0 * fx);
-    const f64 uy = fy * fy * (3.0 - 2.0 * fy);
-    const f64 uz = fz * fz * (3.0 - 2.0 * fz);
+    const f32 fx = static_cast<f32>(x - ix);
+    const f32 fy = static_cast<f32>(y - iy);
+    const f32 fz = static_cast<f32>(z - iz);
+    const f32 ux = fx * fx * (3.0f - 2.0f * fx);
+    const f32 uy = fy * fy * (3.0f - 2.0f * fy);
+    const f32 uz = fz * fz * (3.0f - 2.0f * fz);
     const f64 ix1 = ix + 1.0;
     const f64 iy1 = iy + 1.0;
     const f64 iz1 = iz + 1.0;
-    const f64 c000 = s_hash_f64_lat(ix, iy, iz);
-    const f64 c100 = s_hash_f64_lat(ix1, iy, iz);
-    const f64 c010 = s_hash_f64_lat(ix, iy1, iz);
-    const f64 c110 = s_hash_f64_lat(ix1, iy1, iz);
-    const f64 c001 = s_hash_f64_lat(ix, iy, iz1);
-    const f64 c101 = s_hash_f64_lat(ix1, iy, iz1);
-    const f64 c011 = s_hash_f64_lat(ix, iy1, iz1);
-    const f64 c111 = s_hash_f64_lat(ix1, iy1, iz1);
-    const f64 x00 = c000 + (c100 - c000) * ux;
-    const f64 x10 = c010 + (c110 - c010) * ux;
-    const f64 x01 = c001 + (c101 - c001) * ux;
-    const f64 x11 = c011 + (c111 - c011) * ux;
-    const f64 y0 = x00 + (x10 - x00) * uy;
-    const f64 y1 = x01 + (x11 - x01) * uy;
-    return y0 + (y1 - y0) * uz;
+    const f32 c000 = static_cast<f32>(s_hash_f64_lat(ix, iy, iz));
+    const f32 c100 = static_cast<f32>(s_hash_f64_lat(ix1, iy, iz));
+    const f32 c010 = static_cast<f32>(s_hash_f64_lat(ix, iy1, iz));
+    const f32 c110 = static_cast<f32>(s_hash_f64_lat(ix1, iy1, iz));
+    const f32 c001 = static_cast<f32>(s_hash_f64_lat(ix, iy, iz1));
+    const f32 c101 = static_cast<f32>(s_hash_f64_lat(ix1, iy, iz1));
+    const f32 c011 = static_cast<f32>(s_hash_f64_lat(ix, iy1, iz1));
+    const f32 c111 = static_cast<f32>(s_hash_f64_lat(ix1, iy1, iz1));
+    const f32 x00 = c000 + (c100 - c000) * ux;
+    const f32 x10 = c010 + (c110 - c010) * ux;
+    const f32 x01 = c001 + (c101 - c001) * ux;
+    const f32 x11 = c011 + (c111 - c011) * ux;
+    const f32 y0 = x00 + (x10 - x00) * uy;
+    const f32 y1 = x01 + (x11 - x01) * uy;
+    return static_cast<f64>(y0 + (y1 - y0) * uz);
 }
 
 #ifdef __CUDACC__
@@ -932,13 +932,17 @@ __device__ __forceinline__ void s_sample_shell8(
         }
         return;
     }
-    uint32_t hi = last;
-    for (uint32_t i = 1U; i < n_shells; ++i) {
-        if (s_ro_load(tbl + i * 8U) >= rn) {
-            hi = i;
-            break;
+    uint32_t lo_s = 1U;
+    uint32_t hi_s = last;
+    while (lo_s < hi_s) {
+        const uint32_t mid = lo_s + ((hi_s - lo_s) >> 1U);
+        if (s_ro_load(tbl + mid * 8U) >= rn) {
+            hi_s = mid;
+        } else {
+            lo_s = mid + 1U;
         }
     }
+    const uint32_t hi = hi_s;
     const uint32_t lo = hi - 1U;
     const uint32_t b0 = lo * 8U;
     const uint32_t b1 = hi * 8U;
@@ -986,13 +990,9 @@ __device__ __forceinline__ void s_sample_tde_voxel(
     const f64 fx = gx - ix0_f;
     const f64 fy = gy - iy0_f;
     const f64 fz = gz - iz0_f;
-    uint32_t ix0 = 0U, iy0 = 0U, iz0 = 0U;
-    for (uint32_t k = 0U; k < gn; ++k) {
-        const f64 kf = static_cast<f64>(k);
-        if (kf <= ix0_f) { ix0 = k; }
-        if (kf <= iy0_f) { iy0 = k; }
-        if (kf <= iz0_f) { iz0 = k; }
-    }
+    const uint32_t ix0 = static_cast<uint32_t>(ix0_f);
+    const uint32_t iy0 = static_cast<uint32_t>(iy0_f);
+    const uint32_t iz0 = static_cast<uint32_t>(iz0_f);
     const uint32_t ix1 = (ix0 + 1U < gn) ? (ix0 + 1U) : (gn - 1U);
     const uint32_t iy1 = (iy0 + 1U < gn) ? (iy0 + 1U) : (gn - 1U);
     const uint32_t iz1 = (iz0 + 1U < gn) ? (iz0 + 1U) : (gn - 1U);
@@ -1036,7 +1036,7 @@ __device__ __forceinline__ void s_sample_tde_voxel(
   ensures writes disjoint pixel RGB for E1 lensed TDE stream;
 @*/
 extern "C" __global__
-__launch_bounds__(256, 1) void stars_tde_trace(
+__launch_bounds__(256, 2) void stars_tde_trace(
     const atome_astro::f64* __restrict__ u_f64,
     const atome_astro::f64* __restrict__ field_f64,
     atome_astro::f64* __restrict__ out_r,
@@ -1050,6 +1050,61 @@ __launch_bounds__(256, 1) void stars_tde_trace(
     const atome_astro::uint64_t seed)
 {
     using namespace atome_astro;
+    __shared__ f64 sh_kx[72];
+    __shared__ f64 sh_ky[72];
+    __shared__ f64 sh_kz[72];
+    __shared__ f64 sh_inv_ws2[72];
+    __shared__ f64 sh_cut_r2[72];
+    __shared__ f64 sh_ht[72];
+    __shared__ f64 sh_bb[6];
+    const f64 spin = s_ro_load(u_f64 + 13);
+    const f64 beta = s_ro_load(u_f64 + 14);
+    const f64 inv_d0 = s_ro_load(u_f64 + 21);
+    const bool use_tde_knots = (field_n < 2U || inv_d0 <= 0.0);
+    const f64 pi = 3.14159265358979323846;
+    if (use_tde_knots) {
+        if (threadIdx.x < 72U) {
+            const uint32_t kn = threadIdx.x;
+            const f64 s = -0.35 + 2.55 * (static_cast<f64>(kn) / 71.0);
+            const f64 ps = -1.65 + s * 2.15
+                           + 0.14 * spin * (1.0 / (1.0 + s * s));
+            f64 rn = 0.0;
+            if (s < 0.85) {
+                const f64 t = (s + 0.35) / 1.2;
+                rn = 2.5 + 3.2 * (1.0 - s_sin(t * pi) * 0.55);
+            } else {
+                const f64 t = s - 0.85;
+                rn = 5.1 + 7.2 * t + 2.1 * t * t;
+            }
+            const f64 zn = 0.35 * s_sin(ps * 1.1) * s_max(s + 0.2, 0.0);
+            const f64 ws = (0.28 + 0.22 * s_max(s + 0.35, 0.0))
+                           * (1.0 + 0.06 * beta);
+            const f64 ws2 = ws * ws;
+            sh_kx[kn] = rn * s_cos(ps);
+            sh_ky[kn] = rn * s_sin(ps);
+            sh_kz[kn] = zn;
+            sh_inv_ws2[kn] = 1.0 / ws2;
+            sh_cut_r2[kn] = ws2 * 8.0;
+            sh_ht[kn] = s_exp(-0.56 * s_max(s + 0.35, 0.0));
+        }
+        __syncthreads();
+        if (threadIdx.x == 0U) {
+            f64 x0 = 1.0e30, y0 = 1.0e30, z0 = 1.0e30;
+            f64 x1 = -1.0e30, y1 = -1.0e30, z1 = -1.0e30;
+            for (uint32_t kn = 0U; kn < 72U; ++kn) {
+                const f64 cr = s_sqrt(sh_cut_r2[kn]);
+                x0 = s_min(x0, sh_kx[kn] - cr);
+                y0 = s_min(y0, sh_ky[kn] - cr);
+                z0 = s_min(z0, sh_kz[kn] - cr);
+                x1 = s_max(x1, sh_kx[kn] + cr);
+                y1 = s_max(y1, sh_ky[kn] + cr);
+                z1 = s_max(z1, sh_kz[kn] + cr);
+            }
+            sh_bb[0] = x0; sh_bb[1] = y0; sh_bb[2] = z0;
+            sh_bb[3] = x1; sh_bb[4] = y1; sh_bb[5] = z1;
+        }
+        __syncthreads();
+    }
     const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
     const uint32_t n_px = width * tile_rows;
     if (idx >= n_px || width == 0U || height == 0U || tile_rows == 0U) {
@@ -1083,14 +1138,14 @@ __launch_bounds__(256, 1) void stars_tde_trace(
         s_sqrt(rdx * rdx + rdy * rdy + rdz * rdz), 1.0e-12);
     f64 vx = rdx / dl, vy = rdy / dl, vz = rdz / dl;
     const f64 r_s = s_ro_load(u_f64 + 12);
-    const f64 spin = s_ro_load(u_f64 + 13);
-    const f64 beta = s_ro_load(u_f64 + 14);
     const f64 phase = s_ro_load(u_f64 + 16);
+    const f64 phi_d = 0.35 + phase * 0.2;
+    const f64 c_phid = s_cos(phi_d);
+    const f64 s_phid = s_sin(phi_d);
     const f64 hx = y * vz - z * vy;
     const f64 hy = z * vx - x * vz;
     const f64 hz = x * vy - y * vx;
     const f64 h2 = hx * hx + hy * hy + hz * hz;
-    const f64 pi = 3.14159265358979323846;
 
     f64 er = 0.0, eg = 0.0, eb = 0.0;
     bool captured = false;
@@ -1119,8 +1174,7 @@ __launch_bounds__(256, 1) void stars_tde_trace(
         const f64 ym = 0.5 * (y + ny);
         const f64 zm = 0.5 * (z + nz);
         const f64 rm = s_max(s_sqrt(xm * xm + ym * ym + zm * zm), r_s);
-        const f64 inv_d0 = s_ro_load(u_f64 + 21);
-        if (field_n >= 2U && inv_d0 > 0.0) {
+        if (!use_tde_knots) {
             f64 smp[4] = {0.0, 0.0, 0.0, 0.0};
             s_sample_tde_voxel(
                 field_f64, field_n,
@@ -1149,8 +1203,7 @@ __launch_bounds__(256, 1) void stars_tde_trace(
         } else {
             const f64 rc = s_sqrt(xm * xm + ym * ym);
             if (rc > r_s * 1.35 && rc < 11.5 && s_abs(zm) < 2.4) {
-                const f64 phi_d = 0.35 + phase * 0.2;
-                const f64 cd = (xm * s_cos(phi_d) + ym * s_sin(phi_d))
+                const f64 cd = (xm * c_phid + ym * s_phid)
                                / s_max(rc, 1.0e-6);
                 const f64 dr = s_abs((rc * (1.0 + 0.42 * cd) - 4.1) / 2.3);
                 const f64 hs = 0.22 + 0.08 * rc;
@@ -1174,37 +1227,27 @@ __launch_bounds__(256, 1) void stars_tde_trace(
                 eg += de * bs * tg * ds;
                 eb += de * bs * tb * ds;
             }
-            for (uint32_t kn = 0U; kn < 72U; ++kn) {
-                const f64 s = -0.35 + 2.55 * (static_cast<f64>(kn) / 71.0);
-                const f64 ps = -1.65 + s * 2.15
-                               + 0.14 * spin * (1.0 / (1.0 + s * s));
-                f64 rn = 0.0;
-                if (s < 0.85) {
-                    const f64 t = (s + 0.35) / 1.2;
-                    rn = 2.5 + 3.2 * (1.0 - s_sin(t * pi) * 0.55);
-                } else {
-                    const f64 t = s - 0.85;
-                    rn = 5.1 + 7.2 * t + 2.1 * t * t;
-                }
-                const f64 zn = 0.35 * s_sin(ps * 1.1) * s_max(s + 0.2, 0.0);
-                const f64 ddx = xm - rn * s_cos(ps);
-                const f64 ddy = ym - rn * s_sin(ps);
-                const f64 ddz = zm - zn;
-                const f64 d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-                const f64 ws = (0.28 + 0.22 * s_max(s + 0.35, 0.0))
-                               * (1.0 + 0.06 * beta);
-                if (d2 < ws * ws * 8.0) {
-                    const f64 co = s_exp(-d2 / (ws * ws));
-                    const f64 tb = s_max(0.78
-                        + 0.22 * s_sin(xm * 2.3 - ym * 1.9 + zm * 2.7)
-                        + 0.28 * s_fbm_vnoise3(
-                            xm * 1.45, ym * 1.45, zm * 1.45),
-                        0.15);
-                    const f64 ht = s_exp(-0.56 * s_max(s + 0.35, 0.0));
-                    const f64 em = (0.052 + 0.105 * ht) * co * tb * ds;
-                    er += em * (0.98 + 0.42 * (1.0 - ht));
-                    eg += em * (0.56 + 0.52 * ht);
-                    eb += em * (0.24 + 0.92 * ht);
+            if (xm >= sh_bb[0] && xm <= sh_bb[3]
+                && ym >= sh_bb[1] && ym <= sh_bb[4]
+                && zm >= sh_bb[2] && zm <= sh_bb[5]) {
+                for (uint32_t kn = 0U; kn < 72U; ++kn) {
+                    const f64 ddx = xm - sh_kx[kn];
+                    const f64 ddy = ym - sh_ky[kn];
+                    const f64 ddz = zm - sh_kz[kn];
+                    const f64 d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                    if (d2 < sh_cut_r2[kn]) {
+                        const f64 co = s_exp(-d2 * sh_inv_ws2[kn]);
+                        const f64 tb = s_max(0.78
+                            + 0.22 * s_sin(xm * 2.3 - ym * 1.9 + zm * 2.7)
+                            + 0.28 * s_fbm_vnoise3(
+                                xm * 1.45, ym * 1.45, zm * 1.45),
+                            0.15);
+                        const f64 ht = sh_ht[kn];
+                        const f64 em = (0.052 + 0.105 * ht) * co * tb * ds;
+                        er += em * (0.98 + 0.42 * (1.0 - ht));
+                        eg += em * (0.56 + 0.52 * ht);
+                        eb += em * (0.24 + 0.92 * ht);
+                    }
                 }
             }
         }
@@ -1252,7 +1295,7 @@ __launch_bounds__(256, 1) void stars_tde_trace(
   ensures writes disjoint pixel RGB for E2 self-lensed pulsar;
 @*/
 extern "C" __global__
-__launch_bounds__(256, 1) void stars_pulsar_trace(
+__launch_bounds__(256, 2) void stars_pulsar_trace(
     const atome_astro::f64* __restrict__ u_f64,
     const atome_astro::f64* __restrict__ field_f64,
     atome_astro::f64* __restrict__ out_r,
@@ -1510,7 +1553,7 @@ __launch_bounds__(256, 1) void stars_pulsar_trace(
   ensures writes disjoint pixel RGB for E3 star photosphere and corona;
 @*/
 extern "C" __global__
-__launch_bounds__(256, 1) void stars_photosphere_trace(
+__launch_bounds__(256, 2) void stars_photosphere_trace(
     const atome_astro::f64* __restrict__ u_f64,
     const atome_astro::f64* __restrict__ field_f64,
     atome_astro::f64* __restrict__ out_r,
@@ -1524,6 +1567,45 @@ __launch_bounds__(256, 1) void stars_photosphere_trace(
     const atome_astro::uint64_t seed)
 {
     using namespace atome_astro;
+    __shared__ f64 sh_gpx[48];
+    __shared__ f64 sh_gpy[48];
+    __shared__ f64 sh_gpz[48];
+    __shared__ f64 sh_gkx[48];
+    __shared__ f64 sh_gky[48];
+    __shared__ f64 sh_gkz[48];
+    __shared__ f64 sh_grk[48];
+    __shared__ f64 sh_gkw2[48];
+    __shared__ f64 sh_gtln[48];
+    __shared__ f64 sh_gtnt[48];
+    const f64 wnd = s_ro_load(u_f64 + 20);
+    const f64 tau = 6.28318530717958647692;
+    if (wnd > 1.10) {
+        if (threadIdx.x < 48U) {
+            const atome_astro::uint64_t k =
+                static_cast<atome_astro::uint64_t>(threadIdx.x);
+            const atome_astro::uint64_t hk = seed
+                ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x12400001ULL;
+            const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
+            const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
+            const f64 sx = s_sqrt(s_max(1.0 - zu * zu, 0.0));
+            const f64 kx = sx * s_cos(pu);
+            const f64 ky = sx * s_sin(pu);
+            const f64 kz = zu;
+            const f64 rk = 0.55 + 1.60 * s_hash_u01(hk ^ 0x3333ULL);
+            const f64 kw = 0.009 + 0.009 * s_hash_u01(hk ^ 0x4444ULL);
+            sh_gkx[threadIdx.x] = kx;
+            sh_gky[threadIdx.x] = ky;
+            sh_gkz[threadIdx.x] = kz;
+            sh_grk[threadIdx.x] = rk;
+            sh_gpx[threadIdx.x] = kx * rk;
+            sh_gpy[threadIdx.x] = ky * rk;
+            sh_gpz[threadIdx.x] = kz * rk;
+            sh_gkw2[threadIdx.x] = kw * kw;
+            sh_gtln[threadIdx.x] = 0.18 + 0.22 * s_hash_u01(hk ^ 0x6666ULL);
+            sh_gtnt[threadIdx.x] = s_hash_u01(hk ^ 0x5555ULL);
+        }
+        __syncthreads();
+    }
     const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
     const uint32_t n_px = width * tile_rows;
     if (idx >= n_px || width == 0U || height == 0U || tile_rows == 0U) {
@@ -1563,7 +1645,6 @@ __launch_bounds__(256, 1) void stars_photosphere_trace(
     const f64 gsc = s_ro_load(u_f64 + 17);
     const f64 sam = s_ro_load(u_f64 + 18);
     const f64 lam = s_ro_load(u_f64 + 19);
-    const f64 wnd = s_ro_load(u_f64 + 20);
     const f64 ulr = s_ro_load(u_f64 + 21);
     const f64 ulb = s_ro_load(u_f64 + 22);
     const f64 ph = s_ro_load(u_f64 + 23);
@@ -1677,32 +1758,27 @@ __launch_bounds__(256, 1) void stars_photosphere_trace(
             og_ = og_ * tg + ag;
             ob_ = ob_ * tb + ab;
         }
-        const f64 tau = 6.28318530717958647692;
         if (rca <= 2.55) {
-            for (atome_astro::uint64_t k = 0ULL; k < 48ULL; ++k) {
-                const atome_astro::uint64_t hk = seed
-                    ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x12400001ULL;
-                const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
-                const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
-                const f64 sx = s_sqrt(s_max(1.0 - zu * zu, 0.0));
-                const f64 kx = sx * s_cos(pu);
-                const f64 ky = sx * s_sin(pu);
-                const f64 kz = zu;
-                const f64 rk = 0.55 + 1.60 * s_hash_u01(hk ^ 0x3333ULL);
-                const f64 pxk = kx * rk, pyk = ky * rk, pzk = kz * rk;
+            for (uint32_t k = 0U; k < 48U; ++k) {
+                const f64 pxk = sh_gpx[k];
+                const f64 pyk = sh_gpy[k];
+                const f64 pzk = sh_gpz[k];
                 const f64 tp = (pxk - ox) * dx + (pyk - oy) * dy
                                + (pzk - oz) * dz;
                 if (tp > 0.0) {
+                    const f64 kx = sh_gkx[k];
+                    const f64 ky = sh_gky[k];
+                    const f64 kz = sh_gkz[k];
+                    const f64 rk = sh_grk[k];
                     const f64 cx = ox + tp * dx;
                     const f64 cy = oy + tp * dy;
                     const f64 cz = oz + tp * dz;
                     const f64 d2 = (cx - pxk) * (cx - pxk)
                                    + (cy - pyk) * (cy - pyk)
                                    + (cz - pzk) * (cz - pzk);
-                    const f64 kw = 0.009 + 0.009 * s_hash_u01(hk ^ 0x4444ULL);
-                    const f64 glb = s_exp(-d2 / (kw * kw));
+                    const f64 glb = s_exp(-d2 / sh_gkw2[k]);
                     const f64 sal = cx * kx + cy * ky + cz * kz;
-                    const f64 tln = 0.18 + 0.22 * s_hash_u01(hk ^ 0x6666ULL);
+                    const f64 tln = sh_gtln[k];
                     f64 tl = 0.0;
                     if (sal > rk && sal < rk + tln) {
                         const f64 wx = cx - sal * kx;
@@ -1715,7 +1791,7 @@ __launch_bounds__(256, 1) void stars_photosphere_trace(
                             -(wx * wx + wy * wy + wz * wz) / (tw * tw))
                             * tf * tf;
                     }
-                    const f64 tnt = s_hash_u01(hk ^ 0x5555ULL);
+                    const f64 tnt = sh_gtnt[k];
                     const f64 br = 2.60 * glb + 1.15 * tl;
                     or_ += br * (1.85 - 0.90 * tnt);
                     og_ += br * (0.48 + 0.65 * tnt);
@@ -1914,7 +1990,7 @@ __launch_bounds__(256, 1) void stars_photosphere_trace(
   ensures writes disjoint pixel RGB for E4 supernova/kilonova ejecta;
 @*/
 extern "C" __global__
-__launch_bounds__(256, 1) void stars_supernova_trace(
+__launch_bounds__(256, 2) void stars_supernova_trace(
     const atome_astro::f64* __restrict__ u_f64,
     const atome_astro::f64* __restrict__ field_f64,
     atome_astro::f64* __restrict__ out_r,
@@ -1928,6 +2004,44 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
     const atome_astro::uint64_t seed)
 {
     using namespace atome_astro;
+    __shared__ f64 sh_skx[36];
+    __shared__ f64 sh_sky[36];
+    __shared__ f64 sh_skz[36];
+    __shared__ f64 sh_srk[36];
+    __shared__ f64 sh_spx[36];
+    __shared__ f64 sh_spy[36];
+    __shared__ f64 sh_spz[36];
+    __shared__ f64 sh_skw2[36];
+    __shared__ f64 sh_sht[36];
+    const f64 sn_mode = s_ro_load(u_f64 + 12);
+    const f64 r_ej = s_ro_load(u_f64 + 14);
+    const f64 tau = 6.28318530717958647692;
+    if (sn_mode < 0.5) {
+        if (threadIdx.x < 36U) {
+            const atome_astro::uint64_t k =
+                static_cast<atome_astro::uint64_t>(threadIdx.x);
+            const atome_astro::uint64_t hk = seed
+                ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x51A70001ULL;
+            const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
+            const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
+            const f64 sx = s_sqrt(s_max(1.0 - zu * zu, 0.0));
+            const f64 kx = sx * s_cos(pu);
+            const f64 ky = sx * s_sin(pu);
+            const f64 kz = zu;
+            const f64 rk = r_ej * (0.32 + 0.96 * s_hash_u01(hk ^ 0x3333ULL));
+            const f64 kw = 0.018 + 0.018 * s_hash_u01(hk ^ 0x4444ULL);
+            sh_skx[threadIdx.x] = kx;
+            sh_sky[threadIdx.x] = ky;
+            sh_skz[threadIdx.x] = kz;
+            sh_srk[threadIdx.x] = rk;
+            sh_spx[threadIdx.x] = kx * rk;
+            sh_spy[threadIdx.x] = ky * rk;
+            sh_spz[threadIdx.x] = kz * rk;
+            sh_skw2[threadIdx.x] = kw * kw;
+            sh_sht[threadIdx.x] = s_hash_u01(hk ^ 0x5555ULL);
+        }
+        __syncthreads();
+    }
     const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
     const uint32_t n_px = width * tile_rows;
     if (idx >= n_px || width == 0U || height == 0U || tile_rows == 0U) {
@@ -1960,8 +2074,6 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
     const f64 dl = s_max(
         s_sqrt(rdx * rdx + rdy * rdy + rdz * rdz), 1.0e-12);
     const f64 dx = rdx / dl, dy = rdy / dl, dz = rdz / dl;
-    const f64 sn_mode = s_ro_load(u_f64 + 12);
-    const f64 r_ej = s_ro_load(u_f64 + 14);
     const f64 r_bd = r_ej * 1.62;
     const f64 b = s_dot3(ox, oy, oz, dx, dy, dz);
     const f64 c = s_dot3(ox, oy, oz, ox, oy, oz) - r_bd * r_bd;
@@ -2211,30 +2323,25 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
         ob_ = ob_ * tb + ab;
     }
 
-    const f64 tau = 6.28318530717958647692;
     if (sn_mode < 0.5 && rca <= r_ej * 1.75) {
-        for (atome_astro::uint64_t k = 0ULL; k < 36ULL; ++k) {
-            const atome_astro::uint64_t hk = seed
-                ^ (k * 0x9E3779B97F4A7C15ULL) ^ 0x51A70001ULL;
-            const f64 zu = 2.0 * s_hash_u01(hk ^ 0x1111ULL) - 1.0;
-            const f64 pu = tau * s_hash_u01(hk ^ 0x2222ULL);
-            const f64 sx = s_sqrt(s_max(1.0 - zu * zu, 0.0));
-            const f64 kx = sx * s_cos(pu);
-            const f64 ky = sx * s_sin(pu);
-            const f64 kz = zu;
-            const f64 rk = r_ej * (0.32 + 0.96 * s_hash_u01(hk ^ 0x3333ULL));
-            const f64 pxk = kx * rk, pyk = ky * rk, pzk = kz * rk;
+        for (uint32_t k = 0U; k < 36U; ++k) {
+            const f64 pxk = sh_spx[k];
+            const f64 pyk = sh_spy[k];
+            const f64 pzk = sh_spz[k];
             const f64 tp = (pxk - ox) * dx + (pyk - oy) * dy
                            + (pzk - oz) * dz;
             if (tp > 0.0) {
+                const f64 kx = sh_skx[k];
+                const f64 ky = sh_sky[k];
+                const f64 kz = sh_skz[k];
+                const f64 rk = sh_srk[k];
                 const f64 cx = ox + tp * dx;
                 const f64 cy = oy + tp * dy;
                 const f64 cz = oz + tp * dz;
                 const f64 d2 = (cx - pxk) * (cx - pxk)
                                + (cy - pyk) * (cy - pyk)
                                + (cz - pzk) * (cz - pzk);
-                const f64 kw = 0.018 + 0.018 * s_hash_u01(hk ^ 0x4444ULL);
-                const f64 knt = s_exp(-d2 / (kw * kw));
+                const f64 knt = s_exp(-d2 / sh_skw2[k]);
                 const f64 sal = cx * kx + cy * ky + cz * kz;
                 f64 wk = 0.0;
                 if (sal > 0.18 * r_ej && sal < rk) {
@@ -2246,7 +2353,7 @@ __launch_bounds__(256, 1) void stars_supernova_trace(
                     wk = s_exp(-(wx * wx + wy * wy + wz * wz) / (ww * ww))
                          * tf * tf;
                 }
-                const f64 ht = s_hash_u01(hk ^ 0x5555ULL);
+                const f64 ht = sh_sht[k];
                 const f64 br = 2.40 * knt + 1.15 * wk;
                 or_ += br * (1.25 + 0.55 * (1.0 - ht));
                 og_ += br * (0.72 + 0.55 * ht);

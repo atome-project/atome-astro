@@ -124,7 +124,7 @@ pub const GRRT_KERR_STEP_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "grrt_kerr_step",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 96,
     params: &[
         ConstU32,
         MutF64, MutF64, MutF64,
@@ -354,7 +354,7 @@ pub const POSTPROC_TONEMAP_U8_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
 };
 
 /// Default inner-loop geodesic/Woodcock sub-steps per GPU compaction launch.
-pub const DEFAULT_STEPS_PER_LAUNCH: u32 = 64;
+pub const DEFAULT_STEPS_PER_LAUNCH: u32 = 16;
 
 /// Upper bound on concurrent rays per VRAM chunk (`<= ~3.3 GiB` `SoA` working set).
 pub const MAX_CHUNK_RAYS: usize = 24_000_000;

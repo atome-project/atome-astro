@@ -746,8 +746,55 @@ pub const GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR: KernelDescriptor =
         ],
     };
 
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_merge_upper` (17).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_MERGE_UPPER_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_lbvh_build",
+    name: "galaxy_lbvh_merge_upper",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::SingleBlock,
+    static_shared_bytes: 1_060,
+    params: &[
+        ConstU32, ConstU32, ConstU32,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutF64, MutF64,
+        MutF64, MutU32, MutF64,
+        U32, U32,
+    ],
+};
+
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_merge_h_upper` (6).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_MERGE_H_UPPER_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    module: "galaxy_lbvh_build",
+    name: "galaxy_lbvh_merge_h_upper",
+    block_rule: BlockRule::Exact(256),
+    grid_rule: GridRule::SingleBlock,
+    static_shared_bytes: 1_060,
+    params: &[ConstU32, ConstU32, ConstU32, MutF64, U32, U32],
+};
+
+/// Static [`KernelDescriptor`] matching `galaxy_lbvh_quad_merge_upper_f32` (20).
+#[rustfmt::skip]
+pub const GALAXY_LBVH_QUAD_MERGE_UPPER_F32_DESCRIPTOR: KernelDescriptor =
+    KernelDescriptor {
+        module: "galaxy_lbvh_build",
+        name: "galaxy_lbvh_quad_merge_upper_f32",
+        block_rule: BlockRule::Exact(256),
+        grid_rule: GridRule::SingleBlock,
+        static_shared_bytes: 1_060,
+        params: &[
+            ConstU32, ConstU32, ConstU32,
+            MutU32, MutU32, MutU32, MutU32, MutU32, MutU32,
+            MutU32, MutU32, MutU32, MutU32,
+            MutU32, MutU32, MutU32, MutU32, MutU32,
+            U32, U32,
+        ],
+    };
+
 /// All descriptors in `kernels/galaxy_lbvh_build.cu` in declaration order.
-pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 24] = [
+pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 27] = [
     GALAXY_LBVH_MORTON_CODES_DESCRIPTOR,
     GALAXY_LBVH_KARRAS_RANGES_DESCRIPTOR,
     GALAXY_LBVH_AABB_LEAF_DESCRIPTOR,
@@ -772,6 +819,9 @@ pub const GALAXY_LBVH_BUILD_DESCRIPTORS: [KernelDescriptor; 24] = [
     GALAXY_LBVH_GAS_FLAGS_DESCRIPTOR,
     GALAXY_LBVH_QUAD_LEAF_F32_DESCRIPTOR,
     GALAXY_LBVH_QUAD_MERGE_DEPTH_F32_DESCRIPTOR,
+    GALAXY_LBVH_MERGE_UPPER_DESCRIPTOR,
+    GALAXY_LBVH_MERGE_H_UPPER_DESCRIPTOR,
+    GALAXY_LBVH_QUAD_MERGE_UPPER_F32_DESCRIPTOR,
 ];
 
 // - live cuda galaxy solver section                                                  - //
@@ -3775,11 +3825,14 @@ mod live {
         max_depth_fn: CudaFunction,
         aabb_leaf_full: CudaFunction,
         merge_depth: CudaFunction,
+        merge_upper: CudaFunction,
         h_leaf: CudaFunction,
         merge_h_depth: CudaFunction,
+        merge_h_upper: CudaFunction,
         gas_flags: CudaFunction,
         quad_leaf_f32: CudaFunction,
         quad_merge_depth_f32: CudaFunction,
+        quad_merge_upper_f32: CudaFunction,
         cq_block_scan: CudaFunction,
         cq_scan_blocks: CudaFunction,
         cq_compact: CudaFunction,
@@ -3844,10 +3897,15 @@ mod live {
                     "galaxy_lbvh_aabb_leaf_full",
                 )?,
                 merge_depth: CudaRuntime::load_function(&m, "galaxy_lbvh_merge_depth")?,
+                merge_upper: CudaRuntime::load_function(&m, "galaxy_lbvh_merge_upper")?,
                 h_leaf: CudaRuntime::load_function(&m, "galaxy_lbvh_h_leaf")?,
                 merge_h_depth: CudaRuntime::load_function(
                     &m,
                     "galaxy_lbvh_merge_h_depth",
+                )?,
+                merge_h_upper: CudaRuntime::load_function(
+                    &m,
+                    "galaxy_lbvh_merge_h_upper",
                 )?,
                 gas_flags: CudaRuntime::load_function(&m, "galaxy_lbvh_gas_flags")?,
                 quad_leaf_f32: CudaRuntime::load_function(
@@ -3857,6 +3915,10 @@ mod live {
                 quad_merge_depth_f32: CudaRuntime::load_function(
                     &m,
                     "galaxy_lbvh_quad_merge_depth_f32",
+                )?,
+                quad_merge_upper_f32: CudaRuntime::load_function(
+                    &m,
+                    "galaxy_lbvh_quad_merge_upper_f32",
                 )?,
                 cq_block_scan: CudaRuntime::load_function(
                     &cm,
@@ -4195,7 +4257,8 @@ mod live {
                 rt.dtoh_into(s, &sc.bbox, &mut sc.h_bbox)?;
                 rt.dtoh_into(s, &sc.max_depth_dev, &mut sc.h_max_depth)?;
                 max_depth = sc.h_max_depth[0];
-                for d in (0..=max_depth).rev() {
+                let top_d = max_depth.min(7);
+                for d in ((top_d + 1)..=max_depth).rev() {
                     GpuLaunch::new(
                         s,
                         &self.merge_depth,
@@ -4220,6 +4283,29 @@ mod live {
                     .u32(&n)
                     .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
                 }
+                GpuLaunch::new(
+                    s,
+                    &self.merge_upper,
+                    &super::GALAXY_LBVH_MERGE_UPPER_DESCRIPTOR,
+                )
+                .const_u32(left, nn)
+                .const_u32(&sc.right, nn)
+                .const_u32(&sc.depths, n_int)
+                .mut_f64(aabb_min.0, nn)
+                .mut_f64(aabb_min.1, nn)
+                .mut_f64(aabb_min.2, nn)
+                .mut_f64(aabb_max.0, nn)
+                .mut_f64(aabb_max.1, nn)
+                .mut_f64(aabb_max.2, nn)
+                .mut_f64(com.0, nn)
+                .mut_f64(com.1, nn)
+                .mut_f64(com.2, nn)
+                .mut_f64(node_mass, nn)
+                .mut_u32(node_has_gas, nn)
+                .mut_f64(node_max_h, nn)
+                .u32(&top_d)
+                .u32(&n)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
             } else {
                 rt.dtoh_into(s, &sc.bbox, &mut sc.h_bbox)?;
             }
@@ -4313,7 +4399,8 @@ mod live {
 
             if n > 1 {
                 let grid_int = n_int_u32.div_ceil(DEFAULT_BLOCK_DIM).max(1);
-                for d in (0..=max_depth).rev() {
+                let top_d = max_depth.min(7);
+                for d in ((top_d + 1)..=max_depth).rev() {
                     GpuLaunch::new(
                         s,
                         &self.quad_merge_depth_f32,
@@ -4341,6 +4428,32 @@ mod live {
                     .u32(&n)
                     .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
                 }
+                GpuLaunch::new(
+                    s,
+                    &self.quad_merge_upper_f32,
+                    &super::GALAXY_LBVH_QUAD_MERGE_UPPER_F32_DESCRIPTOR,
+                )
+                .const_u32(left, nn)
+                .const_u32(&sc.right, nn)
+                .const_u32(&sc.depths, n_int)
+                .mut_u32(q_min.0, nn)
+                .mut_u32(q_min.1, nn)
+                .mut_u32(q_min.2, nn)
+                .mut_u32(q_max.0, nn)
+                .mut_u32(q_max.1, nn)
+                .mut_u32(q_max.2, nn)
+                .mut_u32(q_com.0, nn)
+                .mut_u32(q_com.1, nn)
+                .mut_u32(q_com.2, nn)
+                .mut_u32(q_mass, nn)
+                .mut_u32(q_quad.0, nn)
+                .mut_u32(q_quad.1, nn)
+                .mut_u32(q_quad.2, nn)
+                .mut_u32(q_quad.3, nn)
+                .mut_u32(q_quad.4, nn)
+                .u32(&top_d)
+                .u32(&n)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
             }
             Ok(())
         }
@@ -4389,7 +4502,8 @@ mod live {
                 .launch_1d(grid_n, DEFAULT_BLOCK_DIM)?;
             if n > 1 {
                 let grid_int = n_int_u32.div_ceil(DEFAULT_BLOCK_DIM).max(1);
-                for d in (0..=max_depth).rev() {
+                let top_d = max_depth.min(7);
+                for d in ((top_d + 1)..=max_depth).rev() {
                     GpuLaunch::new(
                         s,
                         &self.merge_h_depth,
@@ -4403,6 +4517,18 @@ mod live {
                     .u32(&n)
                     .launch_1d(grid_int, DEFAULT_BLOCK_DIM)?;
                 }
+                GpuLaunch::new(
+                    s,
+                    &self.merge_h_upper,
+                    &super::GALAXY_LBVH_MERGE_H_UPPER_DESCRIPTOR,
+                )
+                .const_u32(left, nn)
+                .const_u32(&sc.right, nn)
+                .const_u32(&sc.depths, n_int)
+                .mut_f64(node_max_h, nn)
+                .u32(&top_d)
+                .u32(&n)
+                .launch_1d(1, DEFAULT_BLOCK_DIM)?;
             }
             Ok(())
         }

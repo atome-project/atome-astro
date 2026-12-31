@@ -22,7 +22,7 @@ pub const STARS_TDE_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "stars_tde_trace",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 3_504,
     params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
@@ -44,7 +44,7 @@ pub const STARS_PHOTO_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "stars_photosphere_trace",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 3_840,
     params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
@@ -55,7 +55,7 @@ pub const STARS_SN_TRACE_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     name: "stars_supernova_trace",
     block_rule: BlockRule::Exact(256),
     grid_rule: GridRule::Any,
-    static_shared_bytes: 0,
+    static_shared_bytes: 2_592,
     params: &[ConstF64, ConstF64, MutF64, MutF64, MutF64, U32, U32, U32, U32, U32, U64],
 };
 
