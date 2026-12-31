@@ -1833,7 +1833,73 @@ fn run_visual_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
 }
 
 /// Executes resumable tiled 18K IMAX Hubble rendering (`imax` or `merger-imax`).
-#[expect(
+struct ImaxWriteOutput {
+    sha: String,
+    preview: Option<(usize, usize, String)>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared HDR tonemap write, optional 4K preview, and manifest recording"
+)]
+fn write_imax_tonemap_and_manifest(
+    out_dir: &Path,
+    img: &HdrImage,
+    bloom_strength: f64,
+    mode: ToneMapMode,
+    tele: Option<TelescopeParams>,
+    full_name: &str,
+    preview_name: &str,
+    entry_mode: &str,
+    preview_entry_mode: &str,
+    seed: u64,
+    red_bits: u64,
+    entries: &mut Vec<ManifestEntry>,
+) -> Result<ImaxWriteOutput, AstroCliError> {
+    let sha = write_hdr_ppm_p6_streaming_graded(
+        &out_dir.join(full_name),
+        img,
+        bloom_strength,
+        mode,
+        tele,
+    )
+    .map_err(|e| rt_err(format!("write PPM '{full_name}' failed: {e}")))?;
+    entries.push(ManifestEntry {
+        filename: full_name.to_owned(),
+        mode: entry_mode.to_owned(),
+        dims: (img.width, img.height),
+        spp: 1,
+        seed,
+        ppm_sha256: sha.clone(),
+        red_bits,
+    });
+    let preview = if img.width > 4_096 {
+        let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
+            &out_dir.join(preview_name),
+            img,
+            bloom_strength,
+            4_096,
+            mode,
+            tele,
+        )
+        .map_err(|e| rt_err(format!("write preview '{preview_name}' failed: {e}")))?;
+        entries.push(ManifestEntry {
+            filename: preview_name.to_owned(),
+            mode: preview_entry_mode.to_owned(),
+            dims: (pw, ph),
+            spp: 1,
+            seed,
+            ppm_sha256: psha.clone(),
+            red_bits,
+        });
+        Some((pw, ph, psha))
+    } else {
+        None
+    };
+    Ok(ImaxWriteOutput { sha, preview })
+}
+
+#[allow(
     clippy::too_many_lines,
     reason = "sequential tile loop, resume checkpointing, bloom, preview, and manifest"
 )]
@@ -2097,146 +2163,86 @@ fn run_imax_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
         for tm in all_modes {
             let tag = tonemap_tag(tm);
             let tm_name = format!("{stem}_{tag}_18k.ppm");
-            let tm_sha = write_hdr_ppm_p6_streaming_graded(
-                &out_dir.join(&tm_name),
+            let prev_name = format!("{stem}_{tag}_preview_4k.ppm");
+            let res = write_imax_tonemap_and_manifest(
+                &out_dir,
                 &img,
                 bloom_strength,
                 tm,
                 tele,
-            )
-            .map_err(|e| rt_err(format!("write {tag} PPM failed: {e}")))?;
-            out_line(&format!(
-                "{label}_TONEMAP mode={tag} file={tm_name} sha256={tm_sha}"
-            ));
-            entries.push(ManifestEntry {
-                filename: tm_name,
-                mode: format!("{}-{tag}", opts.mode.label()),
-                dims: (cam.width, cam.height),
-                spp: 1,
+                &tm_name,
+                &prev_name,
+                &format!("{}-{tag}", opts.mode.label()),
+                &format!("{}-{tag}-preview", opts.mode.label()),
                 seed,
-                ppm_sha256: tm_sha,
                 red_bits,
-            });
-            if cam.width > 4_096 {
-                let prev_name = format!("{stem}_{tag}_preview_4k.ppm");
-                let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
-                    &out_dir.join(&prev_name),
-                    &img,
-                    bloom_strength,
-                    4_096,
-                    tm,
-                    tele,
-                )
-                .map_err(|e| rt_err(format!("write {tag} preview PPM failed: {e}")))?;
+                &mut entries,
+            )?;
+            out_line(&format!(
+                "{label}_TONEMAP mode={tag} file={tm_name} sha256={}",
+                res.sha
+            ));
+            if let Some((pw, ph, psha)) = res.preview {
                 out_line(&format!(
                     "{label}_PREVIEW mode={tag} dims={pw}x{ph} sha256={psha}"
                 ));
-                entries.push(ManifestEntry {
-                    filename: prev_name,
-                    mode: format!("{}-{tag}-preview", opts.mode.label()),
-                    dims: (pw, ph),
-                    spp: 1,
-                    seed,
-                    ppm_sha256: psha,
-                    red_bits,
-                });
             }
         }
     } else {
         let out_name = format!("{stem}_18k.ppm");
-        let sha = write_hdr_ppm_p6_streaming_graded(
-            &out_dir.join(&out_name),
+        let prev_name = format!("{stem}_preview_4k.ppm");
+        let res = write_imax_tonemap_and_manifest(
+            &out_dir,
             &img,
             bloom_strength,
             opts.tonemap,
             tele,
-        )
-        .map_err(|e| rt_err(format!("write PPM failed: {e}")))?;
+            &out_name,
+            &prev_name,
+            opts.mode.label(),
+            &format!("{}-preview", opts.mode.label()),
+            seed,
+            red_bits,
+            &mut entries,
+        )?;
         out_line(&format!(
             "{label} dims={}x{} n={n} steps={total_steps} virial={:.3} \
-             elapsed_s={:.2} red_bits=0x{red_bits:016x} sha256={sha}",
+             elapsed_s={:.2} red_bits=0x{red_bits:016x} sha256={}",
             cam.width,
             cam.height,
             rep.virial_ratio,
-            t_total.elapsed().as_secs_f64()
+            t_total.elapsed().as_secs_f64(),
+            res.sha
         ));
-        entries.push(ManifestEntry {
-            filename: out_name,
-            mode: opts.mode.label().to_owned(),
-            dims: (cam.width, cam.height),
-            spp: 1,
-            seed,
-            ppm_sha256: sha,
-            red_bits,
-        });
-        if cam.width > 4_096 {
-            let prev_name = format!("{stem}_preview_4k.ppm");
-            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
-                &out_dir.join(&prev_name),
-                &img,
-                bloom_strength,
-                4_096,
-                opts.tonemap,
-                tele,
-            )
-            .map_err(|e| rt_err(format!("write preview PPM failed: {e}")))?;
+        if let Some((pw, ph, psha)) = res.preview {
             out_line(&format!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}"));
-            entries.push(ManifestEntry {
-                filename: prev_name,
-                mode: format!("{}-preview", opts.mode.label()),
-                dims: (pw, ph),
-                spp: 1,
-                seed,
-                ppm_sha256: psha,
-                red_bits,
-            });
         }
         if opts.layers.dual_tonemap {
             let (alt_tm, alt_tag) = companion_tonemap(opts.tonemap);
             let alt_out_name = format!("{stem}_{alt_tag}_18k.ppm");
-            let alt_sha = write_hdr_ppm_p6_streaming_graded(
-                &out_dir.join(&alt_out_name),
+            let alt_prev_name = format!("{stem}_{alt_tag}_preview_4k.ppm");
+            let alt_res = write_imax_tonemap_and_manifest(
+                &out_dir,
                 &img,
                 bloom_strength,
                 alt_tm,
                 tele,
-            )
-            .map_err(|e| rt_err(format!("write alt PPM failed: {e}")))?;
-            out_line(&format!(
-                "{label}_ALT_TONEMAP mode={alt_tag} file={alt_out_name} sha256={alt_sha}"
-            ));
-            entries.push(ManifestEntry {
-                filename: alt_out_name,
-                mode: format!("{}-{alt_tag}", opts.mode.label()),
-                dims: (cam.width, cam.height),
-                spp: 1,
+                &alt_out_name,
+                &alt_prev_name,
+                &format!("{}-{alt_tag}", opts.mode.label()),
+                &format!("{}-{alt_tag}-preview", opts.mode.label()),
                 seed,
-                ppm_sha256: alt_sha,
                 red_bits,
-            });
-            if cam.width > 4_096 {
-                let alt_prev_name = format!("{stem}_{alt_tag}_preview_4k.ppm");
-                let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_graded(
-                    &out_dir.join(&alt_prev_name),
-                    &img,
-                    bloom_strength,
-                    4_096,
-                    alt_tm,
-                    tele,
-                )
-                .map_err(|e| rt_err(format!("write alt preview PPM failed: {e}")))?;
+                &mut entries,
+            )?;
+            out_line(&format!(
+                "{label}_ALT_TONEMAP mode={alt_tag} file={alt_out_name} sha256={}",
+                alt_res.sha
+            ));
+            if let Some((pw, ph, psha)) = alt_res.preview {
                 out_line(&format!(
                     "{label}_ALT_PREVIEW mode={alt_tag} dims={pw}x{ph} sha256={psha}"
                 ));
-                entries.push(ManifestEntry {
-                    filename: alt_prev_name,
-                    mode: format!("{}-{alt_tag}-preview", opts.mode.label()),
-                    dims: (pw, ph),
-                    spp: 1,
-                    seed,
-                    ppm_sha256: psha,
-                    red_bits,
-                });
             }
         }
     }
@@ -2618,6 +2624,34 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
         ));
         rows.push(r);
     };
+    let record_step_row = |rows: &mut Vec<GalBenchRow>,
+                           name: &'static str,
+                           backend: &'static str,
+                           n_particles: usize,
+                           steps: u32,
+                           wall_ms: f64,
+                           phases: [f64; 5]| {
+        let st = f64::from(steps.max(1));
+        let mps = wall_ms / st;
+        record(
+            rows,
+            GalBenchRow {
+                name,
+                backend,
+                n_particles,
+                steps,
+                wall_ms,
+                ms_per_step: mps,
+                lbvh_ms: phases[0] / st,
+                grav_ms: phases[1] / st,
+                dens_ms: phases[2] / st,
+                force_ms: phases[3] / st,
+                cool_ms: phases[4] / st,
+                throughput: 1_000.0 / mps.max(1.0e-6),
+                unit: "steps/s",
+            },
+        );
+    };
 
     let make_spiral = |n: usize| -> Result<GalaxyState, AstroCliError> {
         generate_galaxy(&GalaxyIcConfig {
@@ -2638,24 +2672,14 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
         let _ =
             simulate_steps(&mut s, &params, SolverKind::Direct, steps).map_err(rt_err)?;
         let w = t0.elapsed().as_secs_f64() * 1_000.0;
-        let mps = w / f64::from(steps);
-        record(
+        record_step_row(
             &mut rows,
-            GalBenchRow {
-                name: "direct_nbody",
-                backend: "cpu",
-                n_particles: n,
-                steps,
-                wall_ms: w,
-                ms_per_step: mps,
-                lbvh_ms: 0.0,
-                grav_ms: mps,
-                dens_ms: 0.0,
-                force_ms: 0.0,
-                cool_ms: 0.0,
-                throughput: 1_000.0 / mps.max(1.0e-6),
-                unit: "steps/s",
-            },
+            "direct_nbody",
+            "cpu",
+            n,
+            steps,
+            w,
+            [0.0, w, 0.0, 0.0, 0.0],
         );
     }
 
@@ -2678,24 +2702,14 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
             gr_ms += tg.elapsed().as_secs_f64() * 1_000.0;
         }
         let w = t_all.elapsed().as_secs_f64() * 1_000.0;
-        let st = f64::from(steps);
-        record(
+        record_step_row(
             &mut rows,
-            GalBenchRow {
-                name: "lbvh_gravity",
-                backend: "cpu",
-                n_particles: n,
-                steps,
-                wall_ms: w,
-                ms_per_step: w / st,
-                lbvh_ms: lb_ms / st,
-                grav_ms: gr_ms / st,
-                dens_ms: 0.0,
-                force_ms: 0.0,
-                cool_ms: 0.0,
-                throughput: 1_000.0 / (w / st).max(1.0e-6),
-                unit: "steps/s",
-            },
+            "lbvh_gravity",
+            "cpu",
+            n,
+            steps,
+            w,
+            [lb_ms, gr_ms, 0.0, 0.0, 0.0],
         );
         // Mixed-precision f32/f64 quadrupole benchmark (theta = 0.65).
         let t_q = Instant::now();
@@ -2709,23 +2723,14 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
         }
         let qw = t_q.elapsed().as_secs_f64() * 1_000.0;
         let _ = q_open;
-        record(
+        record_step_row(
             &mut rows,
-            GalBenchRow {
-                name: "lbvh_quad_f32_gravity",
-                backend: "cpu",
-                n_particles: n,
-                steps,
-                wall_ms: qw,
-                ms_per_step: qw / st,
-                lbvh_ms: 0.0,
-                grav_ms: qw / st,
-                dens_ms: 0.0,
-                force_ms: 0.0,
-                cool_ms: 0.0,
-                throughput: 1_000.0 / (qw / st).max(1.0e-6),
-                unit: "steps/s",
-            },
+            "lbvh_quad_f32_gravity",
+            "cpu",
+            n,
+            steps,
+            qw,
+            [0.0, qw, 0.0, 0.0, 0.0],
         );
     }
 
@@ -2756,25 +2761,7 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
             .map_err(rt_err)?;
         }
         let w = t0.elapsed().as_secs_f64() * 1_000.0;
-        let mps = w / f64::from(steps);
-        record(
-            &mut rows,
-            GalBenchRow {
-                name: "sph_coupled",
-                backend: "cpu",
-                n_particles: n,
-                steps,
-                wall_ms: w,
-                ms_per_step: mps,
-                lbvh_ms: 0.0,
-                grav_ms: 0.0,
-                dens_ms: 0.0,
-                force_ms: 0.0,
-                cool_ms: 0.0,
-                throughput: 1_000.0 / mps.max(1.0e-6),
-                unit: "steps/s",
-            },
-        );
+        record_step_row(&mut rows, "sph_coupled", "cpu", n, steps, w, [0.0; 5]);
     }
 
     // 4. Karras CPU build benchmark (N=4096).
@@ -2935,24 +2922,14 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
             let t0 = Instant::now();
             let _ = dsolver.step_kdk_n(&rt, &params, steps).map_err(rt_err)?;
             let w = t0.elapsed().as_secs_f64() * 1_000.0;
-            let mps = w / f64::from(steps);
-            record(
+            record_step_row(
                 &mut rows,
-                GalBenchRow {
-                    name: "direct_nbody",
-                    backend: "gpu",
-                    n_particles: n,
-                    steps,
-                    wall_ms: w,
-                    ms_per_step: mps,
-                    lbvh_ms: 0.0,
-                    grav_ms: mps,
-                    dens_ms: 0.0,
-                    force_ms: 0.0,
-                    cool_ms: 0.0,
-                    throughput: 1_000.0 / mps.max(1.0e-6),
-                    unit: "steps/s",
-                },
+                "direct_nbody",
+                "gpu",
+                n,
+                steps,
+                w,
+                [0.0, w, 0.0, 0.0, 0.0],
             );
         }
 
@@ -2964,24 +2941,14 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
             let tim = runner
                 .step_lbvh_n_timed(&rt, &mut s, &params, steps, true)
                 .map_err(rt_err)?;
-            let st = f64::from(steps);
-            record(
+            record_step_row(
                 &mut rows,
-                GalBenchRow {
-                    name: "lbvh_gravity",
-                    backend: "gpu",
-                    n_particles: n,
-                    steps,
-                    wall_ms: tim.total_ms,
-                    ms_per_step: tim.total_ms / st,
-                    lbvh_ms: tim.lbvh_build_ms / st,
-                    grav_ms: tim.gravity_ms / st,
-                    dens_ms: 0.0,
-                    force_ms: 0.0,
-                    cool_ms: 0.0,
-                    throughput: 1_000.0 / (tim.total_ms / st).max(1.0e-6),
-                    unit: "steps/s",
-                },
+                "lbvh_gravity",
+                "gpu",
+                n,
+                steps,
+                tim.total_ms,
+                [tim.lbvh_build_ms, tim.gravity_ms, 0.0, 0.0, 0.0],
             );
         }
         let quad_params = SimParams {
@@ -3001,24 +2968,14 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
             let tim = runner
                 .step_lbvh_quad_f32_n_timed(&rt, &mut s, &quad_params, steps, true)
                 .map_err(rt_err)?;
-            let st = f64::from(steps);
-            record(
+            record_step_row(
                 &mut rows,
-                GalBenchRow {
-                    name: "lbvh_quad_f32_gravity",
-                    backend: "gpu",
-                    n_particles: n,
-                    steps,
-                    wall_ms: tim.total_ms,
-                    ms_per_step: tim.total_ms / st,
-                    lbvh_ms: tim.lbvh_build_ms / st,
-                    grav_ms: tim.gravity_ms / st,
-                    dens_ms: 0.0,
-                    force_ms: 0.0,
-                    cool_ms: 0.0,
-                    throughput: 1_000.0 / (tim.total_ms / st).max(1.0e-6),
-                    unit: "steps/s",
-                },
+                "lbvh_quad_f32_gravity",
+                "gpu",
+                n,
+                steps,
+                tim.total_ms,
+                [tim.lbvh_build_ms, tim.gravity_ms, 0.0, 0.0, 0.0],
             );
         }
         for &n in &[4_096_usize, 16_384_usize, 65_536_usize] {
@@ -3028,24 +2985,20 @@ fn run_galaxy_bench_mode(opts: &CliOptions) -> Result<(), AstroCliError> {
             let tim = runner
                 .step_sph_n_timed(&rt, &mut s, &mut g, &params, &sph_p, steps, true)
                 .map_err(rt_err)?;
-            let st = f64::from(steps);
-            record(
+            record_step_row(
                 &mut rows,
-                GalBenchRow {
-                    name: "sph_coupled",
-                    backend: "gpu",
-                    n_particles: n,
-                    steps,
-                    wall_ms: tim.total_ms,
-                    ms_per_step: tim.total_ms / st,
-                    lbvh_ms: tim.lbvh_build_ms / st,
-                    grav_ms: tim.gravity_ms / st,
-                    dens_ms: tim.sph_density_ms / st,
-                    force_ms: tim.sph_forces_ms / st,
-                    cool_ms: tim.sph_cool_ms / st,
-                    throughput: 1_000.0 / (tim.total_ms / st).max(1.0e-6),
-                    unit: "steps/s",
-                },
+                "sph_coupled",
+                "gpu",
+                n,
+                steps,
+                tim.total_ms,
+                [
+                    tim.lbvh_build_ms,
+                    tim.gravity_ms,
+                    tim.sph_density_ms,
+                    tim.sph_forces_ms,
+                    tim.sph_cool_ms,
+                ],
             );
         }
 

@@ -953,39 +953,85 @@ pub fn encode_ppm_p6(frame: &FrameBuffer) -> Vec<u8> {
     encode_ppm_p6_with_mode(frame, 0.0, ToneMapMode::AcesFilmic)
 }
 
+/// Regrades an [`HdrImage`] into the linear HDR pre-bloom space required by
+/// `mode`, returning `(regraded_opt, downstream_tonemap_mode)`.
+fn pregrade_hdr_for_mode(
+    img: &HdrImage,
+    mode: ToneMapMode,
+) -> (Option<HdrImage>, ToneMapMode) {
+    match mode {
+        ToneMapMode::GargantuaOrange => (
+            Some(regrade_hdr_gargantua_orange(img)),
+            ToneMapMode::AcesFilmic,
+        ),
+        ToneMapMode::JwstInfrared => (
+            Some(regrade_hdr_parallel(img, regrade_jwst_infrared_rgb)),
+            ToneMapMode::LuptonAsinh,
+        ),
+        ToneMapMode::MonochromeBw => (
+            Some(regrade_hdr_parallel(img, regrade_monochrome_bw_rgb)),
+            ToneMapMode::MonochromeBw,
+        ),
+        ToneMapMode::AcesFilmic | ToneMapMode::LuptonAsinh => (None, mode),
+    }
+}
+
+/// Encodes one output PPM row by combining `base_at(idx)` with optional
+/// bilinearly sampled pyramid bloom and applying `out_mode` tone-mapping.
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "inner row encoder shared by in-memory and streaming PPM writers"
+)]
+fn encode_bloom_row<F>(
+    y: usize,
+    w: usize,
+    wf: f64,
+    hf: f64,
+    bloom: Option<&BloomMap>,
+    bloom_strength: f64,
+    out_mode: ToneMapMode,
+    base_at: F,
+    dst_row: &mut [u8],
+) where
+    F: Fn(usize) -> [f64; 3],
+{
+    let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / hf;
+    let row_off = y * w;
+    for x in 0..w {
+        let base = base_at(row_off + x);
+        let combined = if let Some(b) = bloom {
+            let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5) / wf;
+            let glow = sample_bilinear(&b.rgb, b.width, b.height, u, v);
+            [
+                base[0] + bloom_strength * f64::from(glow[0]),
+                base[1] + bloom_strength * f64::from(glow[1]),
+                base[2] + bloom_strength * f64::from(glow[2]),
+            ]
+        } else {
+            base
+        };
+        let o = x * 3;
+        if let Some(px_dst) = dst_row.get_mut(o..o + 3) {
+            px_dst.copy_from_slice(&tonemap_rgb_u8_mode(combined, out_mode));
+        }
+    }
+}
+
 /// Encodes a [`FrameBuffer`] with optional 5-octave pyramid bloom and an
 /// explicit [`ToneMapMode`].
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    reason = "multi-threaded strip tone-mapping across all 5 display modes"
-)]
 pub fn encode_ppm_p6_with_mode(
     frame: &FrameBuffer,
     bloom_strength: f64,
     mode: ToneMapMode,
 ) -> Vec<u8> {
     let (hdr_opt, out_mode) = match mode {
-        ToneMapMode::GargantuaOrange => {
+        ToneMapMode::GargantuaOrange
+        | ToneMapMode::JwstInfrared
+        | ToneMapMode::MonochromeBw => {
             let raw = HdrImage::from_frame_buffer(frame);
-            (
-                Some(regrade_hdr_gargantua_orange(&raw)),
-                ToneMapMode::AcesFilmic,
-            )
-        }
-        ToneMapMode::JwstInfrared => {
-            let raw = HdrImage::from_frame_buffer(frame);
-            (
-                Some(regrade_hdr_parallel(&raw, regrade_jwst_infrared_rgb)),
-                ToneMapMode::LuptonAsinh,
-            )
-        }
-        ToneMapMode::MonochromeBw => {
-            let raw = HdrImage::from_frame_buffer(frame);
-            (
-                Some(regrade_hdr_parallel(&raw, regrade_monochrome_bw_rgb)),
-                ToneMapMode::MonochromeBw,
-            )
+            pregrade_hdr_for_mode(&raw, mode)
         }
         ToneMapMode::AcesFilmic | ToneMapMode::LuptonAsinh => (None, mode),
     };
@@ -1018,32 +1064,25 @@ pub fn encode_ppm_p6_with_mode(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16);
     let encode_row = |y: usize, dst_row: &mut [u8]| {
-        let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / hf;
-        let row_off = y * w;
-        for x in 0..w {
-            let base = hdr_opt.as_ref().map_or_else(
-                || frame.rgb.get(row_off + x).copied().unwrap_or([0.0; 3]),
-                |warm| {
-                    let p = warm.rgb_f32.get(row_off + x).copied().unwrap_or([0.0; 3]);
-                    [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
-                },
-            );
-            let combined = if let Some(b) = &bloom {
-                let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5) / wf;
-                let glow = sample_bilinear(&b.rgb, b.width, b.height, u, v);
-                [
-                    base[0] + bloom_strength * f64::from(glow[0]),
-                    base[1] + bloom_strength * f64::from(glow[1]),
-                    base[2] + bloom_strength * f64::from(glow[2]),
-                ]
-            } else {
-                base
-            };
-            let o = x * 3;
-            if let Some(px_dst) = dst_row.get_mut(o..o + 3) {
-                px_dst.copy_from_slice(&tonemap_rgb_u8_mode(combined, out_mode));
-            }
-        }
+        encode_bloom_row(
+            y,
+            w,
+            wf,
+            hf,
+            bloom.as_ref(),
+            bloom_strength,
+            out_mode,
+            |idx| {
+                hdr_opt.as_ref().map_or_else(
+                    || frame.rgb.get(idx).copied().unwrap_or([0.0; 3]),
+                    |warm| {
+                        let p = warm.rgb_f32.get(idx).copied().unwrap_or([0.0; 3]);
+                        [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
+                    },
+                )
+            },
+            dst_row,
+        );
     };
     let row_bytes = w.saturating_mul(3);
     if let Some(body) = out.get_mut(header.len()..) {
@@ -1857,38 +1896,9 @@ pub fn write_hdr_ppm_p6_streaming_mode(
     bloom_strength: f64,
     mode: ToneMapMode,
 ) -> io::Result<String> {
-    match mode {
-        ToneMapMode::GargantuaOrange => {
-            let warm = regrade_hdr_gargantua_orange(img);
-            write_hdr_ppm_p6_streaming_inner(
-                path,
-                &warm,
-                bloom_strength,
-                ToneMapMode::AcesFilmic,
-            )
-        }
-        ToneMapMode::JwstInfrared => {
-            let jwst = regrade_hdr_parallel(img, regrade_jwst_infrared_rgb);
-            write_hdr_ppm_p6_streaming_inner(
-                path,
-                &jwst,
-                bloom_strength,
-                ToneMapMode::LuptonAsinh,
-            )
-        }
-        ToneMapMode::MonochromeBw => {
-            let mono = regrade_hdr_parallel(img, regrade_monochrome_bw_rgb);
-            write_hdr_ppm_p6_streaming_inner(
-                path,
-                &mono,
-                bloom_strength,
-                ToneMapMode::MonochromeBw,
-            )
-        }
-        ToneMapMode::AcesFilmic | ToneMapMode::LuptonAsinh => {
-            write_hdr_ppm_p6_streaming_inner(path, img, bloom_strength, mode)
-        }
-    }
+    let (regraded, out_mode) = pregrade_hdr_for_mode(img, mode);
+    let src = regraded.as_ref().unwrap_or(img);
+    write_hdr_ppm_p6_streaming_inner(path, src, bloom_strength, out_mode)
 }
 
 /// Non-recursive streaming PPM writer after any pre-bloom linear regrade.
@@ -1923,27 +1933,20 @@ fn write_hdr_ppm_p6_streaming_inner(
     let strip_rows = 128_usize.min(h.max(1));
     let mut strip_buf = vec![0_u8; strip_rows.saturating_mul(row_bytes)];
     let encode_row = |y: usize, dst_row: &mut [u8]| {
-        let v = (f64::from(u32::try_from(y).unwrap_or(0)) + 0.5) / hf;
-        let row_off = y * w;
-        for x in 0..w {
-            let p = img.rgb_f32.get(row_off + x).copied().unwrap_or([0.0; 3]);
-            let combined = if let Some(b) = &bloom {
-                let u = (f64::from(u32::try_from(x).unwrap_or(0)) + 0.5) / wf;
-                let glow = sample_bilinear(&b.rgb, b.width, b.height, u, v);
-                [
-                    f64::from(p[0]) + bloom_strength * f64::from(glow[0]),
-                    f64::from(p[1]) + bloom_strength * f64::from(glow[1]),
-                    f64::from(p[2]) + bloom_strength * f64::from(glow[2]),
-                ]
-            } else {
+        encode_bloom_row(
+            y,
+            w,
+            wf,
+            hf,
+            bloom.as_ref(),
+            bloom_strength,
+            mode,
+            |idx| {
+                let p = img.rgb_f32.get(idx).copied().unwrap_or([0.0; 3]);
                 [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
-            };
-            let rgb = tonemap_rgb_u8_mode(combined, mode);
-            let o = x * 3;
-            if let Some(dst) = dst_row.get_mut(o..o + 3) {
-                dst.copy_from_slice(&rgb);
-            }
-        }
+            },
+            dst_row,
+        );
     };
     let mut y0 = 0_usize;
     while y0 < h && row_bytes > 0 {
@@ -2019,66 +2022,14 @@ pub fn write_hdr_downsampled_preview_ppm_mode(
     max_width: usize,
     mode: ToneMapMode,
 ) -> io::Result<(usize, usize, String)> {
-    let target = max_width.max(1);
-    let factor = img.width.div_ceil(target).max(1);
-    if factor <= 1 {
-        let sha = write_hdr_ppm_p6_streaming_mode(path, img, bloom_strength, mode)?;
-        return Ok((img.width, img.height, sha));
-    }
-    let pw = img.width.div_ceil(factor);
-    let ph = img.height.div_ceil(factor);
-    let mut small = HdrImage::zeros(pw, ph);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(16);
-    let downsample_row = |py: usize, dst_row: &mut [[f32; 3]]| {
-        let y0 = py * factor;
-        let y1 = (y0 + factor).min(img.height);
-        for (px, dst) in dst_row.iter_mut().enumerate() {
-            let x0 = px * factor;
-            let x1 = (x0 + factor).min(img.width);
-            let mut acc = [0.0_f64; 3];
-            let mut cnt = 0_u32;
-            for y in y0..y1 {
-                let row = y * img.width;
-                for x in x0..x1 {
-                    let s = img.rgb_f32.get(row + x).copied().unwrap_or([0.0; 3]);
-                    acc[0] += f64::from(s[0]);
-                    acc[1] += f64::from(s[1]);
-                    acc[2] += f64::from(s[2]);
-                    cnt = cnt.saturating_add(1);
-                }
-            }
-            let inv = if cnt > 0 { 1.0 / f64::from(cnt) } else { 1.0 };
-            *dst = [
-                f64_to_f32(acc[0] * inv),
-                f64_to_f32(acc[1] * inv),
-                f64_to_f32(acc[2] * inv),
-            ];
-        }
-    };
-    if ph >= 32 && threads > 1 && pw > 0 {
-        let rows_per = ph.div_ceil(threads).max(1);
-        std::thread::scope(|s| {
-            for (ci, chunk) in small.rgb_f32.chunks_mut(rows_per * pw).enumerate() {
-                let py_start = ci * rows_per;
-                s.spawn(move || {
-                    for (ry, dst_row) in chunk.chunks_mut(pw).enumerate() {
-                        let py = py_start + ry;
-                        if py < ph {
-                            downsample_row(py, dst_row);
-                        }
-                    }
-                });
-            }
-        });
-    } else if pw > 0 {
-        for (py, dst_row) in small.rgb_f32.chunks_mut(pw).enumerate() {
-            downsample_row(py, dst_row);
-        }
-    }
-    let sha = write_hdr_ppm_p6_streaming_mode(path, &small, bloom_strength, mode)?;
-    Ok((pw, ph, sha))
+    write_hdr_downsampled_preview_ppm_graded(
+        path,
+        img,
+        bloom_strength,
+        max_width,
+        mode,
+        None,
+    )
 }
 
 /// Encodes a 3-panel parity triptych (`CPU | GPU Emulated | 100x Residual`).

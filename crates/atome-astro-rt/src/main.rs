@@ -645,6 +645,18 @@ fn render_tile_with_backend(
     render_tile_cpu(cfg, medium, row_start, tile_height).map_err(rt_err)
 }
 
+struct TiledStillSpec<'a> {
+    label: &'a str,
+    out_filename: &'a str,
+    preview_filename: &'a str,
+    width: usize,
+    height: usize,
+    spp: u32,
+    seed: u64,
+    extra_summary: String,
+    dual_tonemap: bool,
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "CLI binary reports tiled IMAX progress, throughput, and SHA-256"
@@ -653,35 +665,35 @@ fn render_tile_with_backend(
     clippy::too_many_lines,
     reason = "sequential tile loop, resume checkpointing, streaming bloom, and manifest"
 )]
-fn run_tiled_still(
+fn run_tiled_still_pipeline<F>(
     opts: &CliOptions,
-    medium: &SchwarzschildDiskCorona,
-    mut gpu_ctx: Option<&mut GpuCtx>,
-    label: &str,
-    out_filename: &str,
-) -> Result<(), AstroCliError> {
-    let cfg = make_render_cfg(opts, opts.spp, 0);
-    let tile_h = opts
-        .tile_height
-        .unwrap_or(AUTO_TILE_HEIGHT)
-        .min(cfg.height)
-        .max(1);
-    let n_tiles = cfg.height.div_ceil(tile_h);
-    let has_gpu = gpu_ctx.is_some();
-    let mut img = HdrImage::zeros(cfg.width, cfg.height);
+    spec: &TiledStillSpec<'_>,
+    has_gpu: bool,
+    mut render_tile: F,
+) -> Result<(), AstroCliError>
+where
+    F: FnMut(usize, usize) -> Result<FrameBuffer, AstroCliError>,
+{
+    let label = spec.label;
+    let out_filename = spec.out_filename;
+    let w = spec.width;
+    let h = spec.height;
+    let spp = spec.spp;
+    let seed = spec.seed;
+    let tile_h = opts.tile_height.unwrap_or(AUTO_TILE_HEIGHT).min(h).max(1);
+    let n_tiles = h.div_ceil(tile_h);
+    let mut img = HdrImage::zeros(w, h);
     let t_total = Instant::now();
     let mut rendered_rows = 0_usize;
     let mut rendered_s = 0.0_f64;
 
     for t_idx in 0..n_tiles {
         let row_start = t_idx * tile_h;
-        let th = tile_h.min(cfg.height - row_start);
+        let th = tile_h.min(h - row_start);
         let row_end = row_start + th;
-        let px_start = row_start * cfg.width;
-        let px_end = row_end * cfg.width;
-        let hdr = encode_tile_header(
-            TILE_MAGIC, cfg.width, cfg.height, row_start, th, cfg.spp, cfg.seed,
-        );
+        let px_start = row_start * w;
+        let px_end = row_end * w;
+        let hdr = encode_tile_header(TILE_MAGIC, w, h, row_start, th, spp, seed);
         let ckpt_path = opts.out_dir.as_ref().map(|d| {
             d.join("tiles")
                 .join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"))
@@ -705,14 +717,7 @@ fn run_tiled_still(
         }
 
         let t0 = Instant::now();
-        let tile = render_tile_with_backend(
-            &cfg,
-            medium,
-            opts,
-            gpu_ctx.as_deref_mut(),
-            row_start,
-            th,
-        )?;
+        let tile = render_tile(row_start, th)?;
         let dt = t0.elapsed().as_secs_f64();
         if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
             for (d, &src) in dst.iter_mut().zip(&tile.rgb) {
@@ -724,15 +729,15 @@ fn run_tiled_still(
         }
         rendered_rows += th;
         rendered_s += dt;
-        let tile_rays = f64::from(u32::try_from(cfg.width).unwrap_or(1))
+        let tile_rays = f64::from(u32::try_from(w).unwrap_or(1))
             * f64::from(u32::try_from(th).unwrap_or(1))
-            * f64::from(cfg.spp);
+            * f64::from(spp);
         let mrays_s = if dt > 0.0 {
             (tile_rays / 1.0e6) / dt
         } else {
             0.0
         };
-        let rem_rows = cfg.height.saturating_sub(row_end);
+        let rem_rows = h.saturating_sub(row_end);
         let eta_s = if rendered_rows > 0 {
             (rendered_s / f64::from(u32::try_from(rendered_rows).unwrap_or(1)))
                 * f64::from(u32::try_from(rem_rows).unwrap_or(0))
@@ -749,9 +754,9 @@ fn run_tiled_still(
     }
 
     let elapsed_s = t_total.elapsed().as_secs_f64();
-    let total_rays = f64::from(u32::try_from(cfg.width).unwrap_or(1))
-        * f64::from(u32::try_from(cfg.height).unwrap_or(1))
-        * f64::from(cfg.spp);
+    let total_rays = f64::from(u32::try_from(w).unwrap_or(1))
+        * f64::from(u32::try_from(h).unwrap_or(1))
+        * f64::from(spp);
     let mrays_s = if elapsed_s > 0.0 {
         (total_rays / 1.0e6) / elapsed_s
     } else {
@@ -767,17 +772,22 @@ fn run_tiled_still(
         red_sum += f64::from(px[0]);
     }
     let red_bits = red_sum.to_bits();
+    let extra = &spec.extra_summary;
+    let tm = active_tonemap(opts);
 
     if let Some(dir) = &opts.out_dir {
-        let tm = active_tonemap(opts);
-        let full_path = dir.join(out_filename);
-        let sha = write_hdr_ppm_p6_streaming_mode(&full_path, &img, bloom_strength, tm)
-            .map_err(rt_err)?;
+        let sha = write_hdr_ppm_p6_streaming_mode(
+            &dir.join(out_filename),
+            &img,
+            bloom_strength,
+            tm,
+        )
+        .map_err(rt_err)?;
         println!(
-            "{label} dims={}x{} spp={} tile_h={tile_h} bloom={} \
+            "{label} dims={w}x{h} spp={spp} {extra}bloom={} \
              elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
              red_bits=0x{red_bits:016x} sha256={sha}",
-            cfg.width, cfg.height, cfg.spp, opts.bloom
+            opts.bloom
         );
         let mut entries = vec![ManifestEntry {
             filename: out_filename.into(),
@@ -786,14 +796,14 @@ fn run_tiled_still(
             } else {
                 label.to_ascii_lowercase()
             },
-            dims: (cfg.width, cfg.height),
-            spp: cfg.spp,
-            seed: cfg.seed,
+            dims: (w, h),
+            spp,
+            seed,
             ppm_sha256: sha,
             red_bits,
         }];
-        if cfg.width > 4096 {
-            let prev_name = "imax_preview_4k.ppm";
+        if w > 4096 {
+            let prev_name = spec.preview_filename;
             let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
                 &dir.join(prev_name),
                 &img,
@@ -807,22 +817,101 @@ fn run_tiled_still(
                 filename: prev_name.into(),
                 mode: format!("{}-preview", label.to_ascii_lowercase()),
                 dims: (pw, ph),
-                spp: cfg.spp,
-                seed: cfg.seed,
+                spp,
+                seed,
                 ppm_sha256: psha,
                 red_bits,
             });
         }
         write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
+        if spec.dual_tonemap {
+            let alt_tm = if tm == ToneMapMode::GargantuaOrange {
+                ToneMapMode::LuptonAsinh
+            } else {
+                ToneMapMode::GargantuaOrange
+            };
+            let alt_tag = if alt_tm == ToneMapMode::GargantuaOrange {
+                "orange"
+            } else {
+                "asinh"
+            };
+            let alt_name = out_filename.strip_suffix(".ppm").map_or_else(
+                || format!("{out_filename}_{alt_tag}.ppm"),
+                |stem| format!("{stem}_{alt_tag}.ppm"),
+            );
+            let alt_sha = write_hdr_ppm_p6_streaming_mode(
+                &dir.join(&alt_name),
+                &img,
+                bloom_strength,
+                alt_tm,
+            )
+            .map_err(rt_err)?;
+            println!("{label}_DUAL tm={alt_tag} file={alt_name} sha256={alt_sha}");
+            if w > 4096 {
+                let alt_prev = spec.preview_filename.strip_suffix(".ppm").map_or_else(
+                    || format!("{}_{alt_tag}.ppm", spec.preview_filename),
+                    |stem| format!("{stem}_{alt_tag}.ppm"),
+                );
+                let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
+                    &dir.join(&alt_prev),
+                    &img,
+                    bloom_strength,
+                    4096,
+                    alt_tm,
+                )
+                .map_err(rt_err)?;
+                println!(
+                    "{label}_DUAL_PREVIEW tm={alt_tag} dims={pw}x{ph} \
+                     file={alt_prev} sha256={psha}"
+                );
+            }
+        }
     } else {
         println!(
-            "{label} dims={}x{} spp={} tile_h={tile_h} bloom={} \
+            "{label} dims={w}x{h} spp={spp} {extra}bloom={} \
              elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
              red_bits=0x{red_bits:016x}",
-            cfg.width, cfg.height, cfg.spp, opts.bloom
+            opts.bloom
         );
     }
     Ok(())
+}
+
+fn run_tiled_still(
+    opts: &CliOptions,
+    medium: &SchwarzschildDiskCorona,
+    mut gpu_ctx: Option<&mut GpuCtx>,
+    label: &str,
+    out_filename: &str,
+) -> Result<(), AstroCliError> {
+    let cfg = make_render_cfg(opts, opts.spp, 0);
+    let tile_h = opts
+        .tile_height
+        .unwrap_or(AUTO_TILE_HEIGHT)
+        .min(cfg.height)
+        .max(1);
+    let has_gpu = gpu_ctx.is_some();
+    let spec = TiledStillSpec {
+        label,
+        out_filename,
+        preview_filename: "imax_preview_4k.ppm",
+        width: cfg.width,
+        height: cfg.height,
+        spp: cfg.spp,
+        seed: cfg.seed,
+        extra_summary: format!("tile_h={tile_h} "),
+        dual_tonemap: false,
+    };
+    run_tiled_still_pipeline(opts, &spec, has_gpu, |row_start, th| {
+        render_tile_with_backend(
+            &cfg,
+            medium,
+            opts,
+            gpu_ctx.as_deref_mut(),
+            row_start,
+            th,
+        )
+    })
 }
 
 fn active_tonemap(opts: &CliOptions) -> ToneMapMode {
@@ -904,58 +993,78 @@ fn make_render_cfg(opts: &CliOptions, spp: u32, frame_index: u64) -> RenderConfi
     clippy::print_stdout,
     reason = "CLI binary prints deterministic parity report to stdout"
 )]
-fn run_parity(
+struct ParitySpec<'a> {
+    prefix: &'a str,
+    file_prefix: &'a str,
+    mode_prefix: &'a str,
+    gpu_gate_msg: &'a str,
+    cpu_gate_msg: &'a str,
+    extra_field: String,
+    width: usize,
+    height: usize,
+    spp: u32,
+    seed: u64,
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI binary prints deterministic parity report to stdout"
+)]
+fn run_parity_pipeline<Fc, Fg>(
     opts: &CliOptions,
-    medium: &SchwarzschildDiskCorona,
-    gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), AstroCliError> {
-    let cfg = make_render_cfg(opts, opts.spp, 0);
+    spec: &ParitySpec<'_>,
+    has_gpu: bool,
+    render_cpu: Fc,
+    render_gpu: Fg,
+) -> Result<(), AstroCliError>
+where
+    Fc: FnOnce() -> Result<FrameBuffer, AstroCliError>,
+    Fg: FnOnce() -> Result<FrameBuffer, AstroCliError>,
+{
     let t_cpu = Instant::now();
-    let cpu = render_frame_cpu(&cfg, medium).map_err(rt_err)?;
+    let cpu = render_cpu()?;
     let cpu_s = t_cpu.elapsed().as_secs_f64();
 
-    let has_gpu = gpu_ctx.is_some();
     let t_gpu = Instant::now();
-    let gpu = match gpu_ctx {
-        Some(ctx) => render_with_backend(&cfg, medium, opts, Some(ctx))?,
-        None => render_frame_cuda_emulated(&cfg, medium).map_err(rt_err)?,
-    };
+    let gpu = render_gpu()?;
     let gpu_s = t_gpu.elapsed().as_secs_f64();
 
     let report = compare_frames_ulp(&cpu, &gpu).map_err(rt_err)?;
     if has_gpu {
         if !report.max_abs_diff.is_finite() || report.max_abs_diff > 1.0e-9 {
             return Err(AstroCliError::GateFailed(format!(
-                "live GPU parity exceeded 1e-9: max_ulp={} max_abs_diff={:.3e}",
-                report.max_ulp_diff, report.max_abs_diff
+                "{}: max_ulp={} max_abs_diff={:.3e}",
+                spec.gpu_gate_msg, report.max_ulp_diff, report.max_abs_diff
             )));
         }
     } else if report.max_ulp_diff != 0 || report.mismatched_channels != 0 {
         return Err(AstroCliError::GateFailed(format!(
-            "parity failed: max_ulp={} mismatched={}",
-            report.max_ulp_diff, report.mismatched_channels
+            "{}: max_ulp={} mismatched={}",
+            spec.cpu_gate_msg, report.max_ulp_diff, report.mismatched_channels
         )));
     }
 
+    let pfx = spec.prefix;
     let cpu_ppm = encode_ppm_p6(&cpu);
     let cpu_sha = sha256_hex(&cpu_ppm);
     let gpu_ppm = encode_ppm_p6(&gpu);
     let gpu_sha = sha256_hex(&gpu_ppm);
     let red_bits = cpu.red_channel_sum.to_bits();
     let gpu_red_bits = gpu.red_channel_sum.to_bits();
-    println!("ASTRO_CPU_PPM_SHA256={cpu_sha}");
-    println!("ASTRO_CPU_RED_BITS=0x{red_bits:016x}");
+    println!("{pfx}_CPU_PPM_SHA256={cpu_sha}");
+    println!("{pfx}_CPU_RED_BITS=0x{red_bits:016x}");
     if has_gpu {
-        println!("ASTRO_GPU_PPM_SHA256={gpu_sha}");
-        println!("ASTRO_GPU_RED_BITS=0x{gpu_red_bits:016x}");
+        println!("{pfx}_GPU_PPM_SHA256={gpu_sha}");
+        println!("{pfx}_GPU_RED_BITS=0x{gpu_red_bits:016x}");
         let speedup = if gpu_s > 0.0 { cpu_s / gpu_s } else { 0.0 };
-        println!("ASTRO_SPEEDUP cpu_s={cpu_s:.4} gpu_s={gpu_s:.4} speedup={speedup:.2}x");
+        println!("{pfx}_SPEEDUP cpu_s={cpu_s:.4} gpu_s={gpu_s:.4} speedup={speedup:.2}x");
     }
     println!(
-        "ASTRO_PARITY_ULP={} max_abs_diff={:.3e} real={} virtual={} \
+        "{pfx}_PARITY_ULP={} max_abs_diff={:.3e} {}real={} virtual={} \
          boundary={} horizon={}",
         report.max_ulp_diff,
         report.max_abs_diff,
+        spec.extra_field,
         cpu.real_collisions,
         cpu.virtual_collisions,
         cpu.boundary_events,
@@ -963,48 +1072,84 @@ fn run_parity(
     );
 
     if let Some(dir) = &opts.out_dir {
+        let fp = spec.file_prefix;
+        let mp = spec.mode_prefix;
+        let cpu_name = format!("{fp}_cpu.ppm");
+        let gpu_name = format!("{fp}_gpu.ppm");
+        let tri_name = format!("{fp}_triptych.ppm");
         let triptych = encode_parity_triptych_ppm(&cpu, &gpu);
         let tri_sha = sha256_hex(&triptych);
-        write_ppm_file(&dir.join("parity_cpu.ppm"), &cpu_ppm).map_err(rt_err)?;
+        write_ppm_file(&dir.join(&cpu_name), &cpu_ppm).map_err(rt_err)?;
         let mut entries = vec![
             ManifestEntry {
-                filename: "parity_cpu.ppm".into(),
-                mode: "parity".into(),
-                dims: (cfg.width, cfg.height),
-                spp: cfg.spp,
-                seed: cfg.seed,
+                filename: cpu_name,
+                mode: mp.into(),
+                dims: (spec.width, spec.height),
+                spp: spec.spp,
+                seed: spec.seed,
                 ppm_sha256: cpu_sha,
                 red_bits,
             },
             ManifestEntry {
-                filename: "parity_triptych.ppm".into(),
-                mode: "parity-triptych".into(),
-                dims: (cfg.width * 3, cfg.height),
-                spp: cfg.spp,
-                seed: cfg.seed,
+                filename: tri_name.clone(),
+                mode: format!("{mp}-triptych"),
+                dims: (spec.width * 3, spec.height),
+                spp: spec.spp,
+                seed: spec.seed,
                 ppm_sha256: tri_sha,
                 red_bits,
             },
         ];
         if has_gpu {
-            write_ppm_file(&dir.join("parity_gpu.ppm"), &gpu_ppm).map_err(rt_err)?;
+            write_ppm_file(&dir.join(&gpu_name), &gpu_ppm).map_err(rt_err)?;
             entries.insert(
                 1,
                 ManifestEntry {
-                    filename: "parity_gpu.ppm".into(),
-                    mode: "parity-gpu".into(),
-                    dims: (cfg.width, cfg.height),
-                    spp: cfg.spp,
-                    seed: cfg.seed,
+                    filename: gpu_name,
+                    mode: format!("{mp}-gpu"),
+                    dims: (spec.width, spec.height),
+                    spp: spec.spp,
+                    seed: spec.seed,
                     ppm_sha256: gpu_sha,
                     red_bits: gpu_red_bits,
                 },
             );
         }
-        write_ppm_file(&dir.join("parity_triptych.ppm"), &triptych).map_err(rt_err)?;
+        write_ppm_file(&dir.join(&tri_name), &triptych).map_err(rt_err)?;
         write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
+}
+
+fn run_parity(
+    opts: &CliOptions,
+    medium: &SchwarzschildDiskCorona,
+    gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), AstroCliError> {
+    let cfg = make_render_cfg(opts, opts.spp, 0);
+    let has_gpu = gpu_ctx.is_some();
+    let spec = ParitySpec {
+        prefix: "ASTRO",
+        file_prefix: "parity",
+        mode_prefix: "parity",
+        gpu_gate_msg: "live GPU parity exceeded 1e-9",
+        cpu_gate_msg: "parity failed",
+        extra_field: String::new(),
+        width: cfg.width,
+        height: cfg.height,
+        spp: cfg.spp,
+        seed: cfg.seed,
+    };
+    run_parity_pipeline(
+        opts,
+        &spec,
+        has_gpu,
+        || render_frame_cpu(&cfg, medium).map_err(rt_err),
+        || match gpu_ctx {
+            Some(ctx) => render_with_backend(&cfg, medium, opts, Some(ctx)),
+            None => render_frame_cuda_emulated(&cfg, medium).map_err(rt_err),
+        },
+    )
 }
 
 #[allow(
@@ -1082,19 +1227,29 @@ fn valid_existing_ppm(path: &std::path::Path, w: usize, h: usize) -> Option<Stri
     }
 }
 
+struct OrbitSpec<'a> {
+    label: &'a str,
+    file_prefix: &'a str,
+    mode_prefix: &'a str,
+    base_azimuth: f64,
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "CLI binary reports rendered frame digests and ETA to stdout"
 )]
-fn run_orbit(
+fn run_orbit_sequence<F>(
     opts: &CliOptions,
-    medium: &SchwarzschildDiskCorona,
-    mut gpu_ctx: Option<&mut GpuCtx>,
-) -> Result<(), AstroCliError> {
+    spec: &OrbitSpec<'_>,
+    has_gpu: bool,
+    mut render_frame: F,
+) -> Result<(), AstroCliError>
+where
+    F: FnMut(u32, f64, f64) -> Result<FrameBuffer, AstroCliError>,
+{
     if opts.frames == 0 {
         return Err(AstroCliError::Usage("--frames must be at least 1".into()));
     }
-    let has_gpu = gpu_ctx.is_some();
     let total_f = f64::from(opts.frames);
     let rays_per_frame = f64::from(u32::try_from(opts.width).unwrap_or(1))
         * f64::from(u32::try_from(opts.height).unwrap_or(1))
@@ -1105,9 +1260,9 @@ fn run_orbit(
 
     for f in 0..opts.frames {
         let phase = TAU * (f64::from(f) / total_f);
-        let angle = 0.35 + phase;
+        let angle = spec.base_azimuth + phase;
         let elev = opts.cam_el + 0.045 * phase.sin();
-        let filename = format!("orbit_{f:04}.ppm");
+        let filename = format!("{}_{f:04}.ppm", spec.file_prefix);
 
         if opts.resume
             && let Some(dir) = &opts.out_dir
@@ -1115,15 +1270,15 @@ fn run_orbit(
                 valid_existing_ppm(&dir.join(&filename), opts.width, opts.height)
         {
             println!(
-                "ORBIT frame={f:04}/{} SKIP(resume) sha256={sha}",
-                opts.frames
+                "{} frame={f:04}/{} SKIP(resume) sha256={sha}",
+                spec.label, opts.frames
             );
             entries.push(ManifestEntry {
                 filename,
                 mode: if has_gpu {
-                    "orbit-gpu-resumed".into()
+                    format!("{}-gpu-resumed", spec.mode_prefix)
                 } else {
-                    "orbit-resumed".into()
+                    format!("{}-resumed", spec.mode_prefix)
                 },
                 dims: (opts.width, opts.height),
                 spp: opts.spp,
@@ -1134,11 +1289,8 @@ fn run_orbit(
             continue;
         }
 
-        let mut cfg = make_render_cfg(opts, opts.spp, u64::from(f));
-        cfg.camera_azimuth = angle;
-        cfg.camera_elevation = elev;
         let t0 = Instant::now();
-        let frame = render_with_backend(&cfg, medium, opts, gpu_ctx.as_deref_mut())?;
+        let frame = render_frame(f, angle, elev)?;
         let dt = t0.elapsed().as_secs_f64();
         rendered_count = rendered_count.saturating_add(1);
         rendered_secs += dt;
@@ -1155,10 +1307,10 @@ fn run_orbit(
         let sha = sha256_hex(&ppm);
         let red_bits = frame.red_channel_sum.to_bits();
         println!(
-            "ORBIT frame={f:04}/{} az={angle:.4} el={elev:.4} dt={dt:.2}s \
+            "{} frame={f:04}/{} az={angle:.4} el={elev:.4} dt={dt:.2}s \
              mrays_s={mrays_s:.2} eta={eta_s:.0}s red_bits=0x{red_bits:016x} \
              sha256={sha}",
-            opts.frames
+            spec.label, opts.frames
         );
         if let Some(dir) = &opts.out_dir {
             write_ppm_file(&dir.join(&filename), &ppm).map_err(rt_err)?;
@@ -1166,13 +1318,13 @@ fn run_orbit(
         entries.push(ManifestEntry {
             filename,
             mode: if has_gpu {
-                "orbit-gpu".into()
+                format!("{}-gpu", spec.mode_prefix)
             } else {
-                "orbit".into()
+                spec.mode_prefix.into()
             },
-            dims: (cfg.width, cfg.height),
-            spp: cfg.spp,
-            seed: cfg.seed,
+            dims: (frame.width, frame.height),
+            spp: opts.spp,
+            seed: opts.seed,
             ppm_sha256: sha,
             red_bits,
         });
@@ -1187,6 +1339,26 @@ fn run_orbit(
         write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
     }
     Ok(())
+}
+
+fn run_orbit(
+    opts: &CliOptions,
+    medium: &SchwarzschildDiskCorona,
+    mut gpu_ctx: Option<&mut GpuCtx>,
+) -> Result<(), AstroCliError> {
+    let has_gpu = gpu_ctx.is_some();
+    let spec = OrbitSpec {
+        label: "ORBIT",
+        file_prefix: "orbit",
+        mode_prefix: "orbit",
+        base_azimuth: 0.35,
+    };
+    run_orbit_sequence(opts, &spec, has_gpu, |f, angle, elev| {
+        let mut cfg = make_render_cfg(opts, opts.spp, u64::from(f));
+        cfg.camera_azimuth = angle;
+        cfg.camera_elevation = elev;
+        render_with_backend(&cfg, medium, opts, gpu_ctx.as_deref_mut())
+    })
 }
 
 #[allow(
@@ -1326,14 +1498,6 @@ fn render_kerr_tile_with_backend(
     render_kerr_tile_cpu(cfg, medium, row_start, tile_height).map_err(rt_err)
 }
 
-#[allow(
-    clippy::print_stdout,
-    reason = "CLI binary prints deterministic Kerr parity report to stdout"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Kerr parity mirrors Schwarzschild run_parity with triptych and manifest"
-)]
 fn run_kerr_parity(
     opts: &CliOptions,
     gpu_ctx: Option<&mut GpuCtx>,
@@ -1345,226 +1509,65 @@ fn run_kerr_parity(
         opts.max_steps
     };
     let cfg = make_kerr_cfg(opts, max_steps);
-    let t_cpu = Instant::now();
-    let cpu = render_kerr_frame_cpu(&cfg, &medium).map_err(rt_err)?;
-    let cpu_s = t_cpu.elapsed().as_secs_f64();
-
     let has_gpu = gpu_ctx.is_some();
-    let t_gpu = Instant::now();
-    let gpu = match gpu_ctx {
-        Some(ctx) => {
-            render_kerr_tile_with_backend(&cfg, &medium, opts, Some(ctx), 0, cfg.height)?
-        }
-        None => render_kerr_frame_cuda_emulated(&cfg, &medium).map_err(rt_err)?,
+    let spec = ParitySpec {
+        prefix: "KERR",
+        file_prefix: "kerr_parity",
+        mode_prefix: "kerr-parity",
+        gpu_gate_msg: "Kerr live GPU parity failed",
+        cpu_gate_msg: "Kerr parity failed",
+        extra_field: format!("spin={:.3} ", medium.spin),
+        width: cfg.width,
+        height: cfg.height,
+        spp: cfg.spp,
+        seed: cfg.seed,
     };
-    let gpu_s = t_gpu.elapsed().as_secs_f64();
-
-    let report = compare_frames_ulp(&cpu, &gpu).map_err(rt_err)?;
-    if has_gpu {
-        if !report.max_abs_diff.is_finite() || report.max_abs_diff > 1.0e-9 {
-            return Err(AstroCliError::GateFailed(format!(
-                "Kerr live GPU parity failed: max_ulp={} max_abs_diff={:.3e}",
-                report.max_ulp_diff, report.max_abs_diff
-            )));
-        }
-    } else if report.max_ulp_diff != 0 || report.mismatched_channels != 0 {
-        return Err(AstroCliError::GateFailed(format!(
-            "Kerr parity failed: max_ulp={} mismatched={}",
-            report.max_ulp_diff, report.mismatched_channels
-        )));
-    }
-
-    let cpu_ppm = encode_ppm_p6(&cpu);
-    let cpu_sha = sha256_hex(&cpu_ppm);
-    let gpu_ppm = encode_ppm_p6(&gpu);
-    let gpu_sha = sha256_hex(&gpu_ppm);
-    let red_bits = cpu.red_channel_sum.to_bits();
-    let gpu_red_bits = gpu.red_channel_sum.to_bits();
-    println!("KERR_CPU_PPM_SHA256={cpu_sha}");
-    println!("KERR_CPU_RED_BITS=0x{red_bits:016x}");
-    if has_gpu {
-        println!("KERR_GPU_PPM_SHA256={gpu_sha}");
-        println!("KERR_GPU_RED_BITS=0x{gpu_red_bits:016x}");
-        let speedup = if gpu_s > 0.0 { cpu_s / gpu_s } else { 0.0 };
-        println!("KERR_SPEEDUP cpu_s={cpu_s:.4} gpu_s={gpu_s:.4} speedup={speedup:.2}x");
-    }
-    println!(
-        "KERR_PARITY_ULP={} max_abs_diff={:.3e} spin={:.3} real={} virtual={} \
-         boundary={} horizon={}",
-        report.max_ulp_diff,
-        report.max_abs_diff,
-        medium.spin,
-        cpu.real_collisions,
-        cpu.virtual_collisions,
-        cpu.boundary_events,
-        cpu.horizon_absorptions
-    );
-
-    if let Some(dir) = &opts.out_dir {
-        let triptych = encode_parity_triptych_ppm(&cpu, &gpu);
-        let tri_sha = sha256_hex(&triptych);
-        write_ppm_file(&dir.join("kerr_parity_cpu.ppm"), &cpu_ppm).map_err(rt_err)?;
-        let mut entries = vec![
-            ManifestEntry {
-                filename: "kerr_parity_cpu.ppm".into(),
-                mode: "kerr-parity".into(),
-                dims: (cfg.width, cfg.height),
-                spp: cfg.spp,
-                seed: cfg.seed,
-                ppm_sha256: cpu_sha,
-                red_bits,
-            },
-            ManifestEntry {
-                filename: "kerr_parity_triptych.ppm".into(),
-                mode: "kerr-parity-triptych".into(),
-                dims: (cfg.width * 3, cfg.height),
-                spp: cfg.spp,
-                seed: cfg.seed,
-                ppm_sha256: tri_sha,
-                red_bits,
-            },
-        ];
-        if has_gpu {
-            write_ppm_file(&dir.join("kerr_parity_gpu.ppm"), &gpu_ppm).map_err(rt_err)?;
-            entries.insert(
-                1,
-                ManifestEntry {
-                    filename: "kerr_parity_gpu.ppm".into(),
-                    mode: "kerr-parity-gpu".into(),
-                    dims: (cfg.width, cfg.height),
-                    spp: cfg.spp,
-                    seed: cfg.seed,
-                    ppm_sha256: gpu_sha,
-                    red_bits: gpu_red_bits,
-                },
-            );
-        }
-        write_ppm_file(&dir.join("kerr_parity_triptych.ppm"), &triptych)
-            .map_err(rt_err)?;
-        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
-    }
-    Ok(())
+    run_parity_pipeline(
+        opts,
+        &spec,
+        has_gpu,
+        || render_kerr_frame_cpu(&cfg, &medium).map_err(rt_err),
+        || match gpu_ctx {
+            Some(ctx) => render_kerr_tile_with_backend(
+                &cfg,
+                &medium,
+                opts,
+                Some(ctx),
+                0,
+                cfg.height,
+            ),
+            None => render_kerr_frame_cuda_emulated(&cfg, &medium).map_err(rt_err),
+        },
+    )
 }
 
-#[allow(
-    clippy::print_stdout,
-    reason = "CLI binary reports rendered Kerr orbit digests and ETA to stdout"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Kerr orbit mirrors Schwarzschild run_orbit with resume and telemetry"
-)]
 fn run_kerr_orbit(
     opts: &CliOptions,
     mut gpu_ctx: Option<&mut GpuCtx>,
 ) -> Result<(), AstroCliError> {
-    if opts.frames == 0 {
-        return Err(AstroCliError::Usage("--frames must be at least 1".into()));
-    }
     let medium = make_kerr_medium(opts)?;
     let max_steps = opts.max_steps.max(1536);
     let has_gpu = gpu_ctx.is_some();
-    let total_f = f64::from(opts.frames);
-    let rays_per_frame = f64::from(u32::try_from(opts.width).unwrap_or(1))
-        * f64::from(u32::try_from(opts.height).unwrap_or(1))
-        * f64::from(opts.spp);
-    let mut entries = Vec::with_capacity(usize::try_from(opts.frames).unwrap_or(1));
-    let mut rendered_count = 0_u32;
-    let mut rendered_secs = 0.0_f64;
-
-    for f in 0..opts.frames {
-        let phase = TAU * (f64::from(f) / total_f);
-        let base = KerrRenderConfig::default();
-        let angle = base.camera_azimuth + phase;
-        let elev = opts.cam_el + 0.045 * phase.sin();
-        let filename = format!("kerr_orbit_{f:04}.ppm");
-
-        if opts.resume
-            && let Some(dir) = &opts.out_dir
-            && let Some(sha) =
-                valid_existing_ppm(&dir.join(&filename), opts.width, opts.height)
-        {
-            println!(
-                "KERR_ORBIT frame={f:04}/{} SKIP(resume) sha256={sha}",
-                opts.frames
-            );
-            entries.push(ManifestEntry {
-                filename,
-                mode: if has_gpu {
-                    "kerr-orbit-gpu-resumed".into()
-                } else {
-                    "kerr-orbit-resumed".into()
-                },
-                dims: (opts.width, opts.height),
-                spp: opts.spp,
-                seed: opts.seed,
-                ppm_sha256: sha,
-                red_bits: 0,
-            });
-            continue;
-        }
-
+    let spec = OrbitSpec {
+        label: "KERR_ORBIT",
+        file_prefix: "kerr_orbit",
+        mode_prefix: "kerr-orbit",
+        base_azimuth: KerrRenderConfig::default().camera_azimuth,
+    };
+    run_orbit_sequence(opts, &spec, has_gpu, |f, angle, elev| {
         let mut cfg = make_kerr_cfg(opts, max_steps);
         cfg.frame_index = u64::from(f);
         cfg.camera_azimuth = angle;
         cfg.camera_elevation = elev;
-        let t0 = Instant::now();
-        let frame = render_kerr_tile_with_backend(
+        render_kerr_tile_with_backend(
             &cfg,
             &medium,
             opts,
             gpu_ctx.as_deref_mut(),
             0,
             cfg.height,
-        )?;
-        let dt = t0.elapsed().as_secs_f64();
-        rendered_count = rendered_count.saturating_add(1);
-        rendered_secs += dt;
-        let mrays_s = if dt > 0.0 {
-            (rays_per_frame / 1.0e6) / dt
-        } else {
-            0.0
-        };
-        let avg_dt = rendered_secs / f64::from(rendered_count);
-        let rem = opts.frames.saturating_sub(f + 1);
-        let eta_s = avg_dt * f64::from(rem);
-
-        let ppm = encode_display_ppm(&frame, opts.bloom, active_tonemap(opts));
-        let sha = sha256_hex(&ppm);
-        let red_bits = frame.red_channel_sum.to_bits();
-        println!(
-            "KERR_ORBIT frame={f:04}/{} az={angle:.4} el={elev:.4} dt={dt:.2}s \
-             mrays_s={mrays_s:.2} eta={eta_s:.0}s red_bits=0x{red_bits:016x} \
-             sha256={sha}",
-            opts.frames
-        );
-        if let Some(dir) = &opts.out_dir {
-            write_ppm_file(&dir.join(&filename), &ppm).map_err(rt_err)?;
-        }
-        entries.push(ManifestEntry {
-            filename,
-            mode: if has_gpu {
-                "kerr-orbit-gpu".into()
-            } else {
-                "kerr-orbit".into()
-            },
-            dims: (cfg.width, cfg.height),
-            spp: cfg.spp,
-            seed: cfg.seed,
-            ppm_sha256: sha,
-            red_bits,
-        });
-        if let Some(dir) = &opts.out_dir
-            && (f + 1) % 10 == 0
-        {
-            write_results_manifest(&dir.join("manifest.txt"), &entries)
-                .map_err(rt_err)?;
-        }
-    }
-    if let Some(dir) = &opts.out_dir {
-        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
-    }
-    Ok(())
+        )
+    })
 }
 
 #[allow(
@@ -1846,14 +1849,6 @@ fn run_kerr_convergence(
     Ok(())
 }
 
-#[allow(
-    clippy::print_stdout,
-    reason = "CLI binary reports Kerr render progress and SHA-256 to stdout"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "resumable tiled Kerr still runner mirrors run_tiled_still"
-)]
 fn run_kerr_still(
     opts: &CliOptions,
     mut gpu_ctx: Option<&mut GpuCtx>,
@@ -1863,210 +1858,28 @@ fn run_kerr_still(
     let medium = make_kerr_medium(opts)?;
     let max_steps = opts.max_steps.max(1536);
     let cfg = make_kerr_cfg(opts, max_steps);
-    let tile_h = opts
-        .tile_height
-        .unwrap_or(AUTO_TILE_HEIGHT)
-        .min(cfg.height)
-        .max(1);
-    let n_tiles = cfg.height.div_ceil(tile_h);
     let has_gpu = gpu_ctx.is_some();
-    let mut img = HdrImage::zeros(cfg.width, cfg.height);
-    let t_total = Instant::now();
-    let mut rendered_rows = 0_usize;
-    let mut rendered_s = 0.0_f64;
-
-    for t_idx in 0..n_tiles {
-        let row_start = t_idx * tile_h;
-        let th = tile_h.min(cfg.height - row_start);
-        let row_end = row_start + th;
-        let px_start = row_start * cfg.width;
-        let px_end = row_end * cfg.width;
-        let hdr = encode_tile_header(
-            TILE_MAGIC, cfg.width, cfg.height, row_start, th, cfg.spp, cfg.seed,
-        );
-        let ckpt_path = opts.out_dir.as_ref().map(|d| {
-            d.join("tiles")
-                .join(format!("tile_{t_idx:04}_y{row_start:05}_h{th:04}.hdrf32"))
-        });
-
-        let mut loaded = false;
-        if opts.resume
-            && let Some(p) = &ckpt_path
-            && let Some(dst) = img.rgb_f32.get_mut(px_start..px_end)
-            && load_tile_checkpoint(p, &hdr, dst)
-        {
-            println!(
-                "{label} tile={:02}/{n_tiles:02} rows={row_start}..{row_end} \
-                 SKIP(resume)",
-                t_idx + 1
-            );
-            loaded = true;
-        }
-        if loaded {
-            continue;
-        }
-
-        let t0 = Instant::now();
-        let tile = render_kerr_tile_with_backend(
+    let spec = TiledStillSpec {
+        label,
+        out_filename: out_name,
+        preview_filename: "kerr_imax_preview_4k.ppm",
+        width: cfg.width,
+        height: cfg.height,
+        spp: cfg.spp,
+        seed: cfg.seed,
+        extra_summary: format!("spin={:.3} t_peak={:.0}K ", medium.spin, medium.t_peak_k),
+        dual_tonemap: opts.dual_tonemap,
+    };
+    run_tiled_still_pipeline(opts, &spec, has_gpu, |row_start, th| {
+        render_kerr_tile_with_backend(
             &cfg,
             &medium,
             opts,
             gpu_ctx.as_deref_mut(),
             row_start,
             th,
-        )?;
-        let dt = t0.elapsed().as_secs_f64();
-        if let Some(dst) = img.rgb_f32.get_mut(px_start..px_end) {
-            for (d, &src) in dst.iter_mut().zip(&tile.rgb) {
-                *d = [f64_to_f32(src[0]), f64_to_f32(src[1]), f64_to_f32(src[2])];
-            }
-            if let Some(p) = &ckpt_path {
-                save_tile_checkpoint(p, &hdr, dst)?;
-            }
-        }
-        rendered_rows += th;
-        rendered_s += dt;
-        let tile_rays = f64::from(u32::try_from(cfg.width).unwrap_or(1))
-            * f64::from(u32::try_from(th).unwrap_or(1))
-            * f64::from(cfg.spp);
-        let mrays_s = if dt > 0.0 {
-            (tile_rays / 1.0e6) / dt
-        } else {
-            0.0
-        };
-        let rem_rows = cfg.height.saturating_sub(row_end);
-        let eta_s = if rendered_rows > 0 {
-            (rendered_s / f64::from(u32::try_from(rendered_rows).unwrap_or(1)))
-                * f64::from(u32::try_from(rem_rows).unwrap_or(0))
-        } else {
-            0.0
-        };
-        println!(
-            "{label} tile={:02}/{n_tiles:02} rows={row_start}..{row_end} \
-             dt={dt:.2}s mrays_s={mrays_s:.2} eta={eta_s:.0}s",
-            t_idx + 1
-        );
-        // Best-effort stdout flush so interactive progress lines appear promptly.
-        let _ = io::stdout().flush();
-    }
-
-    let elapsed_s = t_total.elapsed().as_secs_f64();
-    let total_rays = f64::from(u32::try_from(cfg.width).unwrap_or(1))
-        * f64::from(u32::try_from(cfg.height).unwrap_or(1))
-        * f64::from(cfg.spp);
-    let mrays_s = if elapsed_s > 0.0 {
-        (total_rays / 1.0e6) / elapsed_s
-    } else {
-        0.0
-    };
-    let mut red_sum = 0.0_f64;
-    for px in &img.rgb_f32 {
-        red_sum += f64::from(px[0]);
-    }
-    let red_bits = red_sum.to_bits();
-    let bloom_strength = if opts.bloom {
-        DEFAULT_BLOOM_STRENGTH
-    } else {
-        0.0
-    };
-    let tm = active_tonemap(opts);
-    if let Some(dir) = &opts.out_dir {
-        let sha = write_hdr_ppm_p6_streaming_mode(
-            &dir.join(out_name),
-            &img,
-            bloom_strength,
-            tm,
         )
-        .map_err(rt_err)?;
-        println!(
-            "{label} dims={}x{} spp={} spin={:.3} t_peak={:.0}K bloom={} \
-             elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
-             red_bits=0x{red_bits:016x} sha256={sha}",
-            cfg.width, cfg.height, cfg.spp, medium.spin, medium.t_peak_k, opts.bloom
-        );
-        let mut entries = vec![ManifestEntry {
-            filename: out_name.into(),
-            mode: if has_gpu {
-                format!("{}-gpu", label.to_ascii_lowercase())
-            } else {
-                label.to_ascii_lowercase()
-            },
-            dims: (cfg.width, cfg.height),
-            spp: cfg.spp,
-            seed: cfg.seed,
-            ppm_sha256: sha,
-            red_bits,
-        }];
-        if cfg.width > 4096 {
-            let prev_name = "kerr_imax_preview_4k.ppm";
-            let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
-                &dir.join(prev_name),
-                &img,
-                bloom_strength,
-                4096,
-                tm,
-            )
-            .map_err(rt_err)?;
-            println!("{label}_PREVIEW dims={pw}x{ph} sha256={psha}");
-            entries.push(ManifestEntry {
-                filename: prev_name.into(),
-                mode: format!("{}-preview", label.to_ascii_lowercase()),
-                dims: (pw, ph),
-                spp: cfg.spp,
-                seed: cfg.seed,
-                ppm_sha256: psha,
-                red_bits,
-            });
-        }
-        write_results_manifest(&dir.join("manifest.txt"), &entries).map_err(rt_err)?;
-        if opts.dual_tonemap {
-            let alt_tm = if tm == ToneMapMode::GargantuaOrange {
-                ToneMapMode::LuptonAsinh
-            } else {
-                ToneMapMode::GargantuaOrange
-            };
-            let alt_tag = if alt_tm == ToneMapMode::GargantuaOrange {
-                "orange"
-            } else {
-                "asinh"
-            };
-            let alt_name = out_name.strip_suffix(".ppm").map_or_else(
-                || format!("{out_name}_{alt_tag}.ppm"),
-                |stem| format!("{stem}_{alt_tag}.ppm"),
-            );
-            let alt_sha = write_hdr_ppm_p6_streaming_mode(
-                &dir.join(&alt_name),
-                &img,
-                bloom_strength,
-                alt_tm,
-            )
-            .map_err(rt_err)?;
-            println!("{label}_DUAL tm={alt_tag} file={alt_name} sha256={alt_sha}");
-            if cfg.width > 4096 {
-                let alt_prev = format!("kerr_imax_preview_4k_{alt_tag}.ppm");
-                let (pw, ph, psha) = write_hdr_downsampled_preview_ppm_mode(
-                    &dir.join(&alt_prev),
-                    &img,
-                    bloom_strength,
-                    4096,
-                    alt_tm,
-                )
-                .map_err(rt_err)?;
-                println!(
-                    "{label}_DUAL_PREVIEW tm={alt_tag} dims={pw}x{ph} \
-                     file={alt_prev} sha256={psha}"
-                );
-            }
-        }
-    } else {
-        println!(
-            "{label} dims={}x{} spp={} spin={:.3} t_peak={:.0}K bloom={} \
-             elapsed_s={elapsed_s:.2} mrays_s={mrays_s:.2} \
-             red_bits=0x{red_bits:016x}",
-            cfg.width, cfg.height, cfg.spp, medium.spin, medium.t_peak_k, opts.bloom
-        );
-    }
-    Ok(())
+    })
 }
 
 #[allow(
@@ -2566,10 +2379,58 @@ struct BhBenchRow {
     unit: &'static str,
 }
 
+fn rays_millions(w: usize, h: usize, spp: u32) -> f64 {
+    f64::from(u32::try_from(w).unwrap_or(1))
+        * f64::from(u32::try_from(h).unwrap_or(1))
+        * f64::from(spp)
+        / 1.0e6
+}
+
 #[allow(
     clippy::print_stdout,
+    clippy::too_many_arguments,
+    reason = "CLI binary times a single benchmark case and prints its BH_BENCH row"
+)]
+fn time_and_emit_bh_row<F>(
+    rows: &mut Vec<BhBenchRow>,
+    name: &'static str,
+    backend: &'static str,
+    width: usize,
+    height: usize,
+    spp: u32,
+    max_steps: u32,
+    work_units: f64,
+    unit: &'static str,
+    f: F,
+) -> Result<(), AstroCliError>
+where
+    F: FnOnce() -> Result<(), AstroCliError>,
+{
+    let t0 = Instant::now();
+    f()?;
+    let wall_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    let throughput = work_units / (wall_ms / 1_000.0).max(1.0e-6);
+    println!(
+        "BH_BENCH name={name} backend={backend} dims={width}x{height} spp={spp} \
+         steps={max_steps} wall_ms={wall_ms:.2} thr={throughput:.4} {unit}"
+    );
+    rows.push(BhBenchRow {
+        name,
+        backend,
+        width,
+        height,
+        spp,
+        max_steps,
+        wall_ms,
+        throughput,
+        unit,
+    });
+    Ok(())
+}
+
+#[allow(
     clippy::too_many_lines,
-    reason = "CLI binary runs black hole CPU/GPU benchmark suite and prints rows"
+    reason = "CLI binary runs black hole CPU/GPU benchmark suite and writes CSV/JSON"
 )]
 fn run_bh_bench(
     opts: &CliOptions,
@@ -2577,28 +2438,6 @@ fn run_bh_bench(
     mut gpu_ctx: Option<&mut GpuCtx>,
 ) -> Result<(), AstroCliError> {
     let mut rows: Vec<BhBenchRow> = Vec::new();
-    let emit = |rows: &mut Vec<BhBenchRow>, r: BhBenchRow| {
-        println!(
-            "BH_BENCH name={} backend={} dims={}x{} spp={} steps={} \
-             wall_ms={:.2} thr={:.4} {}",
-            r.name,
-            r.backend,
-            r.width,
-            r.height,
-            r.spp,
-            r.max_steps,
-            r.wall_ms,
-            r.throughput,
-            r.unit
-        );
-        rows.push(r);
-    };
-    let rays_m = |w: usize, h: usize, spp: u32| -> f64 {
-        f64::from(u32::try_from(w).unwrap_or(1))
-            * f64::from(u32::try_from(h).unwrap_or(1))
-            * f64::from(spp)
-            / 1.0e6
-    };
 
     // 1. Schwarzschild GRRT CPU (256x144 @ 4 spp).
     let schw_small = RenderConfig {
@@ -2613,26 +2452,21 @@ fn run_bh_bench(
         camera_elevation: 0.105,
         fov_y_rad: 0.82,
     };
-    {
-        let t0 = Instant::now();
-        let _ = render_frame_cpu(&schw_small, medium).map_err(rt_err)?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
-        emit(
-            &mut rows,
-            BhBenchRow {
-                name: "schwarzschild_grrt",
-                backend: "cpu",
-                width: 256,
-                height: 144,
-                spp: 4,
-                max_steps: 512,
-                wall_ms: ms,
-                throughput: mr,
-                unit: "mrays/s",
-            },
-        );
-    }
+    time_and_emit_bh_row(
+        &mut rows,
+        "schwarzschild_grrt",
+        "cpu",
+        256,
+        144,
+        4,
+        512,
+        rays_millions(256, 144, 4),
+        "mrays/s",
+        || {
+            let _ = render_frame_cpu(&schw_small, medium).map_err(rt_err)?;
+            Ok(())
+        },
+    )?;
 
     // 2. Kerr a*=0.998 GRRT CPU (256x144 @ 4 spp).
     let kerr_med = make_kerr_medium(opts)?;
@@ -2648,142 +2482,117 @@ fn run_bh_bench(
         fov_y_rad: 0.72,
         ..KerrRenderConfig::default()
     };
-    {
-        let t0 = Instant::now();
-        let _ = render_kerr_frame_cpu(&kerr_small, &kerr_med).map_err(rt_err)?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
-        emit(
-            &mut rows,
-            BhBenchRow {
-                name: "kerr_grrt",
-                backend: "cpu",
-                width: 256,
-                height: 144,
-                spp: 4,
-                max_steps: 512,
-                wall_ms: ms,
-                throughput: mr,
-                unit: "mrays/s",
-            },
-        );
-    }
+    time_and_emit_bh_row(
+        &mut rows,
+        "kerr_grrt",
+        "cpu",
+        256,
+        144,
+        4,
+        512,
+        rays_millions(256, 144, 4),
+        "mrays/s",
+        || {
+            let _ = render_kerr_frame_cpu(&kerr_small, &kerr_med).map_err(rt_err)?;
+            Ok(())
+        },
+    )?;
 
     // 3. Kerr slow-light + ISCO flare CPU (256x144 @ 4 spp).
-    {
-        let mut fl_cfg = kerr_small.clone();
-        fl_cfg.slow_light = true;
-        fl_cfg.flare = true;
-        let t0 = Instant::now();
-        let _ = render_kerr_frame_cpu(&fl_cfg, &kerr_med).map_err(rt_err)?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let mr = rays_m(256, 144, 4) / (ms / 1_000.0).max(1.0e-6);
-        emit(
-            &mut rows,
-            BhBenchRow {
-                name: "kerr_slowlight_flare",
-                backend: "cpu",
-                width: 256,
-                height: 144,
-                spp: 4,
-                max_steps: 512,
-                wall_ms: ms,
-                throughput: mr,
-                unit: "mrays/s",
-            },
-        );
-    }
+    let mut fl_cfg = kerr_small.clone();
+    fl_cfg.slow_light = true;
+    fl_cfg.flare = true;
+    time_and_emit_bh_row(
+        &mut rows,
+        "kerr_slowlight_flare",
+        "cpu",
+        256,
+        144,
+        4,
+        512,
+        rays_millions(256, 144, 4),
+        "mrays/s",
+        || {
+            let _ = render_kerr_frame_cpu(&fl_cfg, &kerr_med).map_err(rt_err)?;
+            Ok(())
+        },
+    )?;
 
     // 4. Kerr 3D GRMHD synthetic MAD CPU (256x144 @ 2 spp).
-    {
-        let cfg_m = SyntheticMadConfig {
-            dims: (96, 48, 48),
-            r_in: 1.4,
-            r_out: 36.0,
-            spin: opts.spin,
-            ..SyntheticMadConfig::default()
-        };
-        let grid = generate_synthetic_mad(&cfg_m).map_err(rt_err)?;
-        let mut g_cfg = kerr_small.clone();
-        g_cfg.spp = 2;
-        let t0 = Instant::now();
-        let _ = render_kerr_grmhd_frame_cpu(&g_cfg, &grid).map_err(rt_err)?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let mr = rays_m(256, 144, 2) / (ms / 1_000.0).max(1.0e-6);
-        emit(
-            &mut rows,
-            BhBenchRow {
-                name: "kerr_grmhd_mad",
-                backend: "cpu",
-                width: 256,
-                height: 144,
-                spp: 2,
-                max_steps: 512,
-                wall_ms: ms,
-                throughput: mr,
-                unit: "mrays/s",
-            },
-        );
-    }
+    let cfg_m = SyntheticMadConfig {
+        dims: (96, 48, 48),
+        r_in: 1.4,
+        r_out: 36.0,
+        spin: opts.spin,
+        ..SyntheticMadConfig::default()
+    };
+    let grid = generate_synthetic_mad(&cfg_m).map_err(rt_err)?;
+    let mut g_cfg = kerr_small.clone();
+    g_cfg.spp = 2;
+    time_and_emit_bh_row(
+        &mut rows,
+        "kerr_grmhd_mad",
+        "cpu",
+        256,
+        144,
+        2,
+        512,
+        rays_millions(256, 144, 2),
+        "mrays/s",
+        || {
+            let _ = render_kerr_grmhd_frame_cpu(&g_cfg, &grid).map_err(rt_err)?;
+            Ok(())
+        },
+    )?;
 
     // 5. Kerr 4-Stokes polarized 230 GHz CPU (128x128).
-    {
-        let mut p_cfg = kerr_small.clone();
-        p_cfg.width = 128;
-        p_cfg.height = 128;
-        p_cfg.spp = 1;
-        let t0 = Instant::now();
-        let _ =
-            render_kerr_pol_frame_cpu(&p_cfg, opts.spin, FREQ_230_GHZ).map_err(rt_err)?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let mr = rays_m(128, 128, 1) / (ms / 1_000.0).max(1.0e-6);
-        emit(
-            &mut rows,
-            BhBenchRow {
-                name: "kerr_pol_230ghz",
-                backend: "cpu",
-                width: 128,
-                height: 128,
-                spp: 1,
-                max_steps: 512,
-                wall_ms: ms,
-                throughput: mr,
-                unit: "mrays/s",
-            },
-        );
-    }
+    let mut p_cfg = kerr_small.clone();
+    p_cfg.width = 128;
+    p_cfg.height = 128;
+    p_cfg.spp = 1;
+    time_and_emit_bh_row(
+        &mut rows,
+        "kerr_pol_230ghz",
+        "cpu",
+        128,
+        128,
+        1,
+        512,
+        rays_millions(128, 128, 1),
+        "mrays/s",
+        || {
+            let _ = render_kerr_pol_frame_cpu(&p_cfg, opts.spin, FREQ_230_GHZ)
+                .map_err(rt_err)?;
+            Ok(())
+        },
+    )?;
 
     // 6. Post-processing bloom + tonemap + PPM P6 encode (1280x720).
-    {
-        let img = HdrImage::zeros(1_280, 720);
-        let t0 = Instant::now();
-        let tmp = std::env::temp_dir().join("atome_bh_bench_pp.ppm");
-        let _ = write_hdr_ppm_p6_streaming_mode(
-            &tmp,
-            &img,
-            DEFAULT_BLOOM_STRENGTH,
-            ToneMapMode::GargantuaOrange,
-        )
-        .map_err(rt_err)?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        // Best-effort temp file cleanup after streaming benchmark.
-        let _ = fs::remove_file(&tmp);
-        let mpx = (1_280.0 * 720.0 / 1.0e6) / (ms / 1_000.0).max(1.0e-6);
-        emit(
-            &mut rows,
-            BhBenchRow {
-                name: "postproc_bloom_ppm",
-                backend: "cpu",
-                width: 1_280,
-                height: 720,
-                spp: 1,
-                max_steps: 0,
-                wall_ms: ms,
-                throughput: mpx,
-                unit: "mpx/s",
-            },
-        );
-    }
+    let img = HdrImage::zeros(1_280, 720);
+    time_and_emit_bh_row(
+        &mut rows,
+        "postproc_bloom_ppm",
+        "cpu",
+        1_280,
+        720,
+        1,
+        0,
+        1_280.0 * 720.0 / 1.0e6,
+        "mpx/s",
+        || {
+            let tmp = std::env::temp_dir().join("atome_bh_bench_pp.ppm");
+            let _ = write_hdr_ppm_p6_streaming_mode(
+                &tmp,
+                &img,
+                DEFAULT_BLOOM_STRENGTH,
+                ToneMapMode::GargantuaOrange,
+            )
+            .map_err(rt_err)?;
+            // Best-effort temp file cleanup after streaming benchmark.
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        },
+    )?;
 
     #[cfg(feature = "cuda")]
     if let Some(ctx) = gpu_ctx.as_deref_mut() {
@@ -2802,27 +2611,24 @@ fn run_bh_bench(
             ("schwarzschild_grrt", &schw_small),
             ("schwarzschild_grrt_1080p", &schw_prod),
         ] {
-            let t0 = Instant::now();
-            let _ = ctx
-                .renderer
-                .render_tile(cfg, medium, &ctx.rt, &exec, 0, cfg.height)
-                .map_err(rt_err)?;
-            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-            let mr = rays_m(cfg.width, cfg.height, cfg.spp) / (ms / 1_000.0).max(1.0e-6);
-            emit(
+            time_and_emit_bh_row(
                 &mut rows,
-                BhBenchRow {
-                    name,
-                    backend: "gpu",
-                    width: cfg.width,
-                    height: cfg.height,
-                    spp: cfg.spp,
-                    max_steps: cfg.max_steps,
-                    wall_ms: ms,
-                    throughput: mr,
-                    unit: "mrays/s",
+                name,
+                "gpu",
+                cfg.width,
+                cfg.height,
+                cfg.spp,
+                cfg.max_steps,
+                rays_millions(cfg.width, cfg.height, cfg.spp),
+                "mrays/s",
+                || {
+                    let _ = ctx
+                        .renderer
+                        .render_tile(cfg, medium, &ctx.rt, &exec, 0, cfg.height)
+                        .map_err(rt_err)?;
+                    Ok(())
                 },
-            );
+            )?;
         }
 
         let kerr_prod = KerrRenderConfig {
@@ -2833,27 +2639,24 @@ fn run_bh_bench(
             ..kerr_small.clone()
         };
         for (name, cfg) in [("kerr_grrt", &kerr_small), ("kerr_grrt_1080p", &kerr_prod)] {
-            let t0 = Instant::now();
-            let _ = ctx
-                .renderer
-                .render_kerr_tile(cfg, &kerr_med, &ctx.rt, &exec, 0, cfg.height)
-                .map_err(rt_err)?;
-            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-            let mr = rays_m(cfg.width, cfg.height, cfg.spp) / (ms / 1_000.0).max(1.0e-6);
-            emit(
+            time_and_emit_bh_row(
                 &mut rows,
-                BhBenchRow {
-                    name,
-                    backend: "gpu",
-                    width: cfg.width,
-                    height: cfg.height,
-                    spp: cfg.spp,
-                    max_steps: cfg.max_steps,
-                    wall_ms: ms,
-                    throughput: mr,
-                    unit: "mrays/s",
+                name,
+                "gpu",
+                cfg.width,
+                cfg.height,
+                cfg.spp,
+                cfg.max_steps,
+                rays_millions(cfg.width, cfg.height, cfg.spp),
+                "mrays/s",
+                || {
+                    let _ = ctx
+                        .renderer
+                        .render_kerr_tile(cfg, &kerr_med, &ctx.rt, &exec, 0, cfg.height)
+                        .map_err(rt_err)?;
+                    Ok(())
                 },
-            );
+            )?;
         }
 
         // GPU 4-Stokes kernel throughput (65,536 rays x 64 steps).
@@ -2871,38 +2674,35 @@ fn run_bh_bench(
         let d_em = ctx.rt.htod(&s, &vec![0.3_f64; n_r]).map_err(rt_err)?;
         let d_ab = ctx.rt.htod(&s, &vec![0.05_f64; n_r]).map_err(rt_err)?;
         let d_fa = ctx.rt.htod(&s, &vec![0.15_f64; n_r]).map_err(rt_err)?;
-        let t0 = Instant::now();
-        for _ in 0..64_u32 {
-            pol.launch_pol_step(
-                &mut d_i,
-                &mut d_q,
-                &mut d_u,
-                &mut d_v,
-                (&d_em, &d_em, &d_em, &d_ab),
-                (&d_ab, &d_ab, &d_ab, &d_ab),
-                (&d_fa, &d_fa, &d_fa),
-                0.05,
-                u32::try_from(n_r).unwrap_or(0),
-            )
-            .map_err(rt_err)?;
-        }
-        ctx.rt.dtoh_into(&s, &d_i, &mut vec![0.0_f64; n_r])?;
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let msteps = (65_536.0 * 64.0 / 1.0e6) / (ms / 1_000.0).max(1.0e-6);
-        emit(
+        time_and_emit_bh_row(
             &mut rows,
-            BhBenchRow {
-                name: "kerr_pol_step_kernel",
-                backend: "gpu",
-                width: 256,
-                height: 256,
-                spp: 64,
-                max_steps: 64,
-                wall_ms: ms,
-                throughput: msteps,
-                unit: "msteps/s",
+            "kerr_pol_step_kernel",
+            "gpu",
+            256,
+            256,
+            64,
+            64,
+            65_536.0 * 64.0 / 1.0e6,
+            "msteps/s",
+            || {
+                for _ in 0..64_u32 {
+                    pol.launch_pol_step(
+                        &mut d_i,
+                        &mut d_q,
+                        &mut d_u,
+                        &mut d_v,
+                        (&d_em, &d_em, &d_em, &d_ab),
+                        (&d_ab, &d_ab, &d_ab, &d_ab),
+                        (&d_fa, &d_fa, &d_fa),
+                        0.05,
+                        u32::try_from(n_r).unwrap_or(0),
+                    )
+                    .map_err(rt_err)?;
+                }
+                ctx.rt.dtoh_into(&s, &d_i, &mut vec![0.0_f64; n_r])?;
+                Ok(())
             },
-        );
+        )?;
         // End-to-end GPU benchmarks for slowlight, GRMHD, polarized, and postproc.
         let fl_gpu = KerrRenderConfig {
             width: 256,
@@ -2914,26 +2714,26 @@ fn run_bh_bench(
             flare_radius: 2.2,
             ..KerrRenderConfig::default()
         };
-        let t_sl = Instant::now();
-        let _ = ctx
-            .renderer
-            .render_kerr_slowlight_tile(&fl_gpu, &kerr_med, &ctx.rt, &exec, 0, 144)
-            .map_err(rt_err)?;
-        let ms_sl = t_sl.elapsed().as_secs_f64() * 1_000.0;
-        emit(
+        time_and_emit_bh_row(
             &mut rows,
-            BhBenchRow {
-                name: "kerr_slowlight_flare",
-                backend: "gpu",
-                width: 256,
-                height: 144,
-                spp: 4,
-                max_steps: 512,
-                wall_ms: ms_sl,
-                throughput: (256.0 * 144.0 * 4.0 / 1.0e6) / (ms_sl / 1_000.0).max(1.0e-6),
-                unit: "mrays/s",
+            "kerr_slowlight_flare",
+            "gpu",
+            256,
+            144,
+            4,
+            512,
+            rays_millions(256, 144, 4),
+            "mrays/s",
+            || {
+                let _ = ctx
+                    .renderer
+                    .render_kerr_slowlight_tile(
+                        &fl_gpu, &kerr_med, &ctx.rt, &exec, 0, 144,
+                    )
+                    .map_err(rt_err)?;
+                Ok(())
             },
-        );
+        )?;
         let grid_b = generate_synthetic_mad(&SyntheticMadConfig {
             dims: (32, 24, 32),
             spin: opts.spin,
@@ -2947,26 +2747,24 @@ fn run_bh_bench(
             max_steps: 512,
             ..KerrRenderConfig::default()
         };
-        let t_gr = Instant::now();
-        let _ = ctx
-            .renderer
-            .render_kerr_grmhd_frame(&g_gpu, &grid_b, &ctx.rt)
-            .map_err(rt_err)?;
-        let ms_gr = t_gr.elapsed().as_secs_f64() * 1_000.0;
-        emit(
+        time_and_emit_bh_row(
             &mut rows,
-            BhBenchRow {
-                name: "kerr_grmhd_mad",
-                backend: "gpu",
-                width: 256,
-                height: 144,
-                spp: 2,
-                max_steps: 512,
-                wall_ms: ms_gr,
-                throughput: (256.0 * 144.0 * 2.0 / 1.0e6) / (ms_gr / 1_000.0).max(1.0e-6),
-                unit: "mrays/s",
+            "kerr_grmhd_mad",
+            "gpu",
+            256,
+            144,
+            2,
+            512,
+            rays_millions(256, 144, 2),
+            "mrays/s",
+            || {
+                let _ = ctx
+                    .renderer
+                    .render_kerr_grmhd_frame(&g_gpu, &grid_b, &ctx.rt)
+                    .map_err(rt_err)?;
+                Ok(())
             },
-        );
+        )?;
         let p_gpu = KerrRenderConfig {
             width: 128,
             height: 128,
@@ -2974,52 +2772,48 @@ fn run_bh_bench(
             max_steps: 512,
             ..KerrRenderConfig::default()
         };
-        let t_pl = Instant::now();
-        let _ = pol
-            .render_kerr_pol_frame(&ctx.rt, &p_gpu, opts.spin, FREQ_230_GHZ)
-            .map_err(rt_err)?;
-        let ms_pl = t_pl.elapsed().as_secs_f64() * 1_000.0;
-        emit(
+        time_and_emit_bh_row(
             &mut rows,
-            BhBenchRow {
-                name: "kerr_pol_230ghz",
-                backend: "gpu",
-                width: 128,
-                height: 128,
-                spp: 1,
-                max_steps: 512,
-                wall_ms: ms_pl,
-                throughput: (128.0 * 128.0 / 1.0e6) / (ms_pl / 1_000.0).max(1.0e-6),
-                unit: "mrays/s",
+            "kerr_pol_230ghz",
+            "gpu",
+            128,
+            128,
+            1,
+            512,
+            rays_millions(128, 128, 1),
+            "mrays/s",
+            || {
+                let _ = pol
+                    .render_kerr_pol_frame(&ctx.rt, &p_gpu, opts.spin, FREQ_230_GHZ)
+                    .map_err(rt_err)?;
+                Ok(())
             },
-        );
+        )?;
         let pp =
             atome_astro_rt::gpu::GpuPostProc::new(&ctx.rt, &cache).map_err(rt_err)?;
         let img_pp = HdrImage::zeros(1_280, 720);
-        let t_pp = Instant::now();
-        let _ = pp
-            .encode_hdr_rgb_u8(
-                &ctx.rt,
-                &img_pp,
-                DEFAULT_BLOOM_STRENGTH,
-                ToneMapMode::GargantuaOrange,
-            )
-            .map_err(rt_err)?;
-        let ms_pp = t_pp.elapsed().as_secs_f64() * 1_000.0;
-        emit(
+        time_and_emit_bh_row(
             &mut rows,
-            BhBenchRow {
-                name: "postproc_bloom_ppm",
-                backend: "gpu",
-                width: 1_280,
-                height: 720,
-                spp: 1,
-                max_steps: 0,
-                wall_ms: ms_pp,
-                throughput: (1_280.0 * 720.0 / 1.0e6) / (ms_pp / 1_000.0).max(1.0e-6),
-                unit: "mpx/s",
+            "postproc_bloom_ppm",
+            "gpu",
+            1_280,
+            720,
+            1,
+            0,
+            1_280.0 * 720.0 / 1.0e6,
+            "mpx/s",
+            || {
+                let _ = pp
+                    .encode_hdr_rgb_u8(
+                        &ctx.rt,
+                        &img_pp,
+                        DEFAULT_BLOOM_STRENGTH,
+                        ToneMapMode::GargantuaOrange,
+                    )
+                    .map_err(rt_err)?;
+                Ok(())
             },
-        );
+        )?;
     }
     let _ = &mut gpu_ctx;
 
