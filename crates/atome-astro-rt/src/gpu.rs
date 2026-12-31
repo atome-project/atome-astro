@@ -354,7 +354,7 @@ pub const POSTPROC_TONEMAP_U8_DESCRIPTOR: KernelDescriptor = KernelDescriptor {
 };
 
 /// Default inner-loop geodesic/Woodcock sub-steps per GPU compaction launch.
-pub const DEFAULT_STEPS_PER_LAUNCH: u32 = 16;
+pub const DEFAULT_STEPS_PER_LAUNCH: u32 = 64;
 
 /// Upper bound on concurrent rays per VRAM chunk (`<= ~3.3 GiB` `SoA` working set).
 pub const MAX_CHUNK_RAYS: usize = 24_000_000;
@@ -1320,7 +1320,6 @@ mod live {
                 .checked_mul(tile_height)
                 .ok_or_else(|| McError::Launch("tile pixel count overflow".into()))?;
             let stride = u64::from(cfg.max_steps) * 4 + 16;
-            let steps_per_launch = exec.steps_per_launch.max(1);
             let max_chunk_spp = exec.chunk_spp_override.map_or_else(
                 || auto_chunk_spp(n_pixels, cfg.spp, rt.info.total_vram_bytes),
                 |s| s.max(1).min(cfg.spp),
@@ -1328,6 +1327,14 @@ mod live {
             let max_chunk_rays = n_pixels
                 .checked_mul(usize::try_from(max_chunk_spp).unwrap_or(1))
                 .ok_or_else(|| McError::Launch("max_chunk_rays overflow".into()))?;
+            let steps_per_launch = if exec.steps_per_launch
+                == super::DEFAULT_STEPS_PER_LAUNCH
+                && max_chunk_rays > 262_144
+            {
+                16
+            } else {
+                exec.steps_per_launch.max(1)
+            };
             self.ensure_workspace(rt, n_pixels, max_chunk_rays)?;
 
             {
