@@ -1522,7 +1522,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_merge_upper(
   requires \pointer(left, 2*n-1, read) && \pointer(right, 2*n-1, read)
         && \pointer(depths, n-1, read)
         && \pointer(node_max_h, 2*n-1, read_write);
-  ensures propagates max_h for upper levels top_depth..=0 in one thread with zero atomics;
+  ensures propagates max_h for upper levels top_depth..=0 in one thread;
 @*/
 extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_merge_h_upper(
     const atome_astro::uint32_t* __restrict__ left,
@@ -1581,7 +1581,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void galaxy_lbvh_merge_h_upper(
         && \pointer(q_xy, 2*n-1, read_write)
         && \pointer(q_xz, 2*n-1, read_write)
         && \pointer(q_yz, 2*n-1, read_write);
-  ensures merges f32 quadrupole upper levels top_depth..=0 in one thread with zero atomics;
+  ensures merges f32 quadrupole upper levels top_depth..=0 in one thread;
 @*/
 extern "C" __global__
 __launch_bounds__(256, 2) void galaxy_lbvh_quad_merge_upper_f32(
