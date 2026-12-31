@@ -231,7 +231,8 @@ struct AccelNode {
     skip: u32,
     leaf_start: u32,
     leaf_count: u32,
-    _pad: [u32; 2],
+    leaf_orig: u32,
+    _pad: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<AccelNode>() == 64);
@@ -294,6 +295,8 @@ pub struct FlatLbvH {
     accel_nodes: Vec<AccelNode>,
     /// Particle `[x, y, z, mass]` packed in Morton `sorted_indices` order.
     sorted_pos: Vec<[f64; 4]>,
+    /// True when every leaf node holds exactly one particle (`leaf_count == 1`).
+    all_unit_leaves: bool,
 }
 
 impl FlatLbvH {
@@ -523,6 +526,7 @@ impl FlatLbvH {
         }
         self.accel_nodes.clear();
         self.accel_nodes.reserve(n_nodes);
+        let mut all_unit = true;
         for u in 0..n_nodes {
             let minx = self.aabb_min_x.get(u).copied().unwrap_or(0.0);
             let miny = self.aabb_min_y.get(u).copied().unwrap_or(0.0);
@@ -533,6 +537,19 @@ impl FlatLbvH {
             let size = (maxx - minx).max(maxy - miny).max(maxz - minz);
             let raw_left = self.left.get(u).copied().unwrap_or(EMPTY);
             let skip = self.skip_index.get(u).copied().unwrap_or(EMPTY);
+            let leaf_start = self.leaf_start.get(u).copied().unwrap_or(EMPTY);
+            let leaf_count = self.leaf_count.get(u).copied().unwrap_or(0);
+            let leaf_orig = if leaf_count == 1 {
+                usize::try_from(leaf_start)
+                    .ok()
+                    .and_then(|s| self.sorted_indices.get(s).copied())
+                    .unwrap_or(EMPTY)
+            } else {
+                if leaf_count > 1 {
+                    all_unit = false;
+                }
+                EMPTY
+            };
             self.accel_nodes.push(AccelNode {
                 com_x: self.com_x.get(u).copied().unwrap_or(0.0),
                 com_y: self.com_y.get(u).copied().unwrap_or(0.0),
@@ -542,11 +559,13 @@ impl FlatLbvH {
                 // Pre-resolve next_open so internal descent needs zero branch.
                 left: if raw_left == EMPTY { skip } else { raw_left },
                 skip,
-                leaf_start: self.leaf_start.get(u).copied().unwrap_or(EMPTY),
-                leaf_count: self.leaf_count.get(u).copied().unwrap_or(0),
-                _pad: [0; 2],
+                leaf_start,
+                leaf_count,
+                leaf_orig,
+                _pad: 0,
             });
         }
+        self.all_unit_leaves = all_unit;
     }
 
     /// Computes AABB union of children `(li, ri)` into node `u`.
@@ -810,13 +829,104 @@ impl FlatLbvH {
         });
     }
 
-    /// Evaluates one particle's acceleration using stackless preorder traversal
-    /// over 64-byte `AccelNode` records and Morton-ordered `sorted_pos`.
+    /// Evaluates one particle's acceleration using branchless decoupled-buffer
+    /// Barnes-Hut traversal when `all_unit_leaves && !force_exact`, falling
+    /// back to the exact generic DFS preorder loop otherwise (`0`-ULP parity).
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors flat arguments of galaxy_tree_accel CUDA kernel"
     )]
     fn eval_particle_accel(
+        &self,
+        orig_i: usize,
+        xi: f64,
+        yi: f64,
+        zi: f64,
+        g_const: f64,
+        eps2: f64,
+        theta2: f64,
+        force_exact: bool,
+    ) -> (f64, f64, f64, f64) {
+        if !force_exact && self.all_unit_leaves {
+            let orig_u32 = u32::try_from(orig_i).unwrap_or(EMPTY);
+            return self
+                .eval_particle_accel_bh(orig_u32, xi, yi, zi, g_const, eps2, theta2);
+        }
+        self.eval_particle_accel_exact(
+            orig_i,
+            xi,
+            yi,
+            zi,
+            g_const,
+            eps2,
+            theta2,
+            force_exact,
+        )
+    }
+
+    /// Merged-leaf single-branch Barnes-Hut traversal: eliminates the
+    /// `leaf_count > 0` branch, inner leaf loop, and indirect `sorted_indices` /
+    /// `sorted_pos` loads while preserving `OoO` speculation and zero STLF stalls
+    /// (`0`-ULP bit-exact to [`Self::eval_particle_accel_exact`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flat arguments of galaxy_tree_accel CUDA kernel"
+    )]
+    fn eval_particle_accel_bh(
+        &self,
+        orig_u32: u32,
+        xi: f64,
+        yi: f64,
+        zi: f64,
+        g_const: f64,
+        eps2: f64,
+        theta2: f64,
+    ) -> (f64, f64, f64, f64) {
+        let mut ax_i = 0.0_f64;
+        let mut ay_i = 0.0_f64;
+        let mut az_i = 0.0_f64;
+        let mut pot_i = 0.0_f64;
+        let mut cur = 0_u32;
+
+        while cur != EMPTY {
+            let Ok(ni) = usize::try_from(cur) else {
+                break;
+            };
+            let Some(node) = self.accel_nodes.get(ni) else {
+                break;
+            };
+            let dx = node.com_x - xi;
+            let dy = node.com_y - yi;
+            let dz = node.com_z - zi;
+            let dist2 = dx * dx + dy * dy + dz * dz;
+            let is_leaf = node.leaf_orig != EMPTY;
+            let accept = is_leaf || (dist2 > 0.0 && node.size_sq <= theta2 * dist2);
+            if accept {
+                let mask = if node.leaf_orig == orig_u32 { 0.0 } else { 1.0 };
+                let r2 = dist2 + eps2;
+                let inv_r = 1.0 / r2.sqrt();
+                let inv_r3 = inv_r * inv_r * inv_r;
+                let gm = g_const * node.mass * mask;
+                let s = gm * inv_r3;
+                ax_i += s * dx;
+                ay_i += s * dy;
+                az_i += s * dz;
+                pot_i -= gm * inv_r;
+                cur = node.skip;
+            } else {
+                cur = node.left;
+            }
+        }
+        (ax_i, ay_i, az_i, pot_i)
+    }
+
+    /// Reference stackless preorder traversal over 64-byte `AccelNode` records
+    /// and Morton-ordered `sorted_pos` (used for `theta <= 0` or multi-leaves).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors flat arguments of galaxy_tree_accel CUDA kernel"
+    )]
+    fn eval_particle_accel_exact(
         &self,
         orig_i: usize,
         xi: f64,
@@ -2203,5 +2313,62 @@ mod tests {
                 assert_eq!(floor_clamped_to_u32(f64::from(k) + 0.999), k);
             }
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "test indexes validated fixed-size 128-particle Plummer state"
+    )]
+    fn lbvh_bh_branchless_matches_reference_bitwise() -> Result<(), McError> {
+        let cfg = GalaxyIcConfig {
+            preset: GalaxyPreset::PlummerSphere,
+            n_particles: 128,
+            seed: 42,
+        };
+        let mut state = generate_galaxy(&cfg)?;
+        // Include coincident particles to stress self-exclusion and zero dist2.
+        if state.len() >= 10 {
+            let (x0, y0, z0) = (state.x[0], state.y[0], state.z[0]);
+            state.x[5] = x0;
+            state.y[5] = y0;
+            state.z[5] = z0;
+        }
+        let params = SimParams::default();
+        let eps2 = params.softening * params.softening;
+        let tree = FlatLbvH::build(&state)?;
+        assert!(tree.all_unit_leaves);
+        for theta in [0.5_f64, 0.65_f64] {
+            let theta2 = theta * theta;
+            for i in 0..state.len() {
+                let xi = state.x[i];
+                let yi = state.y[i];
+                let zi = state.z[i];
+                let got = tree.eval_particle_accel_bh(
+                    u32::try_from(i).unwrap_or(0),
+                    xi,
+                    yi,
+                    zi,
+                    params.g_const,
+                    eps2,
+                    theta2,
+                );
+                let ref_val = tree.eval_particle_accel_exact(
+                    i,
+                    xi,
+                    yi,
+                    zi,
+                    params.g_const,
+                    eps2,
+                    theta2,
+                    false,
+                );
+                assert_eq!(got.0.to_bits(), ref_val.0.to_bits(), "ax mismatch i={i}");
+                assert_eq!(got.1.to_bits(), ref_val.1.to_bits(), "ay mismatch i={i}");
+                assert_eq!(got.2.to_bits(), ref_val.2.to_bits(), "az mismatch i={i}");
+                assert_eq!(got.3.to_bits(), ref_val.3.to_bits(), "pot mismatch i={i}");
+            }
+        }
+        Ok(())
     }
 }

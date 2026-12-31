@@ -336,37 +336,37 @@ pub fn kerr_rk4_step(
     )
 }
 
-/// Evaluates `kerr_derivs` across 4 independent rays simultaneously in `SoA`
-/// layout, preserving the exact IEEE-754 operation order (`0`-ULP identical to
-/// scalar [`kerr_derivs`]) while exposing 4-wide FP64 `sqrt`/`div` ILP.
-#[inline]
-#[must_use]
+/// Six-component `SoA` `[f64; 4]` tuple `(x, y, z, px, py, pz)` for 4-ray Kerr stepping.
+type SoaVec6 = ([f64; 4], [f64; 4], [f64; 4], [f64; 4], [f64; 4], [f64; 4]);
+
+/// Pure `SoA` `[f64; 4]` evaluation of `kerr_derivs` across 4 independent rays.
+/// Preserves exact IEEE-754 operation order (`0`-ULP identical to scalar
+/// [`kerr_derivs`]) while staying strictly in registers with zero `AoS` stack
+/// straddling.
+#[inline(always)]
 #[allow(
+    clippy::inline_always,
     clippy::manual_midpoint,
     clippy::indexing_slicing,
-    reason = "matches scalar kerr_derivs bit-for-bit over fixed [_; 4] arrays"
+    clippy::too_many_arguments,
+    reason = "inlined SoA [f64; 4] kernel eliminates AoS stack STLF stalls"
 )]
-fn kerr_derivs_batch4(
-    pos: [[f64; 3]; 4],
-    p: [[f64; 3]; 4],
+fn kerr_derivs_batch4_soa(
+    x: [f64; 4],
+    y: [f64; 4],
+    z: [f64; 4],
+    px: [f64; 4],
+    py: [f64; 4],
+    pz: [f64; 4],
     mass: f64,
     a: f64,
-) -> ([[f64; 3]; 4], [[f64; 3]; 4]) {
+) -> SoaVec6 {
     let a2 = a * a;
-    let x = [pos[0][0], pos[1][0], pos[2][0], pos[3][0]];
-    let y = [pos[0][1], pos[1][1], pos[2][1], pos[3][1]];
-    let z = [pos[0][2], pos[1][2], pos[2][2], pos[3][2]];
-    let px = [p[0][0], p[1][0], p[2][0], p[3][0]];
-    let py = [p[0][1], p[1][1], p[2][1], p[3][1]];
-    let pz = [p[0][2], p[1][2], p[2][2], p[3][2]];
-
-    let mut r2_shift = [0.0_f64; 4];
     let mut disc = [0.0_f64; 4];
     let mut r2 = [0.0_f64; 4];
     let mut r = [0.0_f64; 4];
     for l in 0..4_usize {
         let rs = x[l] * x[l] + y[l] * y[l] + z[l] * z[l] - a2;
-        r2_shift[l] = rs;
         let dr = (rs * rs + 4.0 * a2 * y[l] * y[l]).sqrt();
         disc[l] = if dr > KS_EPS { dr } else { KS_EPS };
         let r2r = 0.5 * (rs + disc[l]);
@@ -374,8 +374,12 @@ fn kerr_derivs_batch4(
         r[l] = r2[l].sqrt();
     }
 
-    let mut v_out = [[0.0_f64; 3]; 4];
-    let mut f_out = [[0.0_f64; 3]; 4];
+    let mut vx_o = [0.0_f64; 4];
+    let mut vy_o = [0.0_f64; 4];
+    let mut vz_o = [0.0_f64; 4];
+    let mut fx_o = [0.0_f64; 4];
+    let mut fy_o = [0.0_f64; 4];
+    let mut fz_o = [0.0_f64; 4];
     for l in 0..4_usize {
         let den_r = r2[l] + a2;
         let inv_den_r = 1.0 / den_r;
@@ -408,16 +412,104 @@ fn kerr_derivs_batch4(
         let p_dl_dz = p_dl_dr * dr_dz + (px[l] * a + pz[l] * r[l]) * inv_den_r;
 
         let lp = -1.0 + lx * px[l] + ly * py[l] + lz * pz[l];
-        let vx = px[l] - 2.0 * h * lp * lx;
-        let vy = py[l] - 2.0 * h * lp * ly;
-        let vz = pz[l] - 2.0 * h * lp * lz;
-        let fpx = lp * lp * dh_dx + 2.0 * h * lp * p_dl_dx;
-        let fpy = lp * lp * dh_dy + 2.0 * h * lp * p_dl_dy;
-        let fpz = lp * lp * dh_dz + 2.0 * h * lp * p_dl_dz;
-        v_out[l] = [-vx, -vy, -vz];
-        f_out[l] = [-fpx, -fpy, -fpz];
+        vx_o[l] = -(px[l] - 2.0 * h * lp * lx);
+        vy_o[l] = -(py[l] - 2.0 * h * lp * ly);
+        vz_o[l] = -(pz[l] - 2.0 * h * lp * lz);
+        fx_o[l] = -(lp * lp * dh_dx + 2.0 * h * lp * p_dl_dx);
+        fy_o[l] = -(lp * lp * dh_dy + 2.0 * h * lp * p_dl_dy);
+        fz_o[l] = -(lp * lp * dh_dz + 2.0 * h * lp * p_dl_dz);
     }
-    (v_out, f_out)
+    (vx_o, vy_o, vz_o, fx_o, fy_o, fz_o)
+}
+
+/// Pure `SoA` `[f64; 4]` RK4 step across 4 independent Kerr null geodesics
+/// (`0`-ULP bitwise identical to 4 scalar [`kerr_rk4_step`] calls).
+#[inline(always)]
+#[allow(
+    clippy::inline_always,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments,
+    reason = "inlined SoA [f64; 4] RK4 keeps all stages in NEON registers"
+)]
+fn kerr_rk4_step_batch4_soa(
+    x: [f64; 4],
+    y: [f64; 4],
+    z: [f64; 4],
+    px: [f64; 4],
+    py: [f64; 4],
+    pz: [f64; 4],
+    mass: f64,
+    a: f64,
+    ds: [f64; 4],
+) -> SoaVec6 {
+    let h = [0.5 * ds[0], 0.5 * ds[1], 0.5 * ds[2], 0.5 * ds[3]];
+    let (mut avx, mut avy, mut avz, mut afx, mut afy, mut afz) =
+        kerr_derivs_batch4_soa(x, y, z, px, py, pz, mass, a);
+
+    let mut tx = [0.0_f64; 4];
+    let mut ty = [0.0_f64; 4];
+    let mut tz = [0.0_f64; 4];
+    let mut tpx = [0.0_f64; 4];
+    let mut tpy = [0.0_f64; 4];
+    let mut tpz = [0.0_f64; 4];
+    for l in 0..4_usize {
+        tx[l] = x[l] + h[l] * avx[l];
+        ty[l] = y[l] + h[l] * avy[l];
+        tz[l] = z[l] + h[l] * avz[l];
+        tpx[l] = px[l] + h[l] * afx[l];
+        tpy[l] = py[l] + h[l] * afy[l];
+        tpz[l] = pz[l] + h[l] * afz[l];
+    }
+    let (vx, vy, vz, fx, fy, fz) =
+        kerr_derivs_batch4_soa(tx, ty, tz, tpx, tpy, tpz, mass, a);
+    for l in 0..4_usize {
+        avx[l] += 2.0 * vx[l];
+        avy[l] += 2.0 * vy[l];
+        avz[l] += 2.0 * vz[l];
+        afx[l] += 2.0 * fx[l];
+        afy[l] += 2.0 * fy[l];
+        afz[l] += 2.0 * fz[l];
+        tx[l] = x[l] + h[l] * vx[l];
+        ty[l] = y[l] + h[l] * vy[l];
+        tz[l] = z[l] + h[l] * vz[l];
+        tpx[l] = px[l] + h[l] * fx[l];
+        tpy[l] = py[l] + h[l] * fy[l];
+        tpz[l] = pz[l] + h[l] * fz[l];
+    }
+    let (vx, vy, vz, fx, fy, fz) =
+        kerr_derivs_batch4_soa(tx, ty, tz, tpx, tpy, tpz, mass, a);
+    for l in 0..4_usize {
+        avx[l] += 2.0 * vx[l];
+        avy[l] += 2.0 * vy[l];
+        avz[l] += 2.0 * vz[l];
+        afx[l] += 2.0 * fx[l];
+        afy[l] += 2.0 * fy[l];
+        afz[l] += 2.0 * fz[l];
+        tx[l] = x[l] + ds[l] * vx[l];
+        ty[l] = y[l] + ds[l] * vy[l];
+        tz[l] = z[l] + ds[l] * vz[l];
+        tpx[l] = px[l] + ds[l] * fx[l];
+        tpy[l] = py[l] + ds[l] * fy[l];
+        tpz[l] = pz[l] + ds[l] * fz[l];
+    }
+    let (vx, vy, vz, fx, fy, fz) =
+        kerr_derivs_batch4_soa(tx, ty, tz, tpx, tpy, tpz, mass, a);
+    let mut ox = [0.0_f64; 4];
+    let mut oy = [0.0_f64; 4];
+    let mut oz = [0.0_f64; 4];
+    let mut opx = [0.0_f64; 4];
+    let mut opy = [0.0_f64; 4];
+    let mut opz = [0.0_f64; 4];
+    for l in 0..4_usize {
+        let s6 = ds[l] / 6.0;
+        ox[l] = x[l] + s6 * (avx[l] + vx[l]);
+        oy[l] = y[l] + s6 * (avy[l] + vy[l]);
+        oz[l] = z[l] + s6 * (avz[l] + vz[l]);
+        opx[l] = px[l] + s6 * (afx[l] + fx[l]);
+        opy[l] = py[l] + s6 * (afy[l] + fy[l]);
+        opz[l] = pz[l] + s6 * (afz[l] + fz[l]);
+    }
+    (ox, oy, oz, opx, opy, opz)
 }
 
 /// Advances 4 independent Kerr null geodesics by one exact RK4 step (`0`-ULP
@@ -435,88 +527,28 @@ pub fn kerr_rk4_step_batch4(
     a: f64,
     ds: [f64; 4],
 ) -> ([[f64; 3]; 4], [[f64; 3]; 4]) {
-    let h = [0.5 * ds[0], 0.5 * ds[1], 0.5 * ds[2], 0.5 * ds[3]];
-    let (v, f) = kerr_derivs_batch4(pos, p, mass, a);
-    let mut acc_v = v;
-    let mut acc_f = f;
-
-    let mut p_tmp = [[0.0_f64; 3]; 4];
-    let mut m_tmp = [[0.0_f64; 3]; 4];
-    for l in 0..4_usize {
-        p_tmp[l] = [
-            pos[l][0] + h[l] * v[l][0],
-            pos[l][1] + h[l] * v[l][1],
-            pos[l][2] + h[l] * v[l][2],
-        ];
-        m_tmp[l] = [
-            p[l][0] + h[l] * f[l][0],
-            p[l][1] + h[l] * f[l][1],
-            p[l][2] + h[l] * f[l][2],
-        ];
-    }
-    let (v, f) = kerr_derivs_batch4(p_tmp, m_tmp, mass, a);
-    for l in 0..4_usize {
-        acc_v[l] = [
-            acc_v[l][0] + 2.0 * v[l][0],
-            acc_v[l][1] + 2.0 * v[l][1],
-            acc_v[l][2] + 2.0 * v[l][2],
-        ];
-        acc_f[l] = [
-            acc_f[l][0] + 2.0 * f[l][0],
-            acc_f[l][1] + 2.0 * f[l][1],
-            acc_f[l][2] + 2.0 * f[l][2],
-        ];
-        p_tmp[l] = [
-            pos[l][0] + h[l] * v[l][0],
-            pos[l][1] + h[l] * v[l][1],
-            pos[l][2] + h[l] * v[l][2],
-        ];
-        m_tmp[l] = [
-            p[l][0] + h[l] * f[l][0],
-            p[l][1] + h[l] * f[l][1],
-            p[l][2] + h[l] * f[l][2],
-        ];
-    }
-    let (v, f) = kerr_derivs_batch4(p_tmp, m_tmp, mass, a);
-    for l in 0..4_usize {
-        acc_v[l] = [
-            acc_v[l][0] + 2.0 * v[l][0],
-            acc_v[l][1] + 2.0 * v[l][1],
-            acc_v[l][2] + 2.0 * v[l][2],
-        ];
-        acc_f[l] = [
-            acc_f[l][0] + 2.0 * f[l][0],
-            acc_f[l][1] + 2.0 * f[l][1],
-            acc_f[l][2] + 2.0 * f[l][2],
-        ];
-        p_tmp[l] = [
-            pos[l][0] + ds[l] * v[l][0],
-            pos[l][1] + ds[l] * v[l][1],
-            pos[l][2] + ds[l] * v[l][2],
-        ];
-        m_tmp[l] = [
-            p[l][0] + ds[l] * f[l][0],
-            p[l][1] + ds[l] * f[l][1],
-            p[l][2] + ds[l] * f[l][2],
-        ];
-    }
-    let (v, f) = kerr_derivs_batch4(p_tmp, m_tmp, mass, a);
-    let mut out_pos = [[0.0_f64; 3]; 4];
-    let mut out_p = [[0.0_f64; 3]; 4];
-    for l in 0..4_usize {
-        let s6 = ds[l] / 6.0;
-        out_pos[l] = [
-            pos[l][0] + s6 * (acc_v[l][0] + v[l][0]),
-            pos[l][1] + s6 * (acc_v[l][1] + v[l][1]),
-            pos[l][2] + s6 * (acc_v[l][2] + v[l][2]),
-        ];
-        out_p[l] = [
-            p[l][0] + s6 * (acc_f[l][0] + f[l][0]),
-            p[l][1] + s6 * (acc_f[l][1] + f[l][1]),
-            p[l][2] + s6 * (acc_f[l][2] + f[l][2]),
-        ];
-    }
-    (out_pos, out_p)
+    let x = [pos[0][0], pos[1][0], pos[2][0], pos[3][0]];
+    let y = [pos[0][1], pos[1][1], pos[2][1], pos[3][1]];
+    let z = [pos[0][2], pos[1][2], pos[2][2], pos[3][2]];
+    let px = [p[0][0], p[1][0], p[2][0], p[3][0]];
+    let py = [p[0][1], p[1][1], p[2][1], p[3][1]];
+    let pz = [p[0][2], p[1][2], p[2][2], p[3][2]];
+    let (ox, oy, oz, opx, opy, opz) =
+        kerr_rk4_step_batch4_soa(x, y, z, px, py, pz, mass, a, ds);
+    (
+        [
+            [ox[0], oy[0], oz[0]],
+            [ox[1], oy[1], oz[1]],
+            [ox[2], oy[2], oz[2]],
+            [ox[3], oy[3], oz[3]],
+        ],
+        [
+            [opx[0], opy[0], opz[0]],
+            [opx[1], opy[1], opz[1]],
+            [opx[2], opy[2], opz[2]],
+            [opx[3], opy[3], opz[3]],
+        ],
+    )
 }
 
 /// Computes the Kerr-Schild coordinate time derivative `dt_ks/ds` along a
@@ -1357,10 +1389,12 @@ fn step_kerr_ray(
     )
 }
 
+#[inline(always)]
 #[allow(
+    clippy::inline_always,
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "shared post-RK4 Woodcock step guarantees 0-ULP scalar/batch4 parity"
+    reason = "inlined post-RK4 Woodcock step avoids AoS stack STLF stalls"
 )]
 fn finish_kerr_ray_step(
     ray: &mut KerrRayState,
@@ -1675,8 +1709,12 @@ fn render_kerr_parallel_tile(
             let mut steps = [0_u32; 4];
             let mut next_ray = 4_usize;
             'outer: loop {
-                let mut pos4 = [[0.0_f64; 3]; 4];
-                let mut mom4 = [[0.0_f64; 3]; 4];
+                let mut x4 = [0.0_f64; 4];
+                let mut y4 = [0.0_f64; 4];
+                let mut z4 = [0.0_f64; 4];
+                let mut px4 = [0.0_f64; 4];
+                let mut py4 = [0.0_f64; 4];
+                let mut pz4 = [0.0_f64; 4];
                 let mut ds4 = [0.0_f64; 4];
                 for l in 0..4_usize {
                     loop {
@@ -1723,18 +1761,39 @@ fn render_kerr_parallel_tile(
                             ray.active = false;
                             continue;
                         }
-                        pos4[l] = ray.pos;
-                        mom4[l] = ray.mom;
+                        x4[l] = ray.pos[0];
+                        y4[l] = ray.pos[1];
+                        z4[l] = ray.pos[2];
+                        px4[l] = ray.mom[0];
+                        py4[l] = ray.mom[1];
+                        pz4[l] = ray.mom[2];
                         ds4[l] = kerr_adaptive_substep(r_ks, r_plus, medium.mass);
                         break;
                     }
                 }
-                let (npos4, nmom4) =
-                    kerr_rk4_step_batch4(pos4, mom4, medium.mass, a, ds4);
+                let (nx4, ny4, nz4, nmx4, nmy4, nmz4) = kerr_rk4_step_batch4_soa(
+                    x4,
+                    y4,
+                    z4,
+                    px4,
+                    py4,
+                    pz4,
+                    medium.mass,
+                    a,
+                    ds4,
+                );
                 for l in 0..4_usize {
                     if let Some(ray) = slice.get_mut(lanes[l]) {
                         if let Err(e) = finish_kerr_ray_step(
-                            ray, medium, a, r_cam, cfg, ds4[l], npos4[l], nmom4[l], 0.0,
+                            ray,
+                            medium,
+                            a,
+                            r_cam,
+                            cfg,
+                            ds4[l],
+                            [nx4[l], ny4[l], nz4[l]],
+                            [nmx4[l], nmy4[l], nmz4[l]],
+                            0.0,
                             &mut tr,
                         ) {
                             local_err = Some(e);
