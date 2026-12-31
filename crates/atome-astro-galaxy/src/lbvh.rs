@@ -44,28 +44,24 @@ impl LbvhWorkspace {
 }
 
 /// Converts a clamped floating-point value in `[0, MORTON_MAX_COORD]` to `u32`
-/// without using `as` casts.
+/// via branchless IEEE-754 bit extraction (zero `as` casts, zero loops).
 #[inline]
 fn floor_clamped_to_u32(val: f64) -> u32 {
-    if !val.is_finite() || val <= 0.0 {
+    if val.is_nan() || val <= 0.0 {
         return 0;
     }
     let max_f = f64::from(MORTON_MAX_COORD);
     if val >= max_f {
         return MORTON_MAX_COORD;
     }
-    // Exact binary-search quantization over [0, 2^21 - 1] (21 iterations, no `as`).
-    let mut lo = 0_u32;
-    let mut hi = MORTON_MAX_COORD;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if f64::from(mid) <= val {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
+    let f = val.floor();
+    if f < 1.0 {
+        return 0;
     }
-    lo
+    let bits = f.to_bits();
+    let exp = ((bits >> 52) & 0x7FF_u64).saturating_sub(1023_u64);
+    let mant = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1_u64));
+    u32::try_from(mant >> 52_u64.saturating_sub(exp)).unwrap_or(MORTON_MAX_COORD)
 }
 
 /// Quantizes a world-space coordinate into `[0, 2^21 - 1]`.
@@ -221,6 +217,31 @@ fn build_preorder_range(
 
 // - flat lbvh node section                                                           - //
 
+/// Cache-line-aligned traversal node packing all hot Barnes-Hut monopole
+/// fields into a single 64-byte line (replacing 10+ scattered `Vec` lookups).
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(64))]
+struct AccelNode {
+    com_x: f64,
+    com_y: f64,
+    com_z: f64,
+    mass: f64,
+    size_sq: f64,
+    left: u32,
+    skip: u32,
+    leaf_start: u32,
+    leaf_count: u32,
+    _pad: [u32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<AccelNode>() == 64);
+
+thread_local! {
+    /// Reusable Morton-order output buffer avoiding 4 `Vec<f64>` allocs/step.
+    static ACCEL_SCRATCH: std::cell::RefCell<Vec<[f64; 4]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Flat `SoA` arrays for a `2N - 1` node stackless DFS-preorder binary LBVH.
 #[derive(Debug, Clone, Default)]
 pub struct FlatLbvH {
@@ -269,6 +290,10 @@ pub struct FlatLbvH {
     pub n_particles: u32,
     /// Number of nodes (`2N - 1`).
     pub n_nodes: u32,
+    /// Packed 64-byte traversal nodes mirrored from the `SoA` arrays.
+    accel_nodes: Vec<AccelNode>,
+    /// Particle `[x, y, z, mass]` packed in Morton `sorted_indices` order.
+    sorted_pos: Vec<[f64; 4]>,
 }
 
 impl FlatLbvH {
@@ -478,6 +503,47 @@ impl FlatLbvH {
             }
             self.union_child_aabbs(u, li, ri);
         }
+        self.pack_accel_nodes(state);
+    }
+
+    /// Packs hot traversal fields into 64-byte `AccelNode` records and Morton-
+    /// ordered `[x, y, z, mass]` tuples, reusing existing vector capacities.
+    fn pack_accel_nodes(&mut self, state: &GalaxyState) {
+        let n = usize::try_from(self.n_particles).unwrap_or(0);
+        let n_nodes = usize::try_from(self.n_nodes).unwrap_or(0);
+        self.sorted_pos.clear();
+        self.sorted_pos.reserve(n);
+        for &p_u32 in &self.sorted_indices {
+            let p = usize::try_from(p_u32).unwrap_or(0);
+            let px = state.x.get(p).copied().unwrap_or(0.0);
+            let py = state.y.get(p).copied().unwrap_or(0.0);
+            let pz = state.z.get(p).copied().unwrap_or(0.0);
+            let pm = state.mass.get(p).copied().unwrap_or(0.0);
+            self.sorted_pos.push([px, py, pz, pm]);
+        }
+        self.accel_nodes.clear();
+        self.accel_nodes.reserve(n_nodes);
+        for u in 0..n_nodes {
+            let minx = self.aabb_min_x.get(u).copied().unwrap_or(0.0);
+            let miny = self.aabb_min_y.get(u).copied().unwrap_or(0.0);
+            let minz = self.aabb_min_z.get(u).copied().unwrap_or(0.0);
+            let maxx = self.aabb_max_x.get(u).copied().unwrap_or(0.0);
+            let maxy = self.aabb_max_y.get(u).copied().unwrap_or(0.0);
+            let maxz = self.aabb_max_z.get(u).copied().unwrap_or(0.0);
+            let size = (maxx - minx).max(maxy - miny).max(maxz - minz);
+            self.accel_nodes.push(AccelNode {
+                com_x: self.com_x.get(u).copied().unwrap_or(0.0),
+                com_y: self.com_y.get(u).copied().unwrap_or(0.0),
+                com_z: self.com_z.get(u).copied().unwrap_or(0.0),
+                mass: self.mass.get(u).copied().unwrap_or(0.0),
+                size_sq: size * size,
+                left: self.left.get(u).copied().unwrap_or(EMPTY),
+                skip: self.skip_index.get(u).copied().unwrap_or(EMPTY),
+                leaf_start: self.leaf_start.get(u).copied().unwrap_or(EMPTY),
+                leaf_count: self.leaf_count.get(u).copied().unwrap_or(0),
+                _pad: [0; 2],
+            });
+        }
     }
 
     /// Computes AABB union of children `(li, ri)` into node `u`.
@@ -632,7 +698,8 @@ impl FlatLbvH {
     }
 
     /// Evaluates gravitational acceleration via stackless DFS preorder
-    /// traversal, matching `galaxy_tree_accel` in `galaxy_tree.cu` at `0`-ULP.
+    /// traversal in Morton order using packed 64-byte `AccelNode` records,
+    /// matching `galaxy_tree_accel` in `galaxy_tree.cu` at `0`-ULP.
     pub fn compute_accel(
         &self,
         state: &mut GalaxyState,
@@ -649,29 +716,40 @@ impl FlatLbvH {
         }
         let theta2 = theta * theta;
         let force_exact = theta <= 0.0;
-
-        let x = &state.x;
-        let y = &state.y;
-        let z = &state.z;
-        let mass = &state.mass;
-        let eval_one = |i: usize| -> (f64, f64, f64, f64) {
-            self.eval_particle_accel(i, x, y, z, mass, g_const, eps2, theta2, force_exact)
+        let eval_morton = |mi: usize| -> [f64; 4] {
+            let orig_i = self
+                .sorted_indices
+                .get(mi)
+                .copied()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX);
+            let p = self.sorted_pos.get(mi).copied().unwrap_or([0.0; 4]);
+            let (ax, ay, az, pot) =
+                self.eval_particle_accel(orig_i, p[0], p[1], p[2], g_const, eps2, theta2,
+                    force_exact);
+            [ax, ay, az, pot]
         };
 
         if n < PARALLEL_THRESHOLD {
-            for i in 0..n {
-                let (axi, ayi, azi, poti) = eval_one(i);
-                if let Some(dst) = state.ax.get_mut(i) {
-                    *dst = axi;
+            for mi in 0..n {
+                let res = eval_morton(mi);
+                let orig = self
+                    .sorted_indices
+                    .get(mi)
+                    .copied()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(usize::MAX);
+                if let Some(d) = state.ax.get_mut(orig) {
+                    *d = res[0];
                 }
-                if let Some(dst) = state.ay.get_mut(i) {
-                    *dst = ayi;
+                if let Some(d) = state.ay.get_mut(orig) {
+                    *d = res[1];
                 }
-                if let Some(dst) = state.az.get_mut(i) {
-                    *dst = azi;
+                if let Some(d) = state.az.get_mut(orig) {
+                    *d = res[2];
                 }
-                if let Some(dst) = state.pot.get_mut(i) {
-                    *dst = poti;
+                if let Some(d) = state.pot.get_mut(orig) {
+                    *d = res[3];
                 }
             }
             return;
@@ -681,63 +759,64 @@ impl FlatLbvH {
             .map_or(1, std::num::NonZeroUsize::get)
             .min(16);
         let chunk = n.div_ceil(threads);
-        let mut ax_out = vec![0.0_f64; n];
-        let mut ay_out = vec![0.0_f64; n];
-        let mut az_out = vec![0.0_f64; n];
-        let mut pot_out = vec![0.0_f64; n];
-
-        std::thread::scope(|s| {
-            for (ci, (((axc, ayc), azc), potc)) in ax_out
-                .chunks_mut(chunk)
-                .zip(ay_out.chunks_mut(chunk))
-                .zip(az_out.chunks_mut(chunk))
-                .zip(pot_out.chunks_mut(chunk))
-                .enumerate()
-            {
-                let base = ci.saturating_mul(chunk);
-                s.spawn(move || {
-                    for (local, (((axd, ayd), azd), potd)) in axc
-                        .iter_mut()
-                        .zip(ayc.iter_mut())
-                        .zip(azc.iter_mut())
-                        .zip(potc.iter_mut())
-                        .enumerate()
-                    {
-                        let (axi, ayi, azi, poti) = eval_one(base + local);
-                        *axd = axi;
-                        *ayd = ayi;
-                        *azd = azi;
-                        *potd = poti;
-                    }
-                });
+        ACCEL_SCRATCH.with(|cell| {
+            let mut out = cell.borrow_mut();
+            if out.len() < n {
+                out.resize(n, [0.0; 4]);
+            }
+            let Some(slice) = out.get_mut(..n) else {
+                return;
+            };
+            std::thread::scope(|s| {
+                for (ci, out_chunk) in slice.chunks_mut(chunk).enumerate() {
+                    let base = ci.saturating_mul(chunk);
+                    s.spawn(move || {
+                        for (local, dst) in out_chunk.iter_mut().enumerate() {
+                            *dst = eval_morton(base + local);
+                        }
+                    });
+                }
+            });
+            for (mi, &res) in slice.iter().enumerate() {
+                let orig = self
+                    .sorted_indices
+                    .get(mi)
+                    .copied()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(usize::MAX);
+                if let Some(d) = state.ax.get_mut(orig) {
+                    *d = res[0];
+                }
+                if let Some(d) = state.ay.get_mut(orig) {
+                    *d = res[1];
+                }
+                if let Some(d) = state.az.get_mut(orig) {
+                    *d = res[2];
+                }
+                if let Some(d) = state.pot.get_mut(orig) {
+                    *d = res[3];
+                }
             }
         });
-        state.ax = ax_out;
-        state.ay = ay_out;
-        state.az = az_out;
-        state.pot = pot_out;
     }
 
-    /// Evaluates one particle's acceleration using stackless preorder traversal.
+    /// Evaluates one particle's acceleration using stackless preorder traversal
+    /// over 64-byte `AccelNode` records and Morton-ordered `sorted_pos`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors flat SoA arguments of galaxy_tree_accel CUDA kernel"
+        reason = "mirrors flat arguments of galaxy_tree_accel CUDA kernel"
     )]
     fn eval_particle_accel(
         &self,
-        i: usize,
-        x: &[f64],
-        y: &[f64],
-        z: &[f64],
-        mass: &[f64],
+        orig_i: usize,
+        xi: f64,
+        yi: f64,
+        zi: f64,
         g_const: f64,
         eps2: f64,
         theta2: f64,
         force_exact: bool,
     ) -> (f64, f64, f64, f64) {
-        let (Some(&xi), Some(&yi), Some(&zi)) = (x.get(i), y.get(i), z.get(i)) else {
-            return (0.0, 0.0, 0.0, 0.0);
-        };
         let mut ax_i = 0.0_f64;
         let mut ay_i = 0.0_f64;
         let mut az_i = 0.0_f64;
@@ -748,90 +827,62 @@ impl FlatLbvH {
             let Ok(ni) = usize::try_from(cur) else {
                 break;
             };
-            let (Some(&lc), Some(&skip)) =
-                (self.leaf_count.get(ni), self.skip_index.get(ni))
-            else {
+            let Some(node) = self.accel_nodes.get(ni) else {
                 break;
             };
-            if lc > 0 {
-                let start = self
-                    .leaf_start
-                    .get(ni)
-                    .copied()
-                    .and_then(|s| usize::try_from(s).ok())
-                    .unwrap_or(0);
-                let count = usize::try_from(lc).unwrap_or(0);
+            if node.leaf_count > 0 {
+                let start = usize::try_from(node.leaf_start).unwrap_or(0);
+                let count = usize::try_from(node.leaf_count).unwrap_or(0);
                 for k in 0..count {
-                    let Some(j) = self
-                        .sorted_indices
-                        .get(start.saturating_add(k))
-                        .copied()
-                        .and_then(|v| usize::try_from(v).ok())
-                    else {
+                    let slot = start.saturating_add(k);
+                    let Some(&j_u32) = self.sorted_indices.get(slot) else {
                         break;
                     };
-                    if j == i {
+                    if usize::try_from(j_u32).unwrap_or(usize::MAX) == orig_i {
                         continue;
                     }
-                    let (Some(&xj), Some(&yj), Some(&zj), Some(&mj)) =
-                        (x.get(j), y.get(j), z.get(j), mass.get(j))
-                    else {
+                    let Some(&pj) = self.sorted_pos.get(slot) else {
                         continue;
                     };
-                    let dx = xj - xi;
-                    let dy = yj - yi;
-                    let dz = zj - zi;
+                    let dx = pj[0] - xi;
+                    let dy = pj[1] - yi;
+                    let dz = pj[2] - zi;
                     let r2 = dx * dx + dy * dy + dz * dz + eps2;
                     let inv_r = 1.0 / r2.sqrt();
                     let inv_r3 = inv_r * inv_r * inv_r;
-                    let gm = g_const * mj;
+                    let gm = g_const * pj[3];
                     let s = gm * inv_r3;
                     ax_i += s * dx;
                     ay_i += s * dy;
                     az_i += s * dz;
                     pot_i -= gm * inv_r;
                 }
-                cur = skip;
+                cur = node.skip;
                 continue;
             }
 
-            let (Some(&mx), Some(&my), Some(&mz), Some(&m)) = (
-                self.com_x.get(ni),
-                self.com_y.get(ni),
-                self.com_z.get(ni),
-                self.mass.get(ni),
-            ) else {
-                cur = skip;
-                continue;
-            };
-            let dx = mx - xi;
-            let dy = my - yi;
-            let dz = mz - zi;
+            let dx = node.com_x - xi;
+            let dy = node.com_y - yi;
+            let dz = node.com_z - zi;
             let dist2 = dx * dx + dy * dy + dz * dz;
-
-            let minx = self.aabb_min_x.get(ni).copied().unwrap_or(0.0);
-            let miny = self.aabb_min_y.get(ni).copied().unwrap_or(0.0);
-            let minz = self.aabb_min_z.get(ni).copied().unwrap_or(0.0);
-            let maxx = self.aabb_max_x.get(ni).copied().unwrap_or(0.0);
-            let maxy = self.aabb_max_y.get(ni).copied().unwrap_or(0.0);
-            let maxz = self.aabb_max_z.get(ni).copied().unwrap_or(0.0);
-            let size = (maxx - minx).max(maxy - miny).max(maxz - minz);
-            let size_sq = size * size;
-
-            let accept = !force_exact && dist2 > 0.0 && size_sq <= theta2 * dist2;
+            let accept = !force_exact && dist2 > 0.0 && node.size_sq <= theta2 * dist2;
             if accept {
                 let r2 = dist2 + eps2;
                 let inv_r = 1.0 / r2.sqrt();
                 let inv_r3 = inv_r * inv_r * inv_r;
-                let gm = g_const * m;
+                let gm = g_const * node.mass;
                 let s = gm * inv_r3;
                 ax_i += s * dx;
                 ay_i += s * dy;
                 az_i += s * dz;
                 pot_i -= gm * inv_r;
-                cur = skip;
+                cur = node.skip;
             } else {
-                cur = self.left.get(ni).copied().unwrap_or(skip);
+                cur = if node.left == EMPTY {
+                    node.skip
+                } else {
+                    node.left
+                };
             }
         }
         (ax_i, ay_i, az_i, pot_i)
@@ -879,21 +930,18 @@ pub fn morton_codes_cpu(
 /// Computes longest common prefix length with `(code, index)` tie-breaking,
 /// mirroring `lbvh_delta` in `galaxy_lbvh_build.cu`.
 #[inline]
-fn karras_delta(codes: &[u64], i: isize, j: isize) -> i32 {
-    let Ok(n_isize) = isize::try_from(codes.len()) else {
-        return -1;
-    };
+fn karras_delta_at(codes: &[u64], n_isize: isize, ci: u64, i: isize, j: isize) -> i32 {
     if j < 0 || j >= n_isize {
         return -1;
     }
-    let (Ok(iu), Ok(ju)) = (usize::try_from(i), usize::try_from(j)) else {
+    let Ok(ju) = usize::try_from(j) else {
         return -1;
     };
-    let (Some(&ci), Some(&cj)) = (codes.get(iu), codes.get(ju)) else {
+    let Some(&cj) = codes.get(ju) else {
         return -1;
     };
     if ci == cj {
-        let i32_i = u32::try_from(iu).unwrap_or(0);
+        let i32_i = u32::try_from(i).unwrap_or(0);
         let i32_j = u32::try_from(ju).unwrap_or(0);
         let lz = i32::try_from((i32_i ^ i32_j).leading_zeros()).unwrap_or(32);
         64_i32.saturating_add(lz)
@@ -919,25 +967,29 @@ pub fn build_karras_topology_cpu(
     }
     let n_u32 = u32::try_from(n)
         .map_err(|_| McError::Geometry("Karras particle count overflows u32".into()))?;
+    let n_isize = isize::try_from(n)
+        .map_err(|_| McError::Geometry("Karras particle count overflows isize".into()))?;
     let n_int = n - 1;
     let mut left = vec![0_u32; n_int];
     let mut right = vec![0_u32; n_int];
     for i in 0..n_int {
         let ii = isize::try_from(i)
-            .map_err(|_| McError::Geometry("Karras node index overflows isize".into()))?;
-        let d_pos = karras_delta(sorted_codes, ii, ii + 1);
-        let d_neg = karras_delta(sorted_codes, ii, ii - 1);
+            .map_err(|_| McError::Geometry("Karras index overflows isize".into()))?;
+        let ci = sorted_codes.get(i).copied().unwrap_or(0);
+        let d_pos = karras_delta_at(sorted_codes, n_isize, ci, ii, ii + 1);
+        let d_neg = karras_delta_at(sorted_codes, n_isize, ci, ii, ii - 1);
         let dir = if d_pos > d_neg { 1_isize } else { -1_isize };
         let d_min = if dir > 0 { d_neg } else { d_pos };
 
         let mut l_max = 2_isize;
-        while karras_delta(sorted_codes, ii, ii + l_max * dir) > d_min {
+        while karras_delta_at(sorted_codes, n_isize, ci, ii, ii + l_max * dir) > d_min {
             l_max = l_max.saturating_mul(2);
         }
         let mut l = 0_isize;
         let mut t = l_max / 2;
         while t >= 1 {
-            if karras_delta(sorted_codes, ii, ii + (l + t) * dir) > d_min {
+            let probe = ii + (l + t) * dir;
+            if karras_delta_at(sorted_codes, n_isize, ci, ii, probe) > d_min {
                 l += t;
             }
             t /= 2;
@@ -945,13 +997,23 @@ pub fn build_karras_topology_cpu(
         let j = ii + l * dir;
         let first = ii.min(j);
         let last = ii.max(j);
-        let d_node = karras_delta(sorted_codes, first, last);
+        let c_first = usize::try_from(first)
+            .ok()
+            .and_then(|fi| sorted_codes.get(fi).copied())
+            .unwrap_or(0);
+        let d_node = karras_delta_at(sorted_codes, n_isize, c_first, first, last);
         let mut s = 0_isize;
         let mut step = last - first;
         loop {
             step = (step + 1) / 2;
             if first + s + step < last
-                && karras_delta(sorted_codes, first, first + s + step) > d_node
+                && karras_delta_at(
+                    sorted_codes,
+                    n_isize,
+                    c_first,
+                    first,
+                    first + s + step,
+                ) > d_node
             {
                 s += step;
             }
@@ -2098,5 +2160,32 @@ mod tests {
              rms_q={rms_q:.3e} rms_m={rms_m:.3e} open_q={open_q} mono_open={mono_open}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn branchless_floor_clamped_matches_exact_bounds() {
+        assert_eq!(floor_clamped_to_u32(f64::NAN), 0);
+        assert_eq!(floor_clamped_to_u32(f64::NEG_INFINITY), 0);
+        assert_eq!(floor_clamped_to_u32(-12.5), 0);
+        assert_eq!(floor_clamped_to_u32(0.0), 0);
+        assert_eq!(floor_clamped_to_u32(0.999_999), 0);
+        assert_eq!(floor_clamped_to_u32(1.0), 1);
+        assert_eq!(floor_clamped_to_u32(1.999), 1);
+        assert_eq!(floor_clamped_to_u32(42.75), 42);
+        assert_eq!(floor_clamped_to_u32(f64::INFINITY), MORTON_MAX_COORD);
+        assert_eq!(
+            floor_clamped_to_u32(f64::from(MORTON_MAX_COORD)),
+            MORTON_MAX_COORD
+        );
+        assert_eq!(
+            floor_clamped_to_u32(f64::from(MORTON_MAX_COORD) + 99.0),
+            MORTON_MAX_COORD
+        );
+        for k in [0_u32, 1, 2, 3, 7, 255, 1024, 65_535, 1_048_575, MORTON_MAX_COORD] {
+            assert_eq!(floor_clamped_to_u32(f64::from(k)), k);
+            if k < MORTON_MAX_COORD {
+                assert_eq!(floor_clamped_to_u32(f64::from(k) + 0.999), k);
+            }
+        }
     }
 }
